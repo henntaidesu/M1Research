@@ -24,6 +24,7 @@ QuestProScene/**/Logs/
 QuestProScene/**/UserSettings/
 QuestProScene/**/obj/
 QuestProScene/**/Build/
+QuestProScene/Builds/
 QuestProScene/**/*.csproj
 QuestProScene/**/*.sln
 
@@ -33,9 +34,14 @@ DataSet/MyDataSet/Capture/
 DataSet/MyDataSet/AffectData/
 DataSet/MyDataSet/Stimulus/
 DataSet/MyDataSet/timeline_sliced/
+DataSet/MyDataSet/trial_dataset/
+DataSet/MyDataSet/DeviceBackup/
 
 # 训练 / 评测产出
 CoreCode/backend/checkpoints/
 CoreCode/backend/predict_checkpoints/
 CoreCode/backend/Model/
 CoreCode/backend/Eval/
+
+# Unity Android 构建中间产物
+QuestProScene/**/.utmp/

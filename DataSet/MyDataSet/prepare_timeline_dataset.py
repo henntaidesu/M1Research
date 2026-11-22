@@ -1,4 +1,15 @@
-"""把 FEA 时序会话（SessionRecorder 落盘）切成滑窗训练样本，按受试者划分。
+"""【旧滑窗链路】把 FEA 时序会话（SessionRecorder 落盘）切成滑窗训练样本，按受试者划分。
+
+正式评测已改走试次级链路（Docs/采集链路真机化_接口约定_2026-11-22.md §4.1）：
+    qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py
+本脚本保留作参考。**注意（审查 D2）**：自评按试次绑定后，只保留整窗落在同一试次刺激期内的窗，
+y（horizon 后的标签）和 y_now（窗末标签）是同一个试后自评，y ≡ y_now——train_predict 的 persistence 基线
+因此退化为满分（且 y_now 本身就是标签泄漏），「模型打不过 persistence」的判定在这种数据上不成立。
+meta.json 记 trial_bound 供 train_predict 识别。
+
+读取规则与其他脚本一致（capture_io.py）：默认跳过 review exclude / kind=compare / pilot 会话（--include-pilot 保留），
+丢弃 ft_src == 2 的帧；试次只取 quality 为 ok（旧数据：不是 bad）的，默认只取 attempt == 1（--keep-repeats 放行）；
+块 id = 受试者/会话/t<trial>（续跑会话的 trial 号从 1 重来，不带会话名会撞块，D16）。
 
 输入（时间轴新格式，见 Docs/任务书_VR微情感时序采集与情绪预测.md §5）：
     <capture_root>/<subject_id>/<session_id>/{meta.json, fea.csv, selfreport.csv, ...}
@@ -10,9 +21,10 @@
     y = 未来 horizon_s 秒时刻的 7 类索引（即「预测接下来会产生什么表情」）
 
 **自评按试次绑定**：会话里有 stimulus.csv（含 trial 列）时，只有刺激呈现期 [onset, offset] 内的帧带标签，
-标签取**同一 trial** 的自评；其余阶段（静息、注视、自评、恢复）标签为 -1、不出样本；quality=bad 的试次整段丢弃。
+标签取**同一 trial** 的自评；其余阶段（静息、注视、自评、恢复）标签为 -1、不出样本；quality 不是 ok 的试次整段丢弃。
 （旧做法按自评提交时间前向填充：自评在刺激结束后才提交，第 k 个试次的刺激段会拿到第 k−1 个试次的标签。）
-旧格式会话（没有 trial 列）才退回前向填充。
+旧格式会话（没有 trial 列，如 export_affect_timeline.py 导出的）只能前向填充，标签整体晚一个试次——
+默认跳过这类会话，确需使用时加 --allow-forward-fill（D20）。
 
 **标签源默认 selfreport（自评）**。规则式 `fea` 标签由 classify_fea 从同一份 70 维 FEA 算出，
 与 X 同源——用它训练等于让模型去拟合一个确定性函数 f(X)，「预测准不准」无法被证伪。
@@ -30,12 +42,15 @@
 """
 import argparse
 import csv
-import glob
 import json
 import os
+import sys
 from collections import defaultdict
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture_io as cio                                                      # noqa: E402
 
 CLASS_NAMES = ["angry", "disgust", "fear", "happy", "neutral", "sad", "surprise"]
 FEA_DIM = 70          # Meta XR Core SDK OVRPlugin.FaceExpression2
@@ -86,23 +101,13 @@ def fea_labels(feats):
 
 
 def load_fea_csv(path):
-    """返回 (ts:(n,) int64, feats:(n,70) float32)，按时间戳升序。"""
-    ts, feats = [], []
-    with open(path, "r", encoding="utf-8", newline="") as f:
-        reader = csv.reader(f)
-        next(reader, None)  # 表头
-        for row in reader:
-            if len(row) < LEGACY_FEA_DIM + 1:
-                continue
-            ts.append(int(float(row[0])))
-            bs = [float(x) for x in row[1:1 + FEA_DIM]]
-            feats.append(bs + [0.0] * (FEA_DIM - len(bs)))   # 旧版 63 维会话：舌头 7 维补 0
-    if not ts:
-        return None, None
-    ts = np.array(ts, dtype="int64")
-    feats = np.array(feats, dtype="float32")
-    order = np.argsort(ts)
-    return ts[order], feats[order]
+    """返回 (ts:(n,) int64, feats:(n,70) float32)，按时间戳升序。
+
+    旧版 63 维会话：舌头 7 维补 0。有 ft_src 列时丢弃 ft_src == 2（音频驱动）的行；
+    与头显批量行重叠（±1 s）的 api_fea 兜底行丢弃（两种时钟混写，D17）。读取见 capture_io.load_fea。
+    """
+    fd = cio.load_fea(path)
+    return (None, None) if fd is None else (fd.ts, fd.feats)
 
 
 def resample_segments(ts, feats, rate_hz, max_gap_s):
@@ -172,8 +177,11 @@ def selfreport_labels(grid_ts, reports):
     return labels
 
 
-def load_trial_windows(sess_dir):
-    """stimulus.csv + selfreport.csv（都有 trial 列）→ [(onset, offset, label_idx, trial)]；没有 trial 列返回 None。"""
+def load_trial_windows(sess_dir, keep_repeats=True):
+    """stimulus.csv + selfreport.csv（都有 trial 列）→ [(onset, offset, label_idx, trial)]；没有 trial 列返回 None。
+
+    只取 quality 为 ok 的试次（旧数据只有 ok / bad，空值也放行）；keep_repeats=False 时去掉 attempt > 1 的重看试次。
+    """
     sp, rp = os.path.join(sess_dir, "stimulus.csv"), os.path.join(sess_dir, "selfreport.csv")
     if not (os.path.exists(sp) and os.path.exists(rp)):
         return None
@@ -186,7 +194,9 @@ def load_trial_windows(sess_dir):
     lab = {r["trial"]: CLASS_NAMES.index(r["label7"]) for r in reps if r.get("label7") in CLASS_NAMES}
     out = []
     for r in stim:
-        if r.get("quality") == "bad" or r["trial"] not in lab:
+        if (r.get("quality") or "ok") != "ok" or r["trial"] not in lab:
+            continue
+        if not keep_repeats and (cio.to_int(r.get("attempt"), 1) or 1) > 1:
             continue
         out.append((int(float(r["onset_ms"])), int(float(r["offset_ms"])), lab[r["trial"]], r["trial"]))
     return out
@@ -235,8 +245,23 @@ def block_at(blocks, t_ms, fallback):
     return blocks[lo][1] or fallback
 
 
-def slice_session(sess_dir, window_s, horizon_s, rate_hz, stride, label_source, max_gap_s):
-    """返回 (X, y, y_now, block)：y_now 为窗末当前标签（persistence 基线用）。"""
+def session_label_mode(sess_dir, label_source):
+    """"trial"（标签按试次绑定）/ "forward_fill"（旧格式，按提交时间前向填充）/ "none"（没有自评，不出样本）/
+    "fea"（规则标签）。"""
+    if label_source != "selfreport":
+        return "fea"
+    if load_trial_windows(sess_dir) is not None:
+        return "trial"
+    return "forward_fill" if load_selfreport(os.path.join(sess_dir, "selfreport.csv")) else "none"
+
+
+def slice_session(sess_dir, window_s, horizon_s, rate_hz, stride, label_source, max_gap_s,
+                  keep_repeats=True, allow_forward_fill=True):
+    """返回 (X, y, y_now, block)：y_now 为窗末当前标签（persistence 基线用）。
+
+    块 id 带会话名（<session>/t<trial> 或 <session>/<image_id>），调用方再加受试者前缀（D16）。
+    allow_forward_fill=False 时，没有 trial 列的旧格式会话不出样本（D20）。
+    """
     empty = ([], [], [], [])
     fea_path = os.path.join(sess_dir, "fea.csv")
     if not os.path.exists(fea_path):
@@ -246,11 +271,13 @@ def slice_session(sess_dir, window_s, horizon_s, rate_hz, stride, label_source, 
         return empty
 
     reports = load_selfreport(os.path.join(sess_dir, "selfreport.csv"))
-    blocks = load_blocks(os.path.join(sess_dir, "stimulus.csv"))
-    windows = load_trial_windows(sess_dir) if label_source == "selfreport" else None
-    if windows is not None:                  # 新格式：块 = 试次（同一张图重看两次是两个块）
-        blocks = [(on, f"t{t}") for on, _off, _lab, t in sorted(windows)]
     sess_name = os.path.basename(sess_dir.rstrip("/\\"))
+    blocks = [(t, f"{sess_name}/{b}") for t, b in load_blocks(os.path.join(sess_dir, "stimulus.csv"))]
+    windows = load_trial_windows(sess_dir, keep_repeats) if label_source == "selfreport" else None
+    if windows is not None:                  # 新格式：块 = 试次（同一张图重看两次是两个块）
+        blocks = [(on, f"{sess_name}/t{t}") for on, _off, _lab, t in sorted(windows)]
+    elif label_source == "selfreport" and not allow_forward_fill:
+        return empty
 
     seq_len = int(round(window_s * rate_hz))
     horizon = int(round(horizon_s * rate_hz))
@@ -322,7 +349,14 @@ def main():
                     help="相邻 FEA 帧间隔超过该秒数即断段，不跨空洞插值（默认 1s）")
     ap.add_argument("--ratios", type=float, nargs=3, default=[0.7, 0.15, 0.15],
                     help="按受试者划分 train val test 比例")
+    ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
+    ap.add_argument("--keep-repeats", action="store_true", help="保留 attempt>1 的重看试次（默认去掉，D16）")
+    ap.add_argument("--allow-forward-fill", action="store_true",
+                    help="放行没有 trial 列的旧格式会话（按自评提交时间前向填充，标签会晚一个试次，D20）")
+    cio.utf8_stdout()
     args = ap.parse_args()
+    print("[旧滑窗链路] 本脚本只作参考；正式评测走试次级链路："
+          "qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py")
 
     if args.label_source == "fea" and not args.allow_circular_labels:
         print("[拒绝] --label-source fea 的标签由 classify_fea 从与 X 完全相同的 70 维 FEA 算出，")
@@ -335,18 +369,33 @@ def main():
         print(f"[错误] 找不到采集根目录：{args.root}（先经 SessionRecorder 采集落盘）")
         raise SystemExit(2)
 
-    # 收集受试者
+    # 收集受试者（兼容没有 meta.json、但有 fea.csv 的目录）；默认跳过 exclude / compare / pilot 会话
+    infos = cio.list_sessions(args.root, include_pilot=args.include_pilot, fallback_fea=True)
+    skipped = cio.report_skipped(infos)
     sessions = []  # (subject, session_dir)
-    for meta_path in sorted(glob.glob(os.path.join(args.root, "*", "*", "meta.json"))):
-        sess_dir = os.path.dirname(meta_path)
-        subject = os.path.basename(os.path.dirname(sess_dir))
-        sessions.append((subject, sess_dir))
-    # 兼容没有 meta.json、但有 fea.csv 的目录
-    if not sessions:
-        for fea_path in sorted(glob.glob(os.path.join(args.root, "*", "*", "fea.csv"))):
-            sess_dir = os.path.dirname(fea_path)
-            subject = os.path.basename(os.path.dirname(sess_dir))
-            sessions.append((subject, sess_dir))
+    forward_fill = []
+    trial_sessions = 0
+    for w in cio.subject_id_warnings(infos):
+        print(f"[警告] {w}")
+    for info in infos:
+        if info["skip"] or not os.path.exists(os.path.join(info["dir"], "fea.csv")):
+            continue
+        # meta / review.json 损坏（review 损坏时其 exclude 标记读不到）、meta.fea_dim / emotion_order 不符（D19）
+        for w in info["errors"] + cio.contract_warnings(info):
+            print(f"[警告] {info['subject']}/{info['session']}：{w}")
+        mode = session_label_mode(info["dir"], args.label_source)
+        trial_sessions += mode == "trial"
+        if mode == "forward_fill":
+            forward_fill.append(f"{info['subject']}/{info['session']}")
+            if not args.allow_forward_fill:
+                continue
+        sessions.append((info["subject"], info["dir"]))
+    if forward_fill:
+        if args.allow_forward_fill:
+            print(f"[警告] {len(forward_fill)} 个会话没有 trial 列，按自评提交时间前向填充（标签晚一个试次）：{forward_fill}")
+        else:
+            print(f"[跳过] {len(forward_fill)} 个会话没有 trial 列，只能前向填充（标签晚一个试次）："
+                  f"{forward_fill}；确需使用加 --allow-forward-fill")
 
     if not sessions:
         print(f"[错误] {args.root} 下没有会话（缺 fea.csv）。")
@@ -373,7 +422,8 @@ def main():
     per_subject = defaultdict(int)
     for subject, sess_dir in sessions:
         X, y, y_now, blk = slice_session(sess_dir, args.window_s, args.horizon_s, args.rate_hz,
-                                         args.stride, args.label_source, args.max_gap_s)
+                                         args.stride, args.label_source, args.max_gap_s,
+                                         keep_repeats=args.keep_repeats, allow_forward_fill=args.allow_forward_fill)
         b = buckets[split_of[subject]]
         b["X"].extend(X); b["y"].extend(y); b["y_now"].extend(y_now)
         b["subj"].extend([subject] * len(X))
@@ -420,6 +470,12 @@ def main():
         "input_dim": FEA_DIM,
         "feature": "fea",
         "label_source": args.label_source,
+        "legacy_chain": True,
+        # 有试次绑定会话时 y ≡ y_now，persistence 基线退化（D2）；train_predict 据此在判定里加说明
+        "trial_bound": trial_sessions > 0,
+        "forward_fill_sessions": forward_fill if args.allow_forward_fill else [],
+        "skipped_sessions": skipped,
+        "keep_repeats": args.keep_repeats,
         "n_subjects": len(subjects),
         "splits": {sp: sorted([s for s, v in split_of.items() if v == sp]) for sp in buckets},
     }
@@ -431,6 +487,9 @@ def main():
     if seq_len and args.stride:
         print(f"[提醒] 相邻滑窗重叠 {(1 - args.stride / seq_len):.1%}，"
               f"window-level 指标会被重复样本灌水——评测请看 block-level 那一行。")
+    if meta["trial_bound"]:
+        print("[提醒] 窗口与试次绑定：y ≡ y_now，train_timeline 的 persistence 基线会退化为满分（D2），"
+              "那条「模型无价值」的判定不可用。正式评测请走 prepare_trial_dataset.py → train_trial.py。")
     if len(subjects) < 3:
         print(f"[提醒] 只有 {len(subjects)} 名受试者，无法三分，已全部落 train。"
               "唯一诚实的评测是 LOSO：python CoreCode/backend/train_timeline.py %s --loso" % args.out)

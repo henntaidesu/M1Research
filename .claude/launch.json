@@ -1,0 +1,19 @@
+{
+  "version": "0.0.1",
+  "configurations": [
+    {
+      "name": "backend",
+      "runtimeExecutable": "C:\\Users\\49879\\miniconda3\\envs\\webFaceEmotionRec\\python.exe",
+      "runtimeArgs": ["main.py"],
+      "cwd": "CoreCode/backend",
+      "port": 9501
+    },
+    {
+      "name": "frontend",
+      "runtimeExecutable": "npm",
+      "runtimeArgs": ["run", "dev"],
+      "cwd": "CoreCode/frontend",
+      "port": 9500
+    }
+  ]
+}

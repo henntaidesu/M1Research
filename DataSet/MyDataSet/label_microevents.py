@@ -18,6 +18,7 @@ import argparse
 import csv
 import glob
 import os
+import sys
 
 import numpy as np
 
@@ -151,6 +152,8 @@ def main():
     ap.add_argument("--offset-thr", type=float, default=0.08, help="回落阈（迟滞，< onset-thr）")
     ap.add_argument("--micro-max-s", type=float, default=0.5, help="≤此时长标记为微表情")
     ap.add_argument("--min-dur-s", type=float, default=0.04, help="小于此时长的抖动丢弃")
+    ap.add_argument("--include-pilot", action="store_true",
+                    help="--root 模式下保留 pilot 会话（默认与其他读取脚本一样跳过 exclude / compare / pilot）")
     args = ap.parse_args()
 
     if not args.root and not args.session:
@@ -164,8 +167,18 @@ def main():
     if args.session:
         sess_dirs = [args.session]
     else:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import capture_io as cio
         for fea_path in sorted(glob.glob(os.path.join(args.root, "*", "*", "fea.csv"))):
-            sess_dirs.append(os.path.dirname(fea_path))
+            d = os.path.dirname(fea_path)
+            info = cio.session_info(d)
+            why = cio.skip_reason(info, args.include_pilot)
+            if why:
+                print(f"[跳过] {os.path.relpath(d, args.root)}：{why}")
+                continue
+            for w in info["errors"] + cio.contract_warnings(info):  # review.json 损坏时 exclude 读不到，须提示
+                print(f"[警告] {os.path.relpath(d, args.root)}：{w}")
+            sess_dirs.append(d)
 
     if not sess_dirs:
         print("[错误] 没找到任何 fea.csv。")

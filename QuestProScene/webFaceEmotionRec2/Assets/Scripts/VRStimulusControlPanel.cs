@@ -118,6 +118,8 @@ public class VRStimulusControlPanel : MonoBehaviour
     [RuntimeInitializeOnLoadMethod(RuntimeInitializeLoadType.AfterSceneLoad)]
     private static void Bootstrap()
     {
+        // 采集用 APK 不要这个控制台：它的把手常驻在视野左前方、激光一直亮，会污染刺激画面和灰屏基线
+        if (AppMode.CollectionOnly) return;
         var go = new GameObject("~VRStimulusControlPanel");
         go.AddComponent<VRStimulusControlPanel>();
         DontDestroyOnLoad(go);
@@ -581,9 +583,13 @@ public class VRStimulusControlPanel : MonoBehaviour
         MakeText(card.transform, Vector2.zero, new Vector2(RowW - 40f, 280f),
             // 现场排查顺序：先看头显自己的网络，再看服务器——adb / 反向隧道那套已经不用了，
             // 头显是直接连公网地址的，写旧步骤只会把人带偏。
-            L("连不上后端\n" + Base + "\n\n1. 头显是否已连上笔记本的 WiFi\n2. 笔记本是否能上网\n3. 服务器上 start_sys.bat 是否在跑\n\n每 3 秒自动重试",
-              "バックエンドに接続できません\n" + Base + "\n\n1. ヘッドセットがノート PC の WiFi に接続済みか\n2. ノート PC がインターネットに出られるか\n3. サーバーで start_sys.bat が動いているか\n\n3 秒ごとに自動再試行",
-              "Cannot reach backend\n" + Base + "\n\n1. Is the headset on the laptop's WiFi?\n2. Does the laptop have internet?\n3. Is start_sys.bat running on the server?\n\nRetrying every 3 s"),
+            BackendConfig.Transport == "usb"
+            ? L("连不上后端\n" + Base + "\n\n1. USB 线是否插好\n2. 是否运行了 adb reverse tcp:9500 tcp:9500（tools/quest.ps1 tunnel）\n3. 服务器上 start.bat 是否在跑\n\n每 3 秒自动重试",
+                "バックエンドに接続できません\n" + Base + "\n\n1. USB ケーブルが接続されているか\n2. adb reverse tcp:9500 tcp:9500（tools/quest.ps1 tunnel）を実行したか\n3. サーバーで start.bat が動いているか\n\n3 秒ごとに自動再試行",
+                "Cannot reach backend\n" + Base + "\n\n1. Is the USB cable plugged in?\n2. Did you run adb reverse tcp:9500 tcp:9500 (tools/quest.ps1 tunnel)?\n3. Is start.bat running on the server?\n\nRetrying every 3 s")
+            : L("连不上后端\n" + Base + "\n\n1. 头显是否已连上 WiFi\n2. 网络能否到达服务器\n3. 服务器上 start.bat 是否在跑\n\n每 3 秒自动重试",
+                "バックエンドに接続できません\n" + Base + "\n\n1. ヘッドセットが WiFi に接続済みか\n2. ネットワークからサーバーに届くか\n3. サーバーで start.bat が動いているか\n\n3 秒ごとに自動再試行",
+                "Cannot reach backend\n" + Base + "\n\n1. Is the headset on WiFi?\n2. Can the network reach the server?\n3. Is start.bat running on the server?\n\nRetrying every 3 s"),
             22, TextAnchor.MiddleCenter, CMuted);
         y -= 300f + GBlock;
         AddSettingRow(ref y, L("立即重试", "今すぐ再試行", "Retry now"), "",

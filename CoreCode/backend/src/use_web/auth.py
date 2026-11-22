@@ -14,6 +14,7 @@
 * **头显要用的接口全部放行**（见 _PUBLIC_EXACT）。Unity 那边不会带 Cookie，
   要它带就得改五个脚本 + 重打包重装头显应用——采集期间不划算。代价是这些接口
   仍然裸露在公网上（FEA 上传、会话上传、刺激控制读写、自评、WebRTC 信令）。
+  刺激静态文件只放行媒体（图片 / 视频 / 音频），同目录的 CSV / JSON 要登录（见 _MEDIA_EXT）。
 """
 import hashlib
 import hmac
@@ -44,15 +45,26 @@ _PUBLIC_EXACT = frozenset({
     ("GET", "/api/headset/rtc/watch"),
     ("POST", "/api/headset/rtc/offer"),
     ("GET", "/api/headset/rtc/answer"),
-    ("GET", "/api/stimlib/playback"),        # StimulusPlayer：轮询播放状态（兼作心跳）
-    ("POST", "/api/stimlib/playback/status"),  # 同上：回报播放进度与缓存
-    ("POST", "/api/stimlib/rating"),         # 同上：头显里的 SAM 自评
-    ("POST", "/api/stimlib/fea"),            # 同上：60Hz 批量 FEA
+    ("GET", "/api/stimlib/playback"),        # StimulusPlayer：轮询播放状态（兼作心跳，故障切换也用它）
+    ("POST", "/api/stimlib/playback/status"),  # 同上：每秒回报播放进度、缓存、权限、电量等
+    ("POST", "/api/stimlib/rating"),         # 同上：头显里的 SAM 自评（网页的操作员代评也走这里，src=operator）
+    ("POST", "/api/stimlib/fea"),            # 同上：逐帧采样、每秒一批的 FEA
     ("POST", "/api/stimlib/events"),         # 同上：场景 / 模仿片段的事件打点
+    # tools/quest.ps1 watch / status 只读头显状态（不含受试者数据）；脚本没设 M1_PASSWORD 时不带 Cookie
+    ("GET", "/api/stimlib/playback/headset"),
+    # 同上 status 的开始前检查；未登录时路由自己去掉受试者数据（已有会话列表 / subject_reuse），见 app.stimlib_preflight
+    ("GET", "/api/stimlib/preflight"),
 })
 
-# 前缀放行：刺激图静态文件（头显要下载图本身）、登录接口自身。
-_PUBLIC_PREFIXES = ("/api/stimulus/files/", "/api/auth/")
+# 前缀放行：登录接口自身。
+_PUBLIC_PREFIXES = ("/api/auth/",)
+
+# 刺激静态文件（/api/stimulus/files/ = 整个 Stimulus 目录）只放行头显要下载的媒体本身：
+# lib/<pair>/still.jpg|video.mp4、catalog/assets/<素材>、旧面板的 <情绪>/<图>.png。
+# 同一目录下的 lib/ratings.csv（受试者评分）、protocol.json、scenes.json、catalog/*.json、
+# lib/*/meta.json 不是媒体，要登录才能读（C11）。
+_FILES_PREFIX = "/api/stimulus/files/"
+_MEDIA_EXT = (".jpg", ".jpeg", ".png", ".webp", ".mp4", ".webm", ".mov", ".m4v", ".wav", ".mp3", ".ogg")
 
 
 def _conf() -> dict:
@@ -70,6 +82,8 @@ def is_public(method: str, path: str) -> bool:
         return True
     if path.startswith(_PUBLIC_PREFIXES):
         return True
+    if path.startswith(_FILES_PREFIX):
+        return method in ("GET", "HEAD") and path.lower().endswith(_MEDIA_EXT)
     return (method, path) in _PUBLIC_EXACT
 
 

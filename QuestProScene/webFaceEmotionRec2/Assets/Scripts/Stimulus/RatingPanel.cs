@@ -10,6 +10,9 @@
 //
 // POST /api/stimlib/rating 的 body 带 mode（full | quick）；quick 的 intensity 恒为 0。
 // 交互：手柄射线（扳机 / A 键点击）或编辑器里的鼠标。
+// 真机上没有连着的 Touch 手柄时（手柄休眠 / 没电），面板上提示「请拿起手柄」（C14），
+// 状态回报里的 controller 字段同时告诉网页。
+// 提交成功后触发 OnSubmitted(stimId)，StimulusPlayer 据此在阶段变化前忽略同一刺激的 rating 阶段（C5）。
 
 using System.Collections.Generic;
 using UnityEngine;
@@ -45,8 +48,16 @@ public class RatingPanel
     private float _shownAt;
     private bool _submitting;
     private float _quickSubmitAt = -1f;
+    private bool _ctrlHint;                  // 状态行正显示「请拿起手柄」
+
+    /// <summary>自评提交成功（HTTP 200）后调用，参数是 stimulus_id。</summary>
+    public System.Action<string> OnSubmitted;
 
     public bool Visible => (_fullRoot != null && _fullRoot.activeSelf) || (_quickRoot != null && _quickRoot.activeSelf);
+
+    /// <summary>是否连着至少一个 Touch 手柄。</summary>
+    public static bool ControllerConnected =>
+        (OVRInput.GetConnectedControllers() & (OVRInput.Controller.RTouch | OVRInput.Controller.LTouch)) != 0;
 
     private string L(string zh, string ja, string en) => StimText.L(_lang(), zh, ja, en);
 
@@ -183,7 +194,7 @@ public class RatingPanel
         HideRoots();
         _mode = mode;
         _ratingFor = stimId;
-        _selV = 0; _selA = 0; _selE = -1; _selI = 0; _submitting = false; _quickSubmitAt = -1f;
+        _selV = 0; _selA = 0; _selE = -1; _selI = 0; _submitting = false; _quickSubmitAt = -1f; _ctrlHint = false;
         _needLabel7 = requireLabel7;
         _askIntensity = mode == "full" && askIntensity;
         string[] labels = StimText.Labels(_lang());
@@ -250,7 +261,21 @@ public class RatingPanel
         if (!Visible) return;
         if (_quickSubmitAt > 0f && Time.realtimeSinceStartup >= _quickSubmitAt) { _quickSubmitAt = -1f; Submit(); }
 
-        bool ctrl = (OVRInput.GetConnectedControllers() & (OVRInput.Controller.RTouch | OVRInput.Controller.LTouch)) != 0;
+        bool ctrl = ControllerConnected;
+        Text hintStatus = _mode == "quick" ? _quickStatus : _fullStatus;
+        if (!ctrl && !Application.isEditor)
+        {
+            // 真机上没有手柄就没法点：提示受试者拿起手柄（Mouse.current 在头显上是 null）
+            if (!_ctrlHint)
+            {
+                _ctrlHint = true;
+                hintStatus.text = L("请拿起手柄（扣扳机唤醒）", "コントローラーを持ってください（トリガーで起動）",
+                                    "Please pick up a controller (pull the trigger)");
+            }
+            if (_laser != null) _laser.enabled = false;
+            return;
+        }
+        if (_ctrlHint) { _ctrlHint = false; hintStatus.text = ""; }
         Ray ray; bool click;
         if (ctrl)
         {
@@ -352,6 +377,7 @@ public class RatingPanel
         string json = "{\"stimulus_id\":\"" + StimNet.Esc(_ratingFor) + "\",\"valence\":" + _selV + ",\"arousal\":" + _selA
                     + ",\"label7\":\"" + label + "\",\"intensity\":" + (_askIntensity ? _selI : 0)
                     + ",\"rating_ms\":" + ms + ",\"mode\":\"" + _mode + "\"}";
+        string ratedId = _ratingFor;
         _host.StartCoroutine(StimNet.Post("/api/stimlib/rating", json, (code, text) =>
         {
             _submitting = false;
@@ -359,6 +385,7 @@ public class RatingPanel
             {
                 status.text = L("已记录", "記録しました", "Recorded");
                 Hide();
+                OnSubmitted?.Invoke(ratedId);
             }
             else
             {

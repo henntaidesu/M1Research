@@ -99,6 +99,7 @@ public class VREmotionSelectionUI : MonoBehaviour
     private Text _waitingText;     // 「等待画像」提示；挂在 canvas 下，控件隐藏时仍可见
     private Text[] _btnLabels;     // 7 个按钮的文字，切语言时要重刷
     private GameObject _controlsRoot;      // 说明文字 + 7 个情绪按钮，换图后延迟显示
+    private GameObject _canvasRoot;        // 整个面板（EmotionSelectionCanvas），采集模式下整体隐藏
     private Coroutine _revealRoutine;
 
     // 「下一张生成中」进度条（webside 闭环上报 → /api/stimulus/current 带回）
@@ -313,6 +314,7 @@ public class VREmotionSelectionUI : MonoBehaviour
         forward.Normalize();
 
         var canvasGO = new GameObject("EmotionSelectionCanvas");
+        _canvasRoot = canvasGO;
         var canvas = canvasGO.AddComponent<Canvas>();
         canvas.renderMode = RenderMode.WorldSpace;
         canvas.worldCamera = _eyeCamera;
@@ -552,6 +554,20 @@ public class VREmotionSelectionUI : MonoBehaviour
         if (sh != null) _laser.material = new Material(sh);
         _laser.startColor = _laser.endColor = new Color(0.4f, 0.7f, 1f, 0.9f);
         _laser.enabled = false;
+    }
+
+    /// <summary>
+    /// 采集模式（AppMode.CollectionOnly）下由 StimulusPlayer 在启动时调用：停掉 /api/stimulus/current 轮询，
+    /// 隐藏面板和激光，禁用组件（Start 还没跑时就不会再建面板）。刺激库实验期间只有 RatingPanel 能出现在视野里。
+    /// </summary>
+    public void SuspendForCollection()
+    {
+        StopAllCoroutines();
+        _revealRoutine = null;
+        if (_laser != null) { _laser.enabled = false; _laser.gameObject.SetActive(false); }
+        if (_canvasRoot != null) _canvasRoot.SetActive(false);
+        enabled = false;
+        Debug.Log("[EmotionUI] 采集模式：已禁用（面板 / 激光 / 轮询）");
     }
 
     private void Update()

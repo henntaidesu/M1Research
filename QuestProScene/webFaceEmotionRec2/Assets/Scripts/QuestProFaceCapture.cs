@@ -147,6 +147,18 @@ public class QuestProFaceCapture : MonoBehaviour
         }
     }
 
+    /// <summary>
+    /// 采集模式（AppMode.CollectionOnly）下由 StimulusPlayer 在启动时调用：停掉 /api/fea 单帧推流，
+    /// 禁用组件（A 键也不再写 capture JSON——A 同时是自评面板的点击键）。FEA 改由 StimulusPlayer 批量上传。
+    /// </summary>
+    public void SuspendForCollection()
+    {
+        StopAllCoroutines();
+        enableLiveStream = false;
+        enabled = false;
+        Debug.Log("[Capture] 采集模式：已禁用（/api/fea 推流与 A 键采集）");
+    }
+
     private void Update()
     {
         // 示例：按 A 键采集一帧（实际可由 UI 按钮 / 受试者控制器触发）

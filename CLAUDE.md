@@ -23,10 +23,24 @@ All Python runs in the conda env `webFaceEmotionRec` (torch + CUDA). Use the env
 .\start.bat                                   # backend + frontend
 cd CoreCode/backend; python main.py           # backend only (CUDA required unless REQUIRE_CUDA=0)
 cd CoreCode/frontend; npm run dev             # frontend only; npm run build to check it compiles
-python CoreCode/backend/train_timeline.py DataSet/MyDataSet/timeline_sliced --loso
+
+# Quest Pro over USB (Windows PowerShell 5.1; see tools/README.md)
+powershell -File tools\quest.ps1 doctor       # adb / device / tunnel / backend health
+powershell -File tools\quest.ps1 build        # Unity batch build -> QuestProScene/Builds/m1collect.apk
+powershell -File tools\quest.ps1 install      # -Reinstall when the signing key changed (wipes app data)
+powershell -File tools\quest.ps1 launch -Usb  # adb reverse tcp:9500 + start app with backend_url=127.0.0.1:9500
+powershell -File tools\quest.ps1 status       # headset report + preflight + battery/thermal
+powershell -File tools\quest.ps1 prox off     # disable proximity sensor for desk testing; prox on afterwards
+
+# Official data chain (contract §4.1)
+python DataSet/MyDataSet/qc_sessions.py --root DataSet/MyDataSet/Capture
+python DataSet/MyDataSet/analyze_yield.py --root DataSet/MyDataSet/Capture --out CoreCode/backend/Eval/yield.json
+python DataSet/MyDataSet/prepare_trial_dataset.py --root DataSet/MyDataSet/Capture --out DataSet/MyDataSet/trial_dataset
+python CoreCode/backend/train_trial.py DataSet/MyDataSet/trial_dataset --task label7 --loso
 ```
 
-No test suite or linter.
+No test suite or linter. The cross-component contract for the real-device collection chain (FEA row layout, fea.csv columns, preflight keys, trial quality/attempt rules, quest.ps1) is `Docs/采集链路真机化_接口约定_2026-11-22.md`; keep Unity, backend and data scripts consistent with it.
+Real-device gotchas: the Quest system toggle 设置 → 动作追踪 → 面部追踪 must be on (logcat `Face: app 1, global 0` = off; preflight `ft_src` fails); pressing the controller Meta button opens the system menu, the app loses focus, FEA stops and the run auto-pauses with `fea_stalled`.
 
 ## Key facts
 

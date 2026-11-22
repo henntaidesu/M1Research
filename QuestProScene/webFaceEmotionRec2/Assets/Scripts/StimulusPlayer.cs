@@ -1,9 +1,17 @@
 // StimulusPlayer.cs
 // 刺激库播放器：照后端 /api/stimlib/playback 的状态在头显里呈现刺激（后端 use_stimlib/playback.py）。
+// 跨组件约定见 Docs/采集链路真机化_接口约定_2026-11-22.md §1（字段名、行下标、状态字段都以它为准）。
 //
-// **不需要挂到任何 GameObject**：用 [RuntimeInitializeOnLoadMethod] 自动实例化（同 VRStimulusControlPanel）。
-// 空闲（mode=idle）时完全不碰天空盒，不影响 VREmotionSelectionUI 等原有流程；
-// 网页一开始播放就接管天空盒，停止后还原。
+// **不需要挂到任何 GameObject**：用 [RuntimeInitializeOnLoadMethod] 自动实例化。
+// 空闲（mode=idle）时不碰天空盒，只在正前方显示一张小状态卡（等待实验开始 + 后端 / FEA / 权限状态）；
+// 网页一开始播放就接管天空盒并隐藏状态卡，停止后还原。
+//
+// 启动时（AppMode.CollectionOnly = true，默认）：
+//   - 禁用场景里的 VREmotionSelectionUI / QuestProFaceCapture（连同激光、面板、/api/fea 单帧推流、A 键写 JSON），
+//     VRStimulusControlPanel 不再自动实例化；HeadsetViewStreamer 保留；
+//   - OVRPermissionsRequester.Request(FaceTracking, EyeTracking)，授权后重新启用 OVRFaceExpressions / OVREyeGaze
+//     （它们在没权限时会把自己 disable 掉）；运行中用 adb pm grant 授权的，每秒检查一次也会补上；
+//   - 追踪原点设为 FloorLevel（场景刺激的地面在真实地面上）；显示刷新率能设 90 Hz 就设 90。
 //
 // 本脚本只管：轮询后端、对时、FEA 采集上传、状态回报、阶段分发、注视 / 表演 / 休息 / 结束提示、
 // 灰屏亮度匹配和全景朝向。具体刺激怎么呈现交给 Assets/Scripts/Stimulus/ 下的呈现器（契约 v2）：
@@ -18,6 +26,8 @@
 //   fixation / recovery   灰色全景 + 中央注视点；fixation 时若 upcoming 是 scene 就提前实例化（不激活）
 //   stimulus              交给呈现器
 //   rating                灰色全景 + 自评面板（RatingPanel；stimulus.rating = full SAM / quick 网格 / none 不显示）
+//                         提交成功后，在阶段变化之前忽略同一刺激（同 run.index）的 rating 阶段（C5：迟到的旧轮询
+//                         回包会让面板闪回）
 //   posed / posed_relax   表演校准：提示「请做出 X 的表情并保持」/「放松」
 //   break                 休息提示
 //   done                  灰色全景 + 结束语
@@ -26,20 +36,34 @@
 // 明暗突变引起眨眼、眯眼（Eyes_Closed / Lid_Tightener 会把它当成表情记下来）。视频 / 场景暂用 grayLevel。
 // 朝向：刺激呈现时把全景正中（或场景 / 屏幕的正前方）转到受试者当前的头部朝向，保证主要内容在正前方。
 //
-// 缓存：AssetCache（persistentDataPath/stimcache/<id>_<sha>.<ext>），按后端 prefetch 列表空闲时预下载。
-// 每秒回报一次：当前刺激、kind、播放状态、播放位置、onset_headset_ms、已缓存列表。后端要等到这里回报
+// 缓存：AssetCache（persistentDataPath/stimcache/<id>_<sha>.<ext>），按后端 prefetch 列表空闲时预下载；
+// 当前要呈现的刺激优先（会中止别的刺激的预缓存）。
+// 每秒回报一次 POST /api/stimlib/playback/status（字段见 ReportOnce / 约定 §1.5）。后端要等到这里回报
 // playing/shown 才开始给刺激阶段计时；onset_headset_ms 是受试者第一次看到刺激那一帧的头显时间，
 // 后端用 clock_offset_ms 换算成服务器时钟作为 onset（比「收到回报的时刻」少掉一段网络延迟）。
 // 打点事件（场景惊吓、片段播完、视频卡顿）由 EventReporter 每 0.5 秒批量 POST /api/stimlib/events。
 //
-// FEA：本脚本自己以 60Hz 读 OVRFaceExpressions 的 70 维 + 上 / 下半脸置信度，每秒批量 POST /api/stimlib/fea。
-// 不再依赖 QuestProFaceCapture 每帧一个请求（外网下 30 个请求/秒很容易丢）。
+// FEA（约定 §1.4）：**每帧**（Update）采一行，ValidExpressions 为 false 的帧不记。每行是 84 个元素的 JSON 数组：
+//   0 headset_ms | 1..70 f0..f69 | 71 conf_lower | 72 conf_upper | 73 ft_src（1 视觉 / 2 音频 / 0 未知）
+//   74 eye_valid（EyeFollowingBlendshapesValid）| 75 gaze_l_yaw | 76 gaze_l_pitch | 77 gaze_r_yaw | 78 gaze_r_pitch
+//   79 gaze_conf（两眼置信度较小值）| 80 head_yaw | 81 head_pitch | 82 head_roll | 83 sdk_ms（面部追踪帧时间戳）
+// 角度单位为度、范围 −180..180，沿用 Unity 欧拉角约定：yaw 向右为正，pitch **向下为正**（Unity 的 x 轴转角），
+// roll 为 z 轴转角。头部 = centerEyeAnchor 在追踪空间中的 localRotation；注视 = 眼球方向相对头部的 yaw/pitch。
+// 注视无效（没授权 / 没校准 / 闭眼）时该眼为 null，置信度两眼都无效时为 null；sdk_ms 取不到时为 null。
+// 批量 POST /api/stimlib/fea：{"batch_id":"<instance_id>:<seq>","offset_ms":..,"rate_hz":..,"display_hz":..,"rows":[..]}
+//   - rate_hz 是本批实测值 = 行数 ÷（末行 headset_ms − 首行 headset_ms）× 1000；
+//   - 时钟偏移未知时不上传，数据留在积压队列；积压上限 120 秒（按 90 Hz 计 10800 行），超出丢最旧的并累加 dropped；
+//   - 上传失败原样重试（同一个 batch_id），后端按 batch_id 去重；
+//   - 超时 = 8 秒 + 每 100 行 1 秒（封顶 30 秒）；后端 failover 切换时在途批次直接中止，下一秒走新地址重发。
+// 后端切换（BackendConfig failover）：旧地址上的在途 FEA 批次、状态回报、刺激下载会被中止并改走新地址；
+// 应用从暂停 / 失焦恢复时重开 failover 计时（OnApplicationPause / OnApplicationFocus → BackendConfig.NotifyResumed）。
 // 时钟：每次轮询记往返时间，服务器在响应里带 server_ms；取最近 20 次中往返最短那次估计
 // 偏移 = server_ms − (发出+收到)/2，随 FEA 一起上传，后端据此把每帧换算到服务器时钟，
 // 与刺激事件对齐（头显系统时钟与服务器不同步，直接比会差几百毫秒到几秒）。
 
 using System.Collections;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Text;
 using UnityEngine;
@@ -56,6 +80,9 @@ public class StimulusPlayer : MonoBehaviour
         DontDestroyOnLoad(go);
     }
 
+    /// <summary>每次启动生成的实例 ID（GUID 前 8 位），用于 batch_id 和状态回报的 instance_id。</summary>
+    public static readonly string InstanceId = System.Guid.NewGuid().ToString("N").Substring(0, 8);
+
     [Tooltip("轮询后端播放状态的间隔（秒）")]
     public float pollSeconds = 0.3f;
     [Tooltip("灰屏亮度（0–1）。注视与恢复阶段的背景")]
@@ -66,6 +93,7 @@ public class StimulusPlayer : MonoBehaviour
     public float panelWidth = 2.2f;
 
     private string Base => BackendConfig.BaseUrl;
+    private static readonly CultureInfo Inv = CultureInfo.InvariantCulture;
 
     // ── 后端状态（JsonUtility：null 的嵌套对象会变成字段全空的实例，用 id 判空）──
     [System.Serializable] private class SeekInfo { public float pos_s; public int ver; }
@@ -80,23 +108,55 @@ public class StimulusPlayer : MonoBehaviour
         public long server_ms; public Cue cue; public RatingOpts rating_opts; public StimSpec upcoming;
     }
 
-    [Tooltip("FEA 采样率（Hz）")]
-    public float feaRateHz = 60f;
+    // ── FEA 采集 ──
+    private struct FeaRow { public long ms; public string json; }
+    private class FeaBatch { public string id; public int count; public string json; }
 
-    // ── FEA 采集 + 对时 ──
+    private const int FeaBacklogMax = 10800;          // 120 秒 × 90 Hz：上传失败 / 时钟未知时最多积压这么多行
+    private const int FeaBatchMax = 1200;             // 一批最多这么多行（积压补传时每批约 13 秒）
+    private const int FeaPostTimeoutMaxSec = 30;      // FEA 上传超时：8 秒 + 每 100 行 1 秒，封顶 30 秒
+
+    /// <summary>FEA 批次上传超时（秒）：平时约 90 行的批次 9 秒，积压补传的 1200 行批次 20 秒。</summary>
+    public static int FeaTimeoutFor(int rows) => Mathf.Min(FeaPostTimeoutMaxSec, 8 + (Mathf.Max(0, rows) + 99) / 100);
+    private const float FeaRateWindow = 5f;           // fea_hz：最近 5 秒的实测采样率
+
     private OVRFaceExpressions _face;
-    private float _feaNextAt;
+    private OVRPlugin.FaceState _faceState;           // 自己再读一次 FaceState：要它的 Time（sdk_ms），70 维 / 置信度 / 来源同帧取
+    private OVRPlugin.EyeGazesState _gazeState;
+    private OVREyeGaze _gazeL, _gazeR;
+    private readonly StringBuilder _rowSb = new StringBuilder(1024);
     private float _feaLastValidAt = -10f;
-    private readonly List<string> _feaRows = new List<string>();
-    private const int FeaBacklogMax = 600;           // 上传失败时最多积压 10 秒，防止内存无限增长
+    private int _lastFtSrc;                           // 最近一帧的 ft_src（1 视觉 / 2 音频 / 0 未知）
+    private readonly Queue<FeaRow> _feaQueue = new Queue<FeaRow>();
+    private readonly Queue<float> _feaTimes = new Queue<float>();
+    private FeaBatch _feaInflight;                    // 已组好、还没确认成功的批次（失败原样重试）
+    private bool _feaSending;
+    private int _feaSeq;
+    private long _feaDropped;
+    private float _feaDropLogAt = -100f;
+
+    // ── 对时 ──
     private readonly Queue<long[]> _sync = new Queue<long[]>();   // [rtt, offset]
     private long _clockOffset;
     private bool _clockKnown;
+
+    // ── 权限 / 追踪 ──
+    private volatile bool _faceGrantPending, _eyeGrantPending;   // 授权回调只置标志，Update 里在主线程处理
+    private float _faceRetryAt, _eyeRetryAt;
+    private bool _originSet;
+    private bool _displayLogged;
+
+    // ── 连接 ──
+    private float _lastPollOkAt = -1f;
+    private string _lastPollError = "";
+    private string _phaseSeen = "";
+    private int _versionSeen = -1;
 
     private static long NowMs() => StimNet.NowMs();
 
     private OVRCameraRig _rig;
     private Camera _eyeCamera;
+    private float _nextRigSearch;
     private Material _skyboxMat;
     private Material _origSkybox;
     private bool _active;
@@ -117,6 +177,10 @@ public class StimulusPlayer : MonoBehaviour
     private int _loadSeq;
     private float _errorAt;
 
+    // ── 自评去重（C5）──
+    private string _ratingKey = "";      // 当前 rating 面板对应的 stimulus_id#run.index
+    private string _ratedKey = "";       // 已提交成功的 key；阶段一变就清空
+
     // ── 呈现器 ──
     private AssetCache _cache;
     private EventReporter _events;
@@ -134,6 +198,25 @@ public class StimulusPlayer : MonoBehaviour
     private GameObject _fixRoot;
     private Text _fixText;
     private RatingPanel _rating;
+    private GameObject _idleRoot;
+    private Text _idleTitle, _idleBody;
+    private float _idleNextRefresh;
+
+    private void Awake()
+    {
+        // AfterSceneLoad 时场景物体的 Awake 已经跑过、Start 还没跑：现在禁用，它们的 Start 就不会建面板 / 激光 / 推流
+        if (AppMode.CollectionOnly) SuspendLegacy();
+        BackendConfig.Changed += OnBackendChanged;
+        OVRPermissionsRequester.PermissionGranted += OnPermissionGranted;
+    }
+
+    private void SuspendLegacy()
+    {
+        foreach (var ui in FindObjectsByType<VREmotionSelectionUI>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            ui.SuspendForCollection();
+        foreach (var fc in FindObjectsByType<QuestProFaceCapture>(FindObjectsInactive.Include, FindObjectsSortMode.None))
+            fc.SuspendForCollection();
+    }
 
     private void Start()
     {
@@ -143,38 +226,346 @@ public class StimulusPlayer : MonoBehaviour
         _gray = new Texture2D(4, 2, TextureFormat.RGB24, false);
         SetGrayLevel(grayLevel);
 
+        Debug.Log($"[StimPlayer] 启动 app_version={Application.version} instance_id={InstanceId} "
+                  + $"backend={BackendConfig.BaseUrl} transport={BackendConfig.Transport}");
+        RequestPermissions();
+        FindFace();
+        EnsureEyeGaze();
+        ApplyTrackingOrigin();
+        ApplyDisplayFrequency();
+
         StartCoroutine(PollLoop());
         StartCoroutine(ReportLoop());
         StartCoroutine(_cache.PrefetchLoop(() => _st?.prefetch));
         StartCoroutine(FeaUploadLoop());
         StartCoroutine(_events.Loop(() => _clockKnown ? _clockOffset : (long?)null));
+        StartCoroutine(BackendConfig.ProbeLoop());
+        StartCoroutine(HousekeepingLoop());
+    }
+
+    // ── 权限 / 追踪设置 ──────────────────────────────────────────────
+    private void RequestPermissions()
+    {
+        OVRPermissionsRequester.Request(new[]
+        {
+            OVRPermissionsRequester.Permission.FaceTracking,
+            OVRPermissionsRequester.Permission.EyeTracking,
+        });
+        Debug.Log($"[StimPlayer] 请求权限：面部追踪 {(FacePerm ? "已授予" : "未授予")}，眼动追踪 {(EyePerm ? "已授予" : "未授予")}");
+    }
+
+    private static bool FacePerm => OVRPermissionsRequester.IsPermissionGranted(OVRPermissionsRequester.Permission.FaceTracking);
+    private static bool EyePerm => OVRPermissionsRequester.IsPermissionGranted(OVRPermissionsRequester.Permission.EyeTracking);
+
+    // 可能不在主线程上回调：只置标志
+    private void OnPermissionGranted(string permissionId)
+    {
+        if (permissionId == OVRPermissionsRequester.FaceTrackingPermission) _faceGrantPending = true;
+        else if (permissionId == OVRPermissionsRequester.EyeTrackingPermission) _eyeGrantPending = true;
+    }
+
+    private void HandlePermissionGrants()
+    {
+        if (_faceGrantPending)
+        {
+            _faceGrantPending = false;
+            Debug.Log("[StimPlayer] 面部追踪权限已授予，重新启用 OVRFaceExpressions");
+            Restart(FindFace());
+            _faceRetryAt = Time.realtimeSinceStartup + 5f;
+        }
+        if (_eyeGrantPending)
+        {
+            _eyeGrantPending = false;
+            Debug.Log("[StimPlayer] 眼动追踪权限已授予，重新启用 OVREyeGaze");
+            Restart(_gazeL);
+            Restart(_gazeR);
+            _eyeRetryAt = Time.realtimeSinceStartup + 5f;
+        }
+    }
+
+    // 先 disable 再 enable：OnEnable 里会重新 StartFaceTracking2 / StartEyeTracking
+    private static void Restart(Behaviour b)
+    {
+        if (b == null) return;
+        b.enabled = false;
+        b.enabled = true;
+    }
+
+    // 运行中用 adb pm grant 授权时不会有回调：每秒看一眼，权限在但组件被它自己关掉了就再启用（5 秒一次，免得刷屏）
+    private void EnsureTrackersEnabled()
+    {
+        // 编辑器里权限恒为「已授予」，组件关掉多半是没连头显，重试只会刷警告
+        if (Application.isEditor) return;
+        float now = Time.realtimeSinceStartup;
+        var face = FindFace();
+        if (face != null && !face.enabled && FacePerm && now >= _faceRetryAt)
+        {
+            _faceRetryAt = now + 5f;
+            face.enabled = true;
+            Debug.Log("[StimPlayer] 面部追踪权限在但 OVRFaceExpressions 未启用：重新启用" + (face.enabled ? "成功" : "失败"));
+        }
+        if (EyePerm && now >= _eyeRetryAt && ((_gazeL != null && !_gazeL.enabled) || (_gazeR != null && !_gazeR.enabled)))
+        {
+            _eyeRetryAt = now + 5f;
+            if (_gazeL != null && !_gazeL.enabled) _gazeL.enabled = true;
+            if (_gazeR != null && !_gazeR.enabled) _gazeR.enabled = true;
+        }
+    }
+
+    private OVRFaceExpressions FindFace()
+    {
+        if (_face != null) return _face;
+        _face = FindFirstObjectByType<OVRFaceExpressions>(FindObjectsInactive.Exclude);
+        if (_face == null) _face = gameObject.AddComponent<OVRFaceExpressions>();   // 场景里没挂就自己挂一个
+        return _face;
+    }
+
+    // 场景里已有左右眼的 OVREyeGaze 就用它们；没有就在本物体下各加一个（不改任何 Transform，只负责启停眼动追踪）
+    private void EnsureEyeGaze()
+    {
+        foreach (var g in FindObjectsByType<OVREyeGaze>(FindObjectsInactive.Exclude, FindObjectsSortMode.None))
+        {
+            if (g.Eye == OVREyeGaze.EyeId.Left && _gazeL == null) _gazeL = g;
+            else if (g.Eye == OVREyeGaze.EyeId.Right && _gazeR == null) _gazeR = g;
+        }
+        if (_gazeL == null) _gazeL = MakeGaze("EyeGazeL", OVREyeGaze.EyeId.Left);
+        if (_gazeR == null) _gazeR = MakeGaze("EyeGazeR", OVREyeGaze.EyeId.Right);
+    }
+
+    private OVREyeGaze MakeGaze(string name, OVREyeGaze.EyeId eye)
+    {
+        var go = new GameObject(name);
+        go.transform.SetParent(transform, false);
+        var g = go.AddComponent<OVREyeGaze>();
+        g.Eye = eye;
+        g.ApplyPosition = false;
+        g.ApplyRotation = false;
+        g.TrackingMode = OVREyeGaze.EyeTrackingMode.TrackingSpace;
+        return g;
+    }
+
+    // 追踪原点改成 FloorLevel：ScenePrefabPresenter 把 trackingSpace.y 当地面，EyeLevel 下整间屋子会浮在眼睛高度
+    private void ApplyTrackingOrigin()
+    {
+        if (_originSet || OVRManager.instance == null) return;
+        _originSet = true;
+        if (OVRManager.instance.trackingOriginType != OVRManager.TrackingOrigin.FloorLevel)
+        {
+            OVRManager.instance.trackingOriginType = OVRManager.TrackingOrigin.FloorLevel;
+            Debug.Log("[StimPlayer] 追踪原点设为 FloorLevel");
+        }
+    }
+
+    private void ApplyDisplayFrequency()
+    {
+        float[] av = OVRPlugin.systemDisplayFrequenciesAvailable;
+        bool has90 = false;
+        var list = new StringBuilder();
+        foreach (float f in av)
+        {
+            if (Mathf.Abs(f - 90f) < 0.5f) has90 = true;
+            if (list.Length > 0) list.Append(',');
+            list.Append(f.ToString("0.#", Inv));
+        }
+        if (has90 && Mathf.Abs(OVRPlugin.systemDisplayFrequency - 90f) > 0.5f) OVRPlugin.systemDisplayFrequency = 90f;
+        Debug.Log($"[StimPlayer] 显示刷新率可选 [{list}]，{(has90 ? "请求 90 Hz" : "没有 90 Hz，保持不变")}");
+    }
+
+    /// <summary>实际显示刷新率（Hz）。OVRPlugin 取不到（编辑器）时用屏幕刷新率。</summary>
+    private static float DisplayHz
+    {
+        get
+        {
+            float f = OVRPlugin.systemDisplayFrequency;
+            if (f <= 0f) f = (float)Screen.currentResolution.refreshRateRatio.value;
+            return f;
+        }
+    }
+
+    private IEnumerator HousekeepingLoop()
+    {
+        var wait = new WaitForSeconds(1f);
+        while (true)
+        {
+            yield return wait;
+            EnsureTrackersEnabled();
+            ApplyTrackingOrigin();
+            if (!_displayLogged && Time.realtimeSinceStartup > 3f)
+            {
+                _displayLogged = true;
+                Debug.Log($"[StimPlayer] 实际显示刷新率 {DisplayHz:0.#} Hz");
+            }
+        }
     }
 
     // ── FEA 采集 ────────────────────────────────────────────────────
+    private static float Fin(float v) => float.IsNaN(v) || float.IsInfinity(v) ? 0f : v;
+
+    // 角度：非有限值写 null，其余折算到 −180..180
+    private static void AppendAngle(StringBuilder sb, float deg)
+    {
+        if (float.IsNaN(deg) || float.IsInfinity(deg)) sb.Append(",null");
+        else sb.Append(',').Append(Mathf.DeltaAngle(0f, deg).ToString("0.##", Inv));
+    }
+
+    private static void AppendOrNull(StringBuilder sb, float v, string fmt)
+    {
+        if (float.IsNaN(v) || float.IsInfinity(v)) sb.Append(",null");
+        else sb.Append(',').Append(v.ToString(fmt, Inv));
+    }
+
+    /// <summary>注视方向（相对头部的旋转）→ (yaw, pitch)，度；yaw 向右为正，pitch 向下为正（Unity 欧拉 x）。</summary>
+    public static Vector2 GazeYawPitch(Quaternion relToHead)
+    {
+        Vector3 d = relToHead * Vector3.forward;
+        return new Vector2(Mathf.Atan2(d.x, d.z) * Mathf.Rad2Deg, -Mathf.Asin(Mathf.Clamp(d.y, -1f, 1f)) * Mathf.Rad2Deg);
+    }
+
+    /// <summary>
+    /// 按约定 §1.4 的固定下标拼一行 FEA（84 个元素的 JSON 数组），写进 sb（先清空）。
+    /// 权重 / 置信度的非有限值写 0；注视、注视置信度、头部角度、sdkMs 传 NaN 表示「无效」，写 null。
+    /// </summary>
+    public static void BuildFeaRow(StringBuilder sb, long headsetMs, float[] w, float confLower, float confUpper,
+        int ftSrc, bool eyeValid, float glYaw, float glPitch, float grYaw, float grPitch, float gazeConf,
+        float headYaw, float headPitch, float headRoll, double sdkMs)
+    {
+        int n = (int)OVRFaceExpressions.FaceExpression.Max;   // 70
+        sb.Clear();
+        sb.Append('[').Append(headsetMs);                                           // 0 headset_ms
+        for (int i = 0; i < n; i++)                                                 // 1..70 f0..f69
+            sb.Append(',').Append(Fin(w != null && i < w.Length ? w[i] : 0f).ToString("0.####", Inv));
+        sb.Append(',').Append(Fin(confLower).ToString("0.###", Inv));              // 71 conf_lower
+        sb.Append(',').Append(Fin(confUpper).ToString("0.###", Inv));              // 72 conf_upper
+        sb.Append(',').Append(ftSrc);                                               // 73 ft_src
+        sb.Append(',').Append(eyeValid ? 1 : 0);                                    // 74 eye_valid
+        AppendAngle(sb, glYaw);                                                     // 75 gaze_l_yaw
+        AppendAngle(sb, glPitch);                                                   // 76 gaze_l_pitch
+        AppendAngle(sb, grYaw);                                                     // 77 gaze_r_yaw
+        AppendAngle(sb, grPitch);                                                   // 78 gaze_r_pitch
+        AppendOrNull(sb, gazeConf, "0.###");                                        // 79 gaze_conf
+        AppendAngle(sb, headYaw);                                                   // 80 head_yaw
+        AppendAngle(sb, headPitch);                                                 // 81 head_pitch
+        AppendAngle(sb, headRoll);                                                  // 82 head_roll
+        if (sdkMs > 0 && !double.IsNaN(sdkMs) && !double.IsInfinity(sdkMs))         // 83 sdk_ms
+            sb.Append(',').Append(sdkMs.ToString("0.###", Inv));
+        else sb.Append(",null");
+        sb.Append(']');
+    }
+
     private void SampleFea()
     {
-        if (Time.realtimeSinceStartup < _feaNextAt) return;
-        _feaNextAt = Time.realtimeSinceStartup + 1f / Mathf.Max(1f, feaRateHz);
-        if (_face == null)
+        var face = FindFace();
+        if (face == null || !face.ValidExpressions) return;
+        if (!OVRPlugin.GetFaceState2(OVRPlugin.Step.Render, -1, ref _faceState) || !_faceState.Status.IsValid) return;
+        float[] w = _faceState.ExpressionWeights;
+        if (w == null || w.Length < (int)OVRFaceExpressions.FaceExpression.Max) return;
+
+        long now = NowMs();
+        // 71/72 区域置信度（下半脸 / 上半脸）
+        float[] c = _faceState.ExpressionWeightConfidences;
+        int li = (int)OVRPlugin.FaceRegionConfidence.Lower, ui = (int)OVRPlugin.FaceRegionConfidence.Upper;
+        float cl = c != null && c.Length > li ? c[li] : 0f;
+        float cu = c != null && c.Length > ui ? c[ui] : 0f;
+        // 73 ft_src：1 视觉 / 2 音频 / 0 未知（同 OVRFaceExpressions.TryGetFaceTrackingDataSource）
+        int src = _faceState.DataSource == OVRPlugin.FaceTrackingDataSource.Visual ? 1
+                : _faceState.DataSource == OVRPlugin.FaceTrackingDataSource.Audio ? 2 : 0;
+
+        // 头部：centerEyeAnchor 在追踪空间中的旋转
+        Transform head = _rig != null ? _rig.centerEyeAnchor : null;
+        Quaternion headRot = head != null ? head.localRotation : Quaternion.identity;
+
+        // 75..78 注视（相对头部），79 两眼置信度较小值；无效为 NaN → null
+        float glY = float.NaN, glP = float.NaN, grY = float.NaN, grP = float.NaN, gconf = float.NaN;
+        if (OVRPlugin.GetEyeGazesState(OVRPlugin.Step.Render, -1, ref _gazeState)
+            && _gazeState.EyeGazes != null && _gazeState.EyeGazes.Length >= 2)
         {
-            _face = FindFirstObjectByType<OVRFaceExpressions>();
-            if (_face == null) _face = gameObject.AddComponent<OVRFaceExpressions>();   // 场景里没挂就自己挂一个
+            for (int e = 0; e < 2; e++)
+            {
+                var g = _gazeState.EyeGazes[e];
+                if (!g.IsValid) continue;
+                OVRPose p = g.Pose.ToOVRPose();                                   // 追踪空间（Unity 坐标）
+                Quaternion rel = head != null ? Quaternion.Inverse(headRot) * p.orientation
+                                              : p.ToHeadSpacePose().orientation;
+                Vector2 yp = GazeYawPitch(rel);
+                if (e == (int)OVRPlugin.Eye.Left) { glY = yp.x; glP = yp.y; } else { grY = yp.x; grP = yp.y; }
+                gconf = float.IsNaN(gconf) ? g.Confidence : Mathf.Min(gconf, g.Confidence);
+            }
         }
-        if (!_face.ValidExpressions) return;
+
+        // 80..82 head_yaw / head_pitch / head_roll
+        float hY = float.NaN, hP = float.NaN, hR = float.NaN;
+        if (head != null) { Vector3 eul = headRot.eulerAngles; hY = eul.y; hP = eul.x; hR = eul.z; }
+
+        // 83 sdk_ms：面部追踪帧自己的时间戳（OVRPlugin.FaceState.Time，秒 → 毫秒）
+        double t = _faceState.Time;
+        double sdkMs = t > 0 && !double.IsNaN(t) && !double.IsInfinity(t) ? t * 1000.0 : double.NaN;
+
+        BuildFeaRow(_rowSb, now, w, cl, cu, src, _faceState.Status.IsEyeFollowingBlendshapesValid,
+                    glY, glP, grY, grP, gconf, hY, hP, hR, sdkMs);
+
         _feaLastValidAt = Time.realtimeSinceStartup;
-        int n = (int)OVRFaceExpressions.FaceExpression.Max;   // 70
-        var sb = new StringBuilder(n * 7 + 20);
-        sb.Append('[').Append(NowMs());
-        var inv = System.Globalization.CultureInfo.InvariantCulture;
-        for (int i = 0; i < n; i++)
-            sb.Append(',').Append(_face[(OVRFaceExpressions.FaceExpression)i].ToString("0.####", inv));
-        // 区域置信度（下半脸 / 上半脸），后端写进 fea.csv 的 conf_lower / conf_upper
-        _face.TryGetWeightConfidence(OVRFaceExpressions.FaceRegionConfidence.Lower, out float cl);
-        _face.TryGetWeightConfidence(OVRFaceExpressions.FaceRegionConfidence.Upper, out float cu);
-        sb.Append(',').Append(cl.ToString("0.###", inv)).Append(',').Append(cu.ToString("0.###", inv));
-        sb.Append(']');
-        _feaRows.Add(sb.ToString());
-        if (_feaRows.Count > FeaBacklogMax) _feaRows.RemoveRange(0, _feaRows.Count - FeaBacklogMax);
+        _lastFtSrc = src;
+        _feaTimes.Enqueue(_feaLastValidAt);
+        _feaQueue.Enqueue(new FeaRow { ms = now, json = _rowSb.ToString() });
+        TrimFeaBacklog();
+    }
+
+    private int FeaBacklog => _feaQueue.Count + (_feaInflight != null ? _feaInflight.count : 0);
+
+    // 超过 120 秒的积压：丢最旧的行。待重试的批次没在发送中时整批丢（它最旧），正在发送时只能丢队列头
+    private void TrimFeaBacklog()
+    {
+        if (FeaBacklog <= FeaBacklogMax) return;
+        long before = _feaDropped;
+        if (_feaInflight != null && !_feaSending)
+        {
+            _feaDropped += _feaInflight.count;
+            _feaInflight = null;
+        }
+        while (_feaQueue.Count > 0 && FeaBacklog > FeaBacklogMax)
+        {
+            _feaQueue.Dequeue();
+            _feaDropped++;
+        }
+        if (_feaDropped != before && Time.realtimeSinceStartup - _feaDropLogAt > 10f)
+        {
+            _feaDropLogAt = Time.realtimeSinceStartup;
+            Debug.LogWarning($"[StimPlayer] FEA 积压超过 {FeaBacklogMax} 行（约 120 秒），丢弃最旧的行，累计丢弃 {_feaDropped}");
+        }
+    }
+
+    /// <summary>最近 5 秒的实测采样率（Hz）。</summary>
+    private float FeaHz
+    {
+        get
+        {
+            float cut = Time.realtimeSinceStartup - FeaRateWindow;
+            while (_feaTimes.Count > 0 && _feaTimes.Peek() < cut) _feaTimes.Dequeue();
+            return _feaTimes.Count / FeaRateWindow;
+        }
+    }
+
+    private FeaBatch MakeBatch()
+    {
+        int k = Mathf.Min(FeaBatchMax, _feaQueue.Count);
+        var sb = new StringBuilder(k * 520 + 160);
+        long first = 0, last = 0;
+        sb.Append("{\"batch_id\":\"").Append(InstanceId).Append(':').Append(++_feaSeq).Append('"')
+          .Append(",\"offset_ms\":").Append(_clockOffset);
+        var rows = new StringBuilder(k * 520);
+        for (int i = 0; i < k; i++)
+        {
+            var r = _feaQueue.Dequeue();
+            if (i == 0) first = r.ms; else rows.Append(',');
+            last = r.ms;
+            rows.Append(r.json);
+        }
+        // rate_hz = 行数 ÷（末行 headset_ms − 首行 headset_ms）× 1000；只有一行（跨度 0）时用 5 秒实测值
+        float rate = last > first ? k * 1000f / (last - first) : FeaHz;
+        sb.Append(",\"rate_hz\":").Append(rate.ToString("0.##", Inv))
+          .Append(",\"display_hz\":").Append(DisplayHz.ToString("0.#", Inv))
+          .Append(",\"rows\":[").Append(rows).Append("]}");
+        return new FeaBatch { id = InstanceId + ":" + _feaSeq, count = k, json = sb.ToString() };
     }
 
     private IEnumerator FeaUploadLoop()
@@ -183,18 +574,20 @@ public class StimulusPlayer : MonoBehaviour
         while (true)
         {
             yield return wait;
-            if (_feaRows.Count == 0) continue;
-            var batch = new List<string>(_feaRows);
-            _feaRows.Clear();
-            string json = "{\"offset_ms\":" + (_clockKnown ? _clockOffset : 0)
-                        + ",\"rate_hz\":" + feaRateHz.ToString(System.Globalization.CultureInfo.InvariantCulture)
-                        + ",\"rows\":[" + string.Join(",", batch) + "]}";
-            bool ok = false;
-            yield return StimNet.Post("/api/stimlib/fea", json, (code, _) => ok = code == 200);
-            if (!ok)                                     // 失败就放回队首，下一秒连同新数据一起重发
+            // 时钟偏移未知：不上传，数据留在积压队列（offset 写 0 会让这些行落到错误的服务器时间上）
+            while (_clockKnown && (_feaInflight != null || _feaQueue.Count > 0))
             {
-                _feaRows.InsertRange(0, batch);
-                if (_feaRows.Count > FeaBacklogMax) _feaRows.RemoveRange(0, _feaRows.Count - FeaBacklogMax);
+                if (_feaInflight == null) _feaInflight = MakeBatch();
+                var b = _feaInflight;
+                bool ok = false;
+                _feaSending = true;
+                // abortOnFailover：后端切换时中止，下一秒按同一个 batch_id 走新地址重发（后端按 batch_id 去重）
+                yield return StimNet.Post("/api/stimlib/fea", b.json, (code, _) => ok = code == 200,
+                                          FeaTimeoutFor(b.count), abortOnFailover: true);
+                _feaSending = false;
+                if (!ok) break;                          // 失败 / 被中止：下一秒原样重试（同一个 batch_id）
+                if (_feaInflight == b) _feaInflight = null;
+                if (_feaQueue.Count < FeaBatchMax / 2) break;   // 积压不多就等下一秒；积压多就连着补传
             }
         }
     }
@@ -209,12 +602,44 @@ public class StimulusPlayer : MonoBehaviour
         _clockKnown = true;
     }
 
+    // 换了后端地址：往返时间样本作废（偏移沿用到新样本进来为止，通常同一台服务器）。
+    // 旧地址失效（failover）时，还在旧地址上等的请求不会自己改道：中止能安全重发的那些——
+    // FEA 批次（同一 batch_id 下一秒走新地址重发）、状态回报（快照）、正在进行的刺激下载（AssetCache 走新地址重下）。
+    // 事件 / 自评不中止：它们不保证幂等，等自己的 8 秒超时后再重试。
+    // 从备用地址切回首选地址时备用地址仍然通，不中止。
+    private void OnBackendChanged(string oldUrl, string newUrl)
+    {
+        _sync.Clear();
+        int posts = 0;
+        bool dl = false;
+        if (BackendConfig.LastSwitchFromFailure)
+        {
+            posts = StimNet.AbortInFlight(oldUrl);
+            dl = _cache != null && _cache.AbortForBackendSwitch(oldUrl);
+        }
+        Debug.Log($"[StimPlayer] 后端地址 {oldUrl} → {newUrl}，重置对时样本"
+                  + (BackendConfig.LastSwitchFromFailure ? $"；中止旧地址上的在途请求 {posts} 个{(dl ? "、下载 1 个" : "")}" : ""));
+    }
+
+    // 应用从暂停（摘下头显休眠等）/ 失焦恢复：重开 failover 计时窗口。
+    // realtimeSinceStartup 在暂停期间照样走，不重开的话恢复后第一轮轮询还没回来就会被判成「5 秒没有成功」。
+    private void OnApplicationPause(bool paused)
+    {
+        if (!paused) BackendConfig.NotifyResumed("应用从暂停恢复");
+    }
+
+    private void OnApplicationFocus(bool focus)
+    {
+        if (focus) BackendConfig.NotifyResumed("应用重新获得焦点");
+    }
+
     private bool EnsureRig()
     {
         if (_rig != null) return true;
         _rig = FindFirstObjectByType<OVRCameraRig>();
         if (_rig == null) return false;
         _eyeCamera = _rig.centerEyeAnchor != null ? _rig.centerEyeAnchor.GetComponent<Camera>() : Camera.main;
+        ApplyTrackingOrigin();
         BuildUi();
         return true;
     }
@@ -225,37 +650,51 @@ public class StimulusPlayer : MonoBehaviour
         var wait = new WaitForSeconds(Mathf.Max(0.1f, pollSeconds));
         while (true)
         {
-            using (var req = UnityWebRequest.Get(Base + "/api/stimlib/playback?client=vr"))
+            string url = Base;
+            using (var req = UnityWebRequest.Get(url + "/api/stimlib/playback?client=vr"))
             {
-                req.timeout = 5;
+                req.timeout = 3;
                 long t0 = NowMs();
                 yield return req.SendWebRequest();
                 long t1 = NowMs();
+                PbState st = null;
                 if (req.result == UnityWebRequest.Result.Success)
                 {
-                    PbState st = null;
                     try { st = JsonUtility.FromJson<PbState>(req.downloadHandler.text); } catch { st = null; }
-                    if (st != null)
-                    {
-                        UpdateClock(t0, t1, st.server_ms);
-                        Apply(st);
-                    }
                 }
+                bool ok = st != null;
+                BackendConfig.ReportPoll(url, ok);
+                if (ok)
+                {
+                    _lastPollOkAt = Time.realtimeSinceStartup;
+                    _lastPollError = "";
+                    if (url == Base) UpdateClock(t0, t1, st.server_ms);   // 切换地址前发出的请求不进对时样本
+                    try { Apply(st); }
+                    catch (System.Exception e) { Debug.LogException(e); }   // 一次异常不能让轮询协程整个停掉
+                }
+                else _lastPollError = string.IsNullOrEmpty(req.error) ? "bad response" : req.error;
             }
             yield return wait;
         }
     }
 
+    private bool BackendConnected => _lastPollOkAt >= 0f && Time.realtimeSinceStartup - _lastPollOkAt < 3f;
+
     private static bool Has(StimSpec s) => StimSpec.Has(s);
+
+    private static string RatingKey(PbState st) =>
+        (Has(st.stimulus) ? st.stimulus.id : "") + "#" + (st.run != null ? st.run.index : -1);
 
     private void Apply(PbState st)
     {
         _st = st;
         if (!string.IsNullOrEmpty(st.lang)) _lang = st.lang;
+        if (st.phase != "rating") _ratedKey = "";        // 阶段变了：不再拦同一刺激的 rating
 
         if (st.mode == "idle" && (st.phase == "idle" || string.IsNullOrEmpty(st.phase)))
         {
             Release();
+            MarkApplied(st);
             return;
         }
         if (!EnsureRig()) return;
@@ -279,10 +718,17 @@ public class StimulusPlayer : MonoBehaviour
                 SetGrayLevel(_lastLuma >= 0 ? _lastLuma : grayLevel);
                 SetSky(_gray);
                 ShowFixation(false, "");
-                if (Has(st.stimulus) && st.stimulus.RatingMode != "none" && _rating != null)
-                    _rating.Show(st.stimulus.id, st.stimulus.RatingMode,
-                                 st.rating_opts != null && st.rating_opts.require_label7,
-                                 st.rating_opts != null && st.rating_opts.ask_intensity);
+                {
+                    string key = RatingKey(st);
+                    if (key == _ratedKey) { HideRating(); break; }   // 刚提交成功，迟到的旧回包：不再弹面板（C5）
+                    if (Has(st.stimulus) && st.stimulus.RatingMode != "none" && _rating != null)
+                    {
+                        _ratingKey = key;
+                        _rating.Show(st.stimulus.id, st.stimulus.RatingMode,
+                                     st.rating_opts != null && st.rating_opts.require_label7,
+                                     st.rating_opts != null && st.rating_opts.ask_intensity);
+                    }
+                }
                 break;
             case "done":
                 StopMedia();
@@ -334,6 +780,19 @@ public class StimulusPlayer : MonoBehaviour
                 ShowFixation(true, "+");
                 break;
         }
+        MarkApplied(st);
+    }
+
+    // phase_seen / version_seen：头显已经应用的阶段与状态版本
+    private void MarkApplied(PbState st)
+    {
+        _phaseSeen = st.phase ?? "";
+        _versionSeen = st.version;
+    }
+
+    private void OnRatingSubmitted(string stimId)
+    {
+        if (!string.IsNullOrEmpty(_ratingKey) && _ratingKey.StartsWith(stimId + "#")) _ratedKey = _ratingKey;
     }
 
     // ── 天空盒接管 / 还原 ──────────────────────────────────────────
@@ -341,6 +800,7 @@ public class StimulusPlayer : MonoBehaviour
     {
         if (_active) return;
         _active = true;
+        ShowIdleCard(false);
         _origSkybox = RenderSettings.skybox;
         var mat = Resources.Load<Material>("PanoramaSkybox");
         if (mat != null) _skyboxMat = new Material(mat);
@@ -596,28 +1056,59 @@ public class StimulusPlayer : MonoBehaviour
         }
     }
 
+    private string FtSrcName =>
+        Time.realtimeSinceStartup - _feaLastValidAt >= 2f ? "none"
+        : _lastFtSrc == 1 ? "visual" : _lastFtSrc == 2 ? "audio" : "none";
+
+    private static bool UserPresent => OVRManager.instance != null ? OVRManager.instance.isUserPresent : OVRPlugin.userPresent;
+
+    private static string B(bool v) => v ? "true" : "false";
+
     private IEnumerator ReportOnce()
     {
         float pos = _cur != null ? _cur.Position : 0f;
-        var sb = new StringBuilder();
+        var sb = new StringBuilder(512);
         sb.Append("{\"stimulus_id\":\"").Append(StimNet.Esc(_curId)).Append("\",\"state\":\"").Append(StimNet.Esc(_hsState))
           .Append("\",\"kind\":\"").Append(StimNet.Esc(_curKind))
-          .Append("\",\"position_s\":").Append(pos.ToString(System.Globalization.CultureInfo.InvariantCulture))
-          .Append(",\"onset_headset_ms\":").Append(_onsetMs > 0 ? _onsetMs.ToString() : "null")
+          .Append("\",\"position_s\":").Append(Fin(pos).ToString(Inv))
+          .Append(",\"onset_headset_ms\":").Append(_onsetMs > 0 ? _onsetMs.ToString(Inv) : "null")
           .Append(",\"error\":\"").Append(StimNet.Esc(_hsError))
-          .Append("\",\"fea_ok\":").Append(Time.realtimeSinceStartup - _feaLastValidAt < 2f ? "true" : "false")
-          .Append(",\"clock_offset_ms\":").Append(_clockKnown ? _clockOffset.ToString() : "null")
+          .Append("\",\"fea_ok\":").Append(B(Time.realtimeSinceStartup - _feaLastValidAt < 2f))
+          .Append(",\"clock_offset_ms\":").Append(_clockKnown ? _clockOffset.ToString(Inv) : "null")
           .Append(",\"cached_ids\":[");
         bool first = true;
         if (_cache != null)
             foreach (var id in _cache.CachedIds) { if (!first) sb.Append(','); sb.Append('"').Append(StimNet.Esc(id)).Append('"'); first = false; }
-        sb.Append("]}");
-        yield return StimNet.Post("/api/stimlib/playback/status", sb.ToString(), null);
+        sb.Append(']');
+        // ── 约定 §1.5 新增字段 ──
+        float batt = SystemInfo.batteryLevel;
+        sb.Append(",\"app_version\":\"").Append(StimNet.Esc(Application.version)).Append('"')
+          .Append(",\"instance_id\":\"").Append(InstanceId).Append('"')
+          .Append(",\"ft_perm\":").Append(B(FacePerm))
+          .Append(",\"et_perm\":").Append(B(EyePerm))
+          .Append(",\"ft_src\":\"").Append(FtSrcName).Append('"')
+          .Append(",\"fea_hz\":").Append(FeaHz.ToString("0.#", Inv))
+          .Append(",\"display_hz\":").Append(DisplayHz.ToString("0.#", Inv))
+          .Append(",\"backlog\":").Append(FeaBacklog)
+          .Append(",\"dropped\":").Append(_feaDropped)
+          .Append(",\"backend_url\":\"").Append(StimNet.Esc(BackendConfig.BaseUrl)).Append('"')
+          .Append(",\"transport\":\"").Append(BackendConfig.Transport).Append('"')
+          .Append(",\"battery\":").Append((batt >= 0f && !float.IsNaN(batt) ? batt : -1f).ToString("0.##", Inv))
+          .Append(",\"battery_state\":\"").Append(SystemInfo.batteryStatus.ToString()).Append('"')
+          .Append(",\"user_present\":").Append(B(UserPresent))
+          .Append(",\"phase_seen\":\"").Append(StimNet.Esc(_phaseSeen)).Append('"')
+          .Append(",\"version_seen\":").Append(_versionSeen)
+          // 约定之外的附加字段（只增不改）：手柄是否连着（C14）、设备型号（X10）
+          .Append(",\"controller\":").Append(B(RatingPanel.ControllerConnected))
+          .Append(",\"device\":\"").Append(StimNet.Esc(SystemInfo.deviceModel)).Append('"');
+        sb.Append('}');
+        // 状态是快照，被 failover 中止了下一秒就会发新的
+        yield return StimNet.Post("/api/stimlib/playback/status", sb.ToString(), null, abortOnFailover: true);
     }
 
     private string L(string zh, string ja, string en) => StimText.L(_lang, zh, ja, en);
 
-    // ── UI：注视点 / 提示 ───────────────────────────────────────────
+    // ── UI：注视点 / 提示 / 空闲状态卡 ─────────────────────────────
     private void BuildUi()
     {
         _fixRoot = new GameObject("StimPlayerFixation");
@@ -631,6 +1122,105 @@ public class StimulusPlayer : MonoBehaviour
         _fixRoot.SetActive(false);
 
         _rating = new RatingPanel(this, _rig, _eyeCamera, panelWidth, panelDistance, () => _lang, PlaceInFront);
+        _rating.OnSubmitted = OnRatingSubmitted;
+
+        BuildIdleCard();
+    }
+
+    // 空闲状态卡（约定 §1.6）：mode=idle 或连不上后端时显示在正前方，实验开始后隐藏
+    private void BuildIdleCard()
+    {
+        _idleRoot = new GameObject("StimPlayerIdleCard");
+        var c = _idleRoot.AddComponent<Canvas>();
+        c.renderMode = RenderMode.WorldSpace;
+        c.worldCamera = _eyeCamera;
+        var r = _idleRoot.GetComponent<RectTransform>();
+        r.sizeDelta = new Vector2(1200, 520);
+        _idleRoot.transform.localScale = Vector3.one * (0.9f / 1200f);   // 0.9 m 宽
+
+        var bg = new GameObject("Bg");
+        bg.transform.SetParent(r, false);
+        var bgr = bg.AddComponent<RectTransform>();
+        bgr.anchorMin = Vector2.zero; bgr.anchorMax = Vector2.one; bgr.offsetMin = bgr.offsetMax = Vector2.zero;
+        var bgi = bg.AddComponent<Image>();
+        ModernUI.Round(bgi, 36f);
+        bgi.color = new Color(0.06f, 0.07f, 0.09f, 0.85f);
+        bgi.raycastTarget = false;
+
+        _idleTitle = StimUi.MakeText(r, "", 54, new Vector2(0, 190), new Vector2(1120, 90), Color.white);
+        _idleBody = StimUi.MakeText(r, "", 34, new Vector2(0, -50), new Vector2(1120, 380), new Color(0.85f, 0.88f, 0.95f),
+                                    TextAnchor.UpperLeft);
+        _idleRoot.SetActive(false);
+    }
+
+    private void ShowIdleCard(bool show)
+    {
+        if (_idleRoot == null) return;
+        if (show && !_idleRoot.activeSelf) PlaceInFront(_idleRoot, 1.6f, -0.05f);
+        if (_idleRoot.activeSelf != show) _idleRoot.SetActive(show);
+    }
+
+    private void UpdateIdleCard()
+    {
+        if (_idleRoot == null || _rig == null) return;
+        bool show = !_active;
+        ShowIdleCard(show);
+        if (!show) return;
+
+        // 转头太多就重新摆到正前方
+        Transform eye = _rig.centerEyeAnchor;
+        if (eye != null)
+        {
+            Vector3 fwd = eye.forward; fwd.y = 0f;
+            if (fwd.sqrMagnitude > 1e-4f && Vector3.Angle(fwd.normalized, _idleRoot.transform.forward) > 45f)
+                PlaceInFront(_idleRoot, 1.6f, -0.05f);
+        }
+
+        if (Time.realtimeSinceStartup < _idleNextRefresh) return;
+        _idleNextRefresh = Time.realtimeSinceStartup + 0.5f;
+
+        string url = BackendConfig.BaseUrl;
+        string tr = BackendConfig.Transport;
+        var sb = new StringBuilder(256);
+        if (BackendConnected)
+        {
+            _idleTitle.text = L("等待实验开始", "実験開始を待っています", "Waiting for the experiment to start");
+            sb.Append(L("后端：", "バックエンド：", "Backend: ")).Append(url).Append("（").Append(tr).Append("）")
+              .Append(L("  已连接", "  接続済み", "  connected"));
+        }
+        else
+        {
+            bool starting = _lastPollOkAt < 0f && Time.realtimeSinceStartup < 5f;
+            _idleTitle.text = starting ? L("正在连接后端…", "バックエンドに接続中…", "Connecting to backend…")
+                                       : L("后端未连接：", "バックエンド未接続：", "Backend not connected: ") + url;
+            sb.Append(L("后端：", "バックエンド：", "Backend: ")).Append(url).Append("（").Append(tr).Append("）");
+            if (!string.IsNullOrEmpty(_lastPollError)) sb.Append("\n  ").Append(_lastPollError);
+            sb.Append('\n').Append(tr == "usb"
+                ? L("  请检查 USB 线、adb reverse tcp:9500 tcp:9500、start.bat",
+                    "  USB ケーブル・adb reverse tcp:9500 tcp:9500・start.bat を確認してください",
+                    "  Check the USB cable, adb reverse tcp:9500 tcp:9500 and start.bat")
+                : L("  请检查 Wi-Fi 与服务器上的 start.bat",
+                    "  Wi-Fi とサーバーの start.bat を確認してください",
+                    "  Check Wi-Fi and start.bat on the server"));
+        }
+
+        sb.Append('\n').Append("FEA：");
+        float hz = FeaHz;
+        string src = FtSrcName;
+        if (src == "visual") sb.Append(L("正常", "正常", "OK")).Append(' ').Append(hz.ToString("0", Inv)).Append(" Hz");
+        else if (src == "audio") sb.Append(L("音频驱动（不可用，请检查面部追踪设置）", "音声駆動（使用不可。顔トラッキング設定を確認）",
+                                             "audio-driven (unusable, check face tracking settings)"));
+        else sb.Append(L("无数据（请戴好头显）", "データなし（ヘッドセットを正しく装着してください）", "no data (put the headset on)"));
+        if (FeaBacklog > 0 || _feaDropped > 0)
+            sb.Append(L("  积压 ", "  未送信 ", "  backlog ")).Append(FeaBacklog)
+              .Append(L("  丢弃 ", "  破棄 ", "  dropped ")).Append(_feaDropped);
+
+        sb.Append('\n').Append(L("权限：面部追踪 ", "権限：顔トラッキング ", "Permissions: face ")).Append(FacePerm ? "○" : "×")
+          .Append(L("  眼动追踪 ", "  視線トラッキング ", "  eye ")).Append(EyePerm ? "○" : "×");
+        sb.Append('\n').Append(L("对时：", "時刻同期：", "Clock: "))
+          .Append(_clockKnown ? _clockOffset.ToString(Inv) + " ms" : L("未知", "未取得", "unknown"));
+        sb.Append('\n').Append("v").Append(Application.version).Append("  ID ").Append(InstanceId);
+        _idleBody.text = sb.ToString();
     }
 
     private void PlaceInFront(GameObject go, float dist, float yOffset)
@@ -659,12 +1249,21 @@ public class StimulusPlayer : MonoBehaviour
 
     private void Update()
     {
+        HandlePermissionGrants();
         SampleFea();
         _rating?.Tick();
+        if (_rig == null && Time.realtimeSinceStartup >= _nextRigSearch)
+        {
+            _nextRigSearch = Time.realtimeSinceStartup + 0.5f;
+            EnsureRig();
+        }
+        UpdateIdleCard();
     }
 
     private void OnDestroy()
     {
+        BackendConfig.Changed -= OnBackendChanged;
+        OVRPermissionsRequester.PermissionGranted -= OnPermissionGranted;
         _cur?.End();
         _pre?.End();
     }

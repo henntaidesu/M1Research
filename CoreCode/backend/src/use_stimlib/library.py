@@ -138,14 +138,14 @@ def delete_pair(pair_id: str) -> bool:
     return True
 
 
-def append_rating(row: dict) -> None:
+def append_rating(row: dict) -> str:
+    """追加一行到 ratings.csv（跨会话汇总）。文件被占用时重试、再退到 ratings.pending.csv（safe_io）。
+
+    返回 "ok" / "pending" / "failed"；不抛 OSError——写汇总表失败不能让头显的评分请求失败。
+    """
+    from . import safe_io
     with _LOCK:
-        new = not RATINGS_PATH.exists()
-        with open(RATINGS_PATH, "a", encoding="utf-8", newline="") as f:
-            w = csv.DictWriter(f, fieldnames=RATING_FIELDS, extrasaction="ignore")
-            if new:
-                w.writeheader()
-            w.writerow(row)
+        return safe_io.append_row(RATINGS_PATH, RATING_FIELDS, [row.get(k, "") for k in RATING_FIELDS])
 
 
 def read_ratings() -> list:

@@ -11,15 +11,18 @@
 //
 // 能做到与做不到，说清楚：
 //   ✔ 关闭显示超时（Screen.sleepTimeout）—— 一直亮着不自动黑屏
-//   ✔ 失焦仍继续运行（Application.runInBackground）
+//   ✘ Application.runInBackground 在 Android 上**不起作用**（Unity 文档写明忽略）。头显失焦（弹出系统菜单）
+//     时 App 仍在跑，靠的是 AndroidManifest 里的 com.oculus.vr.focusaware，不是这个属性。下面仍设置它，
+//     只是为了编辑器 / PC 上的行为一致。
 //   ✘ **摘下头显时的自动休眠管不了**：那是接近传感器 + 系统电源策略，
 //     App 层无权覆盖。需要在设备侧处理：
 //       - 头显 设置 → 电源/显示 里把息屏时间调长；
-//       - 开发者模式下可试（随系统版本可能已失效，非官方保证）：
-//           adb shell am broadcast -a com.oculus.vrpowermanager.prox_close   # 关接近传感器
-//           adb shell am broadcast -a com.oculus.vrpowermanager.prox_open    # 恢复
-//     采集时如果要摘下头显放桌上，务必先确认上面这条对当前固件仍有效，
-//     否则时间轴会断。
+//       - 开发者模式下可用（tools/quest.ps1 prox off|on 封装了这两条）：
+//           adb shell am broadcast -a com.oculus.vrpowermanager.prox_close          # 停用接近传感器（摘下也不睡）
+//           adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable  # 恢复正常
+//         注意 prox_open 不是「恢复」：它模拟「头显被摘下」，会让头显进入休眠、FEA 断流。
+//     停用传感器后，摘下头显就不会在数据里表现为一段干净的暂停（后端靠 user_present 判断戴没戴），
+//     实验中是否停用由操作员权衡。
 
 using UnityEngine;
 
@@ -52,7 +55,7 @@ public class KeepHeadsetAwake : MonoBehaviour
     private static void Apply(string reason)
     {
         Screen.sleepTimeout = SleepTimeout.NeverSleep;
-        Application.runInBackground = true;
+        Application.runInBackground = true;          // Android 上无效（见文件头），仅编辑器 / PC 生效
         Debug.Log($"[KeepAwake] 已关闭显示超时（{reason}）；"
                   + "注意：摘下头显触发的休眠属系统电源策略，App 无法覆盖。");
     }

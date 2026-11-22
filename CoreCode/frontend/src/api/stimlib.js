@@ -1,4 +1,5 @@
 // 图片刺激实验流程：场景预设 → 生成 → 选图 → 实验流程 → 运行 → 数据（后端 use_stimlib）。
+// 接口约定见 Docs/采集链路真机化_接口约定_2026-11-22.md 第 2、3 节。
 
 async function call(path, { method = 'GET', body } = {}) {
   const res = await fetch(path, {
@@ -8,7 +9,12 @@ async function call(path, { method = 'GET', body } = {}) {
   })
   let data = null
   try { data = await res.json() } catch { /* 空响应 */ }
-  if (!res.ok) throw new Error(data?.error || data?.detail || `[${res.status}]`)
+  if (!res.ok) {
+    const detail = typeof data?.detail === 'string' ? data.detail : ''
+    const err = new Error(data?.error || detail || `[${res.status}]`)
+    err.status = res.status          // 调用方据此区分「旧后端没有这个接口」（404）和其他错误
+    throw err
+  }
   return data
 }
 
@@ -48,11 +54,20 @@ export const headsetStatus = () => call('/api/stimlib/playback/headset')
 export const playbackCmd = (cmd, extra = {}) =>
   call('/api/stimlib/playback/cmd', { method: 'POST', body: { cmd, ...extra } })
 export const prefetch = (ids) => call('/api/stimlib/playback/prefetch', { method: 'POST', body: { ids } })
+/** 开始前检查：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials, est_minutes}。 */
+export const preflight = (subjectId = '') =>
+  call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}`)
+/** body：{kind, subject_id, seed, consent_tier2, force, pilot, subject_info, resume_session?, ...}。 */
 export const seqStart = (params) => call('/api/stimlib/sequence/start', { method: 'POST', body: params })
 export const seqSkip = () => call('/api/stimlib/sequence/skip', { method: 'POST' })
 export const seqItems = () => call('/api/stimlib/sequence/items')
+/** 操作员代评（受试者手柄失灵时）：{stimulus_id, valence, arousal, label7, src: 'operator', ...}。 */
+export const submitRating = (body) => call('/api/stimlib/rating', { method: 'POST', body })
 
 // ⑥ 数据
 export const listSessions = () => call('/api/stimlib/sessions')
 export const sessionDetail = (subject, session) => call(`/api/stimlib/sessions/${enc(subject)}/${enc(session)}`)
+/** 会话复核（合并写入 review.json）：{exclude?, exclude_reason?, pilot?, notes?, questionnaires?}。返回合并后的结果。 */
+export const saveReview = (subject, session, body) =>
+  call(`/api/stimlib/sessions/${enc(subject)}/${enc(session)}/review`, { method: 'POST', body })
 export const compareLines = (includeManual = false) => call(`/api/stimlib/compare?include_manual=${includeManual}`)

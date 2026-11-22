@@ -1,0 +1,1805 @@
+﻿<#
+.SYNOPSIS
+  Quest Pro 头显设备脚本：构建、安装、授权、USB 隧道、启动、守护、日志（接口约定 2026-11-22 第 5 节）。
+
+.DESCRIPTION
+  用法：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> [参数]
+
+  子命令：
+    doctor                          检查 adb、设备授权、型号/系统/电量/温度、App 版本、权限、Wi-Fi、隧道、后端健康
+    build                           Unity batchmode 构建 APK（-executeMethod M1Build.BuildAndroid），日志 QuestProScene\Builds\build.log
+    install [-Apk path] [-Reinstall] adb install -r；签名冲突时 -Reinstall 卸载后重装（会丢 App 数据），装完自动 grant
+    grant                           pm grant FACE_TRACKING、EYE_TRACKING
+    tunnel                          adb reverse tcp:9500 tcp:9500，并从头显侧验证
+    launch [-Usb|-Wifi|-Url <u>]    am start -S … --es backend_url …；-Usb 先建隧道；用 pidof 确认进程已起
+    watch [-Seconds n] [-LogFile f] 守护循环：每 2 秒检查设备与隧道（丢了就重建），打印头显回报的关键字段；
+                                    设备 / 隧道 / App 进程 / 后端 / 头显回报的变化，以及摘下、ft_perm、ft_src、fea_ok、
+                                    FEA < 25 Hz、低电量都记为带时间戳的事件
+    logs [-Seconds n]               logcat 只看 Unity 和本包（含已退出实例的崩溃行）
+    prox off|on                     停用 / 恢复距离传感器
+    status [-Subject id]            打印 /api/stimlib/playback/headset 和 /api/stimlib/preflight
+    stop                            force-stop
+    up [-Seconds n] [-LogFile f]    一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch；
+                                    不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log
+
+  通用参数：-Serial <序列号>（只连一台设备时可省略，自动选）；-Force（up 忽略 doctor 错误 / build 忽略编辑器版本不符）。
+  环境变量（可选）：ADB_PATH、UNITY_EXE 指定可执行文件；M1_USER / M1_PASSWORD 在后端开了登录时用于 status/watch。
+
+  注意：
+    * 本文件必须保存为 UTF-8 带 BOM，否则 Windows PowerShell 5.1 会按 GBK 读，中文全部乱码。
+    * 兼容 Windows PowerShell 5.1：不用 &&、||、三元、??。
+    * am start 不管 App 起没起来都返回 0，所以 launch / stop 一律以 pidof 为准。
+#>
+[CmdletBinding()]
+param(
+    [Parameter(Position = 0)][string]$Command = 'help',
+    [Parameter(Position = 1)][string]$Arg = '',
+    [string]$Serial = '',
+    [string]$Apk = '',
+    [switch]$Reinstall,
+    [switch]$Usb,
+    [switch]$Wifi,
+    [string]$Url = '',
+    [string]$Subject = '',
+    [int]$Seconds = 0,
+    [string]$LogFile = '',
+    [switch]$Force
+)
+
+# ── 约定常量（与接口约定一致，勿改名）────────────────────────────────
+$Pkg = 'com.DefaultCompany.webFaceEmotionRec2'
+$Activity = 'com.unity3d.player.UnityPlayerActivity'
+$PermFace = 'com.oculus.permission.FACE_TRACKING'
+$PermEye = 'com.oculus.permission.EYE_TRACKING'
+$PermAudio = 'android.permission.RECORD_AUDIO'
+$TunnelPort = 9500                       # 头显 127.0.0.1:9500 → 本机 9500（Vite，再把 /api 反代到 9501）
+$BackendLocal = 'http://127.0.0.1:9501'  # 本机直连后端
+$ViteLocal = 'http://127.0.0.1:9500'     # 本机网页端口（头显走隧道时实际连的就是它）
+$MinFeaHz = 25                           # 开始前检查 fea_hz 门槛（约定 2.3，后端 MIN_FEA_HZ）
+
+$RepoRoot = Split-Path -Parent $PSScriptRoot
+$ProjectDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'webFaceEmotionRec2')
+$BuildDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Builds')
+$DefaultApk = [IO.Path]::Combine($BuildDir, 'm1collect.apk')
+$DefaultLogDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Logs')   # up 的 watch 日志（.gitignore 的 QuestProScene/**/Logs/ 已忽略）
+$UnityHubEditor = [IO.Path]::Combine($env:ProgramFiles, 'Unity', 'Hub', 'Editor')
+
+$script:Adb = $null
+$script:Serial = $Serial
+$script:Model = ''
+$script:Cookies = New-Object System.Net.CookieContainer
+$script:LoginTried = $false
+$script:CheckErr = 0
+$script:CheckWarn = 0
+$script:DoctorErrKeys = @()
+$script:DoctorNeedGrant = $false
+
+# ── 输出 ─────────────────────────────────────────────────────────────
+function Show-Msg {
+    param([string]$Text, [string]$Level = 'info')
+    switch ($Level) {
+        'ok' { Write-Host $Text -ForegroundColor Green }
+        'warn' { Write-Host $Text -ForegroundColor Yellow }
+        'error' { Write-Host $Text -ForegroundColor Red }
+        'title' { Write-Host $Text -ForegroundColor Cyan }
+        'dim' { Write-Host $Text -ForegroundColor DarkGray }
+        default { Write-Host $Text }
+    }
+}
+
+function Format-Label {
+    # 按显示宽度补空格（中日文算 2 格），让 doctor 的输出对齐
+    param([string]$Text, [int]$Width = 10)
+    $n = 0
+    foreach ($c in $Text.ToCharArray()) { if ([int]$c -gt 0x2E7F) { $n += 2 } else { $n += 1 } }
+    if ($n -lt $Width) { return $Text + (' ' * ($Width - $n)) }
+    return $Text
+}
+
+function Add-Check {
+    # doctor 的一行检查结果；error 计入错误并记下 key（up 据此决定是否继续）
+    param([string]$Level, [string]$Label, [string]$Text, [string]$Key = '')
+    $tag = '[信息]'
+    $color = 'Gray'
+    switch ($Level) {
+        'ok' { $tag = '[通过]'; $color = 'Green' }
+        'warn' { $tag = '[警告]'; $color = 'Yellow'; $script:CheckWarn++ }
+        'error' { $tag = '[错误]'; $color = 'Red'; $script:CheckErr++; if ($Key) { $script:DoctorErrKeys += $Key } }
+    }
+    Write-Host ('{0} {1} {2}' -f $tag, (Format-Label $Label), $Text) -ForegroundColor $color
+}
+
+function Get-NowMs { return [DateTimeOffset]::UtcNow.ToUnixTimeMilliseconds() }
+
+function Get-Prop {
+    # 安全取字段：旧后端 / 旧 App 没有的字段返回 $null，不抛错
+    param($Obj, [string]$Name)
+    if ($null -eq $Obj) { return $null }
+    if ($Obj -is [hashtable]) { return $Obj[$Name] }
+    $p = $Obj.PSObject.Properties[$Name]
+    if ($p) { return $p.Value }
+    return $null
+}
+
+function Format-Val {
+    param($v)
+    if ($null -eq $v) { return '-' }
+    if ($v -is [bool]) { if ($v) { return 'true' } else { return 'false' } }
+    if ($v -is [array]) {
+        if ($v.Count -gt 6) { return ('[{0} 项]' -f $v.Count) }
+        return ('[' + (($v | ForEach-Object { Format-Val $_ }) -join ', ') + ']')
+    }
+    if ($v -is [System.Management.Automation.PSCustomObject]) {
+        $kv = @()
+        foreach ($p in $v.PSObject.Properties) { $kv += ('{0}={1}' -f $p.Name, (Format-Val $p.Value)) }
+        return ('{' + ($kv -join ', ') + '}')
+    }
+    return [string]$v
+}
+
+# ── 进程调用（不用 PowerShell 原生调用：5.1 对带引号参数和 stderr 的处理都有坑）──
+function ConvertTo-CmdArg {
+    param([string]$A)
+    if ($A -eq '') { return '""' }
+    if ($A -notmatch '[\s"]') { return $A }
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.Append('"')
+    $bs = 0
+    foreach ($ch in $A.ToCharArray()) {
+        if ($ch -eq [char]'\') { $bs++; continue }
+        if ($ch -eq [char]'"') {
+            [void]$sb.Append('\' * ($bs * 2 + 1)); [void]$sb.Append('"'); $bs = 0; continue
+        }
+        if ($bs -gt 0) { [void]$sb.Append('\' * $bs); $bs = 0 }
+        [void]$sb.Append($ch)
+    }
+    [void]$sb.Append('\' * ($bs * 2))
+    [void]$sb.Append('"')
+    return $sb.ToString()
+}
+
+function Join-CmdArgs {
+    param([string[]]$List)
+    if (-not $List) { return '' }
+    return (($List | ForEach-Object { ConvertTo-CmdArg $_ }) -join ' ')
+}
+
+function Invoke-Exe {
+    # 跑一个外部程序，收集 stdout/stderr（UTF-8）和退出码；超时就杀掉
+    param([string]$File, [string[]]$ArgList, [int]$TimeoutMs = 20000)
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $File
+    $psi.Arguments = Join-CmdArgs $ArgList
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $psi.StandardErrorEncoding = [System.Text.Encoding]::UTF8
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try {
+        [void]$p.Start()
+    } catch {
+        $m = $_.Exception.Message
+        return [pscustomobject]@{ Code = -1; Out = ''; Err = $m; Text = $m; TimedOut = $false }
+    }
+    $so = $p.StandardOutput.ReadToEndAsync()
+    $se = $p.StandardError.ReadToEndAsync()
+    $timedOut = $false
+    if (-not $p.WaitForExit($TimeoutMs)) {
+        $timedOut = $true
+        try { $p.Kill() } catch { }
+        [void]$p.WaitForExit(3000)
+    }
+    $out = ''
+    $err = ''
+    # adb 首次拉起后台服务时，服务进程可能继承输出管道导致读不到 EOF；最多再等 3 秒，宁可丢输出也不卡死
+    try { if ($so.Wait(3000)) { $out = [string]$so.Result } } catch { }
+    try { if ($se.Wait(3000)) { $err = [string]$se.Result } } catch { }
+    $code = -1
+    if (-not $timedOut) { try { $code = $p.ExitCode } catch { } }
+    $p.Dispose()
+    $text = ($out + "`n" + $err).Trim()
+    return [pscustomobject]@{ Code = $code; Out = $out; Err = $err; Text = $text; TimedOut = $timedOut }
+}
+
+# ── adb 定位与调用 ───────────────────────────────────────────────────
+function ConvertTo-VersionKey {
+    # "6000.0.85f2" → 可排序的字符串
+    param([string]$Name)
+    $nums = [regex]::Matches($Name, '\d+') | ForEach-Object { ([int64]$_.Value).ToString('D8') }
+    return ($nums -join '.')
+}
+
+function Get-ProjectUnityVersion {
+    $f = [IO.Path]::Combine($ProjectDir, 'ProjectSettings', 'ProjectVersion.txt')
+    if (-not (Test-Path $f)) { return '' }
+    $t = [IO.File]::ReadAllText($f)
+    $m = [regex]::Match($t, 'm_EditorVersion:\s*(\S+)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+function Get-UnityEditorDirs {
+    # Unity Hub 装的编辑器：工程版本优先，其余按版本号从新到旧
+    if (-not (Test-Path $UnityHubEditor)) { return @() }
+    $dirs = @(Get-ChildItem -Path $UnityHubEditor -Directory -ErrorAction SilentlyContinue |
+            Sort-Object -Property @{ Expression = { ConvertTo-VersionKey $_.Name } } -Descending)
+    $pv = Get-ProjectUnityVersion
+    $first = @($dirs | Where-Object { $_.Name -eq $pv })
+    $rest = @($dirs | Where-Object { $_.Name -ne $pv })
+    return @($first + $rest)
+}
+
+function Get-AdbCandidates {
+    # 约定顺序：PATH → Unity Hub 编辑器自带 → %LOCALAPPDATA%\Android\Sdk；另加 MQDH 常见位置（只用于 doctor 查多版本）
+    $list = New-Object System.Collections.ArrayList
+    foreach ($c in @(Get-Command adb.exe -All -ErrorAction SilentlyContinue)) { [void]$list.Add($c.Path) }
+    foreach ($d in (Get-UnityEditorDirs)) {
+        $p = [IO.Path]::Combine($d.FullName, 'Editor', 'Data', 'PlaybackEngines', 'AndroidPlayer', 'SDK', 'platform-tools', 'adb.exe')
+        if (Test-Path $p) { [void]$list.Add($p) }
+    }
+    if ($env:LOCALAPPDATA) {
+        $p = [IO.Path]::Combine($env:LOCALAPPDATA, 'Android', 'Sdk', 'platform-tools', 'adb.exe')
+        if (Test-Path $p) { [void]$list.Add($p) }
+    }
+    return @($list)
+}
+
+function Find-Adb {
+    if ($env:ADB_PATH -and (Test-Path $env:ADB_PATH)) { return $env:ADB_PATH }
+    $c = @(Get-AdbCandidates)
+    if ($c.Count -gt 0) { return $c[0] }
+    return $null
+}
+
+function Get-AdbVersion {
+    param([string]$Path)
+    $r = Invoke-Exe -File $Path -ArgList @('version') -TimeoutMs 8000
+    $m = [regex]::Match($r.Out, 'Version\s+(\S+)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    $m = [regex]::Match($r.Out, 'version\s+(\S+)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return '?'
+}
+
+function Start-AdbServer {
+    # 先用隐藏窗口单独拉起 adb 服务，避免服务进程继承我们重定向的管道
+    if (Get-Process -Name adb -ErrorAction SilentlyContinue) { return }
+    try {
+        $p = Start-Process -FilePath $script:Adb -ArgumentList 'start-server' -WindowStyle Hidden -PassThru
+        [void]$p.WaitForExit(15000)
+    } catch { }
+}
+
+function Invoke-Adb {
+    param([string[]]$AdbArgs, [int]$TimeoutMs = 20000, [switch]$NoSerial)
+    $all = @()
+    if ((-not $NoSerial) -and $script:Serial) { $all += @('-s', $script:Serial) }
+    $all += $AdbArgs
+    return (Invoke-Exe -File $script:Adb -ArgList $all -TimeoutMs $TimeoutMs)
+}
+
+function Invoke-Shell {
+    param([string]$Cmd, [int]$TimeoutMs = 15000)
+    return (Invoke-Adb -AdbArgs @('shell', $Cmd) -TimeoutMs $TimeoutMs)
+}
+
+function Invoke-ShellSections {
+    # 一次 adb shell 跑多条命令，用 @@@名字 分段，省掉多次往返
+    param([System.Collections.Specialized.OrderedDictionary]$Cmds, [int]$TimeoutMs = 20000)
+    $parts = @()
+    foreach ($k in $Cmds.Keys) { $parts += ('echo @@@{0}; {1}' -f $k, $Cmds[$k]) }
+    $r = Invoke-Shell -Cmd ($parts -join '; ') -TimeoutMs $TimeoutMs
+    $res = @{}
+    $cur = $null
+    $buf = New-Object System.Collections.ArrayList
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        if ($line -match '^@@@(\w+)\s*$') {
+            if ($cur) { $res[$cur] = ($buf -join "`n") }
+            $cur = $Matches[1]
+            $buf = New-Object System.Collections.ArrayList
+            continue
+        }
+        if ($cur) { [void]$buf.Add($line) }
+    }
+    if ($cur) { $res[$cur] = ($buf -join "`n") }
+    return $res
+}
+
+function Get-AdbDevices {
+    $r = Invoke-Adb -AdbArgs @('devices', '-l') -NoSerial -TimeoutMs 15000
+    $list = @()
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        $m = [regex]::Match($line, '^(\S+)\s+(device|unauthorized|offline|authorizing|connecting|recovery|sideload|bootloader|no permissions)\b(.*)$')
+        if (-not $m.Success) { continue }
+        $model = ''
+        $mm = [regex]::Match($m.Groups[3].Value, 'model:(\S+)')
+        if ($mm.Success) { $model = $mm.Groups[1].Value }
+        $list += [pscustomobject]@{ Serial = $m.Groups[1].Value; State = $m.Groups[2].Value; Model = $model }
+    }
+    return $list
+}
+
+function Select-Device {
+    # 选设备：-Serial 指定的那台，或唯一一台已授权的；未授权时等最多 WaitAuthSec 秒
+    param([int]$WaitAuthSec = 60, [switch]$Quiet)
+    $deadline = (Get-Date).AddSeconds($WaitAuthSec)
+    $warned = $false
+    while ($true) {
+        $devs = @(Get-AdbDevices)
+        $cand = $devs
+        if ($script:Serial) { $cand = @($devs | Where-Object { $_.Serial -eq $script:Serial }) }
+        if ($cand.Count -eq 0) {
+            if (-not $Quiet) {
+                if ($script:Serial) {
+                    Show-Msg ('找不到设备 {0}。当前设备：{1}' -f $script:Serial, (($devs | ForEach-Object { $_.Serial + '(' + $_.State + ')' }) -join ', ')) 'error'
+                } else {
+                    Show-Msg '没有检测到设备：检查数据线（要能传数据的线）、头显是否开机、是否已开启开发者模式。' 'error'
+                }
+            }
+            return $false
+        }
+        $ready = @($cand | Where-Object { $_.State -eq 'device' })
+        if ($ready.Count -eq 1) {
+            $script:Serial = $ready[0].Serial
+            $script:Model = $ready[0].Model
+            return $true
+        }
+        if ($ready.Count -gt 1) {
+            if (-not $Quiet) {
+                Show-Msg ('连着多台设备，请用 -Serial 指定：{0}' -f (($ready | ForEach-Object { $_.Serial + ' ' + $_.Model }) -join '；')) 'error'
+            }
+            return $false
+        }
+        $st = $cand[0].State
+        if (($st -eq 'unauthorized' -or $st -eq 'authorizing') -and (-not $Quiet)) {
+            if (-not $warned) {
+                Show-Msg ('设备 {0} 未授权 USB 调试：戴上头显，在弹窗里勾选「始终允许这台电脑」再点「允许」。最多等 {1} 秒…' -f $cand[0].Serial, $WaitAuthSec) 'warn'
+                $warned = $true
+            }
+            if ((Get-Date) -gt $deadline) {
+                Show-Msg '等待授权超时。' 'error'
+                return $false
+            }
+            Start-Sleep -Seconds 2
+            continue
+        }
+        if (-not $Quiet) {
+            Show-Msg ('设备 {0} 状态为 {1}：拔插数据线后重试。' -f $cand[0].Serial, $st) 'error'
+        }
+        return $false
+    }
+}
+
+function Get-AppPid {
+    $r = Invoke-Shell -Cmd "pidof $Pkg" -TimeoutMs 8000
+    $t = $r.Out.Trim()
+    if ($t -match '^(\d+)') { return $Matches[1] }
+    return ''
+}
+
+function Test-AppInstalled {
+    $r = Invoke-Shell -Cmd "pm path $Pkg" -TimeoutMs 10000
+    return ($r.Out -match 'package:')
+}
+
+function Test-Reverse {
+    $r = Invoke-Adb -AdbArgs @('reverse', '--list') -TimeoutMs 8000
+    return ($r.Out -match "tcp:$TunnelPort\s+tcp:$TunnelPort")
+}
+
+function Add-Reverse {
+    [void](Invoke-Adb -AdbArgs @('reverse', "tcp:$TunnelPort", "tcp:$TunnelPort") -TimeoutMs 8000)
+    return (Test-Reverse)
+}
+
+function Invoke-Wake {
+    # 头显没戴时会休眠，休眠时 am start 可能静默失败；先叫醒
+    $r = Invoke-Shell -Cmd 'dumpsys power | grep -m1 mWakefulness=' -TimeoutMs 8000
+    if ($r.Out -notmatch 'Awake') {
+        [void](Invoke-Shell -Cmd 'input keyevent KEYCODE_WAKEUP' -TimeoutMs 8000)
+        Show-Msg '头显处于休眠，已发送唤醒键。' 'dim'
+    }
+}
+
+function Test-DeviceHttp {
+    # 从头显侧（adb shell 里的 toybox nc）并行请求各地址的 /health，返回 @{label = 首行响应}
+    param([object[]]$Targets, [int]$WaitSec = 2)
+    $tpl = '(r=$( (printf ''GET /health HTTP/1.0\r\nHost: {1}:{2}\r\nConnection: close\r\n\r\n''; sleep {3}) | nc -w 3 {1} {2} 2>&1 | head -1); echo @@{0}=$r) &'
+    $parts = @()
+    foreach ($t in $Targets) { $parts += [string]::Format($tpl, $t.Label, $t.Addr, $t.Port, $WaitSec) }
+    $res = @{}
+    if ($parts.Count -eq 0) { return $res }
+    $r = Invoke-Shell -Cmd (($parts -join ' ') + ' wait') -TimeoutMs (($WaitSec + 10) * 1000)
+    foreach ($line in ($r.Out -split "`r?`n")) {
+        $m = [regex]::Match($line, '^@@([^=]+)=(.*)$')
+        if ($m.Success) { $res[$m.Groups[1].Value] = $m.Groups[2].Value.Trim() }
+    }
+    return $res
+}
+
+function Get-DefaultBackendUrl {
+    # 与 Unity BackendConfig.DefaultBaseUrl 保持一致：直接从源码读
+    $f = [IO.Path]::Combine($ProjectDir, 'Assets', 'Scripts', 'BackendConfig.cs')
+    try {
+        $m = [regex]::Match([IO.File]::ReadAllText($f), 'DefaultBaseUrl\s*=\s*"([^"]+)"')
+        if ($m.Success) { return $m.Groups[1].Value }
+    } catch { }
+    return 'http://nas.makurochan.com:9500'
+}
+
+function ConvertTo-UInt32Ip {
+    param([string]$Ip)
+    $b = ([System.Net.IPAddress]::Parse($Ip)).GetAddressBytes()
+    return ([uint64]$b[0] * 16777216 + [uint64]$b[1] * 65536 + [uint64]$b[2] * 256 + [uint64]$b[3])
+}
+
+function Get-HeadsetWlanIp {
+    $r = Invoke-Shell -Cmd 'ip -4 addr show wlan0' -TimeoutMs 8000
+    $m = [regex]::Match($r.Out, 'inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+function Get-PcLanIpFor {
+    # 找本机与头显同网段的 IPv4（局域网 Wi-Fi 直连用）
+    param([string]$HeadsetIp)
+    if (-not $HeadsetIp) { return '' }
+    try { $h = ConvertTo-UInt32Ip $HeadsetIp } catch { return '' }
+    foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
+        if ($nic.OperationalStatus -ne 'Up') { continue }
+        foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
+            if ($ua.Address.AddressFamily -ne 'InterNetwork') { continue }
+            $ip = $ua.Address.ToString()
+            if ($ip.StartsWith('127.') -or $ip.StartsWith('169.254.')) { continue }
+            $prefix = 0
+            try { $prefix = [int]$ua.PrefixLength } catch { $prefix = 0 }
+            if ($prefix -le 0 -and $ua.IPv4Mask) {
+                # 老 .NET 没有 PrefixLength，就从掩码数 1 的个数
+                foreach ($mb in $ua.IPv4Mask.GetAddressBytes()) { $x = [int]$mb; while ($x -gt 0) { $prefix += ($x -band 1); $x = $x -shr 1 } }
+            }
+            if ($prefix -le 0 -or $prefix -gt 32) { continue }
+            $mask = ([uint64]4294967295 - ([uint64][math]::Pow(2, 32 - $prefix) - 1))
+            $a = ConvertTo-UInt32Ip $ip
+            if (($a -band $mask) -eq ($h -band $mask)) { return $ip }
+        }
+    }
+    return ''
+}
+
+# ── 后端 HTTP（PS 5.1 的 Invoke-RestMethod 不带 charset 时会把中文按 ISO-8859-1 解码，这里自己读 UTF-8）──
+function Connect-Backend {
+    # 后端开了登录（conf.ini [auth] password）时，用 M1_USER / M1_PASSWORD 登录一次，Cookie 留在本进程
+    if ($script:LoginTried) { return $false }
+    $script:LoginTried = $true
+    if (-not $env:M1_PASSWORD) { return $false }
+    $user = 'admin'
+    if ($env:M1_USER) { $user = $env:M1_USER }
+    try {
+        $body = [System.Text.Encoding]::UTF8.GetBytes((@{ username = $user; password = $env:M1_PASSWORD } | ConvertTo-Json -Compress))
+        $req = [System.Net.HttpWebRequest]::Create("$BackendLocal/api/auth/login")
+        $req.Method = 'POST'
+        $req.ContentType = 'application/json'
+        $req.Timeout = 5000
+        $req.Proxy = $null
+        $req.CookieContainer = $script:Cookies
+        $s = $req.GetRequestStream()
+        $s.Write($body, 0, $body.Length)
+        $s.Close()
+        $resp = $req.GetResponse()
+        $ok = ([int]$resp.StatusCode -eq 200)
+        $resp.Close()
+        return $ok
+    } catch { return $false }
+}
+
+function Get-Http {
+    param([string]$Url, [int]$TimeoutMs = 3000)
+    $res = [ordered]@{ ok = $false; status = 0; data = $null; error = ''; body = '' }
+    for ($attempt = 0; $attempt -lt 2; $attempt++) {
+        try {
+            $req = [System.Net.HttpWebRequest]::Create($Url)
+            $req.Method = 'GET'
+            $req.Timeout = $TimeoutMs
+            $req.ReadWriteTimeout = $TimeoutMs
+            $req.Proxy = $null
+            $req.CookieContainer = $script:Cookies
+            $resp = $req.GetResponse()
+            $res.status = [int]$resp.StatusCode
+            $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
+            $res.body = $sr.ReadToEnd()
+            $sr.Close()
+            $resp.Close()
+            $res.ok = $true
+            $res.error = ''
+            try { $res.data = $res.body | ConvertFrom-Json } catch { $res.data = $null; $res.error = 'JSON 解析失败' }
+            break
+        } catch {
+            # .NET 方法抛的异常在 PowerShell 里包了一层 MethodInvocationException，拆到 WebException
+            $ex = $_.Exception
+            while ($ex -and -not ($ex -is [System.Net.WebException]) -and $ex.InnerException) { $ex = $ex.InnerException }
+            $res.error = $ex.Message
+            if (-not ($ex -is [System.Net.WebException])) { break }
+            if ($ex.Response) {
+                $res.status = [int]$ex.Response.StatusCode
+                try {
+                    $sr = New-Object System.IO.StreamReader($ex.Response.GetResponseStream(), [System.Text.Encoding]::UTF8)
+                    $res.body = $sr.ReadToEnd()
+                    $sr.Close()
+                } catch { }
+                $ex.Response.Close()
+            }
+            if ($res.status -eq 401 -and $attempt -eq 0 -and (Connect-Backend)) { continue }
+            break
+        }
+    }
+    return [pscustomobject]$res
+}
+
+function Get-HttpFailText {
+    param($H, [string]$What)
+    if ($H.status -eq 401) { return ('{0} 需要登录：后端开启了 conf.ini [auth]，请设置环境变量 M1_USER / M1_PASSWORD' -f $What) }
+    if ($H.ok -and $H.error) { return ('{0} 返回的内容解析失败：{1}' -f $What, $H.error) }
+    if ($H.status -gt 0) { return ('{0} 返回 HTTP {1}' -f $What, $H.status) }
+    return ('{0} 不通：{1}' -f $What, $H.error)
+}
+
+# ── 解析 dumpsys ──────────────────────────────────────────────────────
+function ConvertFrom-Battery {
+    param([string]$T)
+    $o = [ordered]@{ level = $null; ac = $false; usb = $false; status = 0; temp = $null }
+    $m = [regex]::Match($T, '(?m)^\s*level:\s*(\d+)'); if ($m.Success) { $o.level = [int]$m.Groups[1].Value }
+    if ($T -match '(?m)^\s*AC powered:\s*true') { $o.ac = $true }
+    if ($T -match '(?m)^\s*USB powered:\s*true') { $o.usb = $true }
+    $m = [regex]::Match($T, '(?m)^\s*status:\s*(\d+)'); if ($m.Success) { $o.status = [int]$m.Groups[1].Value }
+    $m = [regex]::Match($T, '(?m)^\s*temperature:\s*(\d+)'); if ($m.Success) { $o.temp = [int]$m.Groups[1].Value / 10.0 }
+    return [pscustomobject]$o
+}
+
+function Format-Battery {
+    param($B)
+    if ($null -eq $B -or $null -eq $B.level) { return '未知' }
+    $st = switch ($B.status) { 2 { '充电中' } 3 { '放电' } 4 { '未充电' } 5 { '已充满' } default { '状态未知' } }
+    $src = @()
+    if ($B.ac) { $src += 'AC' }
+    if ($B.usb) { $src += 'USB' }
+    $s = '{0}%  {1}' -f $B.level, $st
+    if ($src.Count -gt 0) { $s += ('（{0} 供电）' -f ($src -join '+')) }
+    if ($null -ne $B.temp) { $s += ('  电池 {0:N1}°C' -f $B.temp) }
+    return $s
+}
+
+function Test-BatteryCharging {
+    # 只认 dumpsys 的 status 2（充电中）/ 5（已充满）：插着线但 status 3/4 时，电量仍在往下掉（约定 2.3「正在充电」）
+    param($B)
+    return ($B.status -eq 2 -or $B.status -eq 5)
+}
+
+function Test-BatteryPluggedNotCharging {
+    # 插着电源却没在充：status 3（放电）一律算；status 4（未充电）在 ≥95% 时多半是满电保护，不算。
+    # 典型情况是电脑 USB-C 口供电不够，头显负载下照样耗电
+    param($B)
+    if (-not ($B.ac -or $B.usb)) { return $false }
+    if ($B.status -eq 3) { return $true }
+    return ($B.status -eq 4 -and $null -ne $B.level -and $B.level -lt 95)
+}
+
+function Get-PermState {
+    # dumpsys package 里某权限的状态：'true' / 'false' / ''（App 没声明）
+    param([string]$Dump, [string]$Perm)
+    $m = [regex]::Match($Dump, [regex]::Escape($Perm) + ':\s*granted=(true|false)')
+    if ($m.Success) { return $m.Groups[1].Value }
+    return ''
+}
+
+function Get-InstalledVersion {
+    param([string]$Dump)
+    $o = [ordered]@{ name = ''; code = 0; updated = '' }
+    $m = [regex]::Match($Dump, 'versionName=(\S+)'); if ($m.Success) { $o.name = $m.Groups[1].Value }
+    $m = [regex]::Match($Dump, 'versionCode=(\d+)'); if ($m.Success) { $o.code = [int64]$m.Groups[1].Value }
+    $m = [regex]::Match($Dump, 'lastUpdateTime=([^\r\n]+)'); if ($m.Success) { $o.updated = $m.Groups[1].Value.Trim() }
+    return [pscustomobject]$o
+}
+
+function Find-Aapt {
+    $cands = @()
+    if ($script:Adb) {
+        $sdk = Split-Path -Parent (Split-Path -Parent $script:Adb)
+        $bt = Join-Path $sdk 'build-tools'
+        if (Test-Path $bt) {
+            foreach ($d in @(Get-ChildItem $bt -Directory | Sort-Object -Property @{ Expression = { ConvertTo-VersionKey $_.Name } } -Descending)) {
+                $cands += (Join-Path $d.FullName 'aapt.exe')
+            }
+        }
+    }
+    foreach ($d in (Get-UnityEditorDirs)) {
+        $bt = [IO.Path]::Combine($d.FullName, 'Editor', 'Data', 'PlaybackEngines', 'AndroidPlayer', 'SDK', 'build-tools')
+        if (Test-Path $bt) {
+            foreach ($b in @(Get-ChildItem $bt -Directory)) { $cands += (Join-Path $b.FullName 'aapt.exe') }
+        }
+    }
+    foreach ($c in $cands) { if (Test-Path $c) { return $c } }
+    return $null
+}
+
+function Get-ApkInfo {
+    param([string]$Path)
+    $a = Find-Aapt
+    if (-not $a) { return $null }
+    $r = Invoke-Exe -File $a -ArgList @('dump', 'badging', $Path) -TimeoutMs 30000
+    $n = [regex]::Match($r.Out, "package: name='([^']+)'")
+    if (-not $n.Success) { return $null }
+    $c = [regex]::Match($r.Out, "versionCode='(\d+)'")
+    $v = [regex]::Match($r.Out, "versionName='([^']*)'")
+    $code = 0
+    if ($c.Success) { $code = [int64]$c.Groups[1].Value }
+    $name = ''
+    if ($v.Success) { $name = $v.Groups[1].Value }
+    return [pscustomobject]@{ Package = $n.Groups[1].Value; VersionCode = $code; VersionName = $name }
+}
+
+# ── 子命令：doctor ───────────────────────────────────────────────────
+function Invoke-Doctor {
+    $script:CheckErr = 0
+    $script:CheckWarn = 0
+    $script:DoctorErrKeys = @()
+    $script:DoctorNeedGrant = $false
+    Show-Msg '== doctor：头显与采集链路检查 ==' 'title'
+
+    # adb
+    if (-not $script:Adb) {
+        Add-Check 'error' 'adb' '找不到 adb.exe（PATH / Unity Hub 编辑器 / %LOCALAPPDATA%\Android\Sdk 都没有）。可设环境变量 ADB_PATH。' 'adb'
+        return 1
+    }
+    Add-Check 'ok' 'adb' ('{0}  (版本 {1})' -f $script:Adb, (Get-AdbVersion $script:Adb))
+    $vers = @{}
+    foreach ($c in (Get-AdbCandidates)) {
+        $key = $c.ToLower()
+        if (-not $vers.ContainsKey($key)) { $vers[$key] = Get-AdbVersion $c }
+    }
+    $distinct = @($vers.Values | Sort-Object -Unique)
+    if ($distinct.Count -gt 1) {
+        $desc = ($vers.Keys | ForEach-Object { '{0}={1}' -f $_, $vers[$_] }) -join '；'
+        Add-Check 'warn' 'adb' ('本机有多个不同版本的 adb，交替使用会互相杀掉 adb 服务，reverse 隧道随之消失。只用一个：{0}' -f $desc)
+    }
+    Start-AdbServer
+    $srv = Get-Process -Name adb -ErrorAction SilentlyContinue | Select-Object -First 1
+    if ($srv -and $srv.Path -and ($srv.Path.ToLower() -ne $script:Adb.ToLower())) {
+        Add-Check 'warn' 'adb 服务' ('正在运行的 adb 服务来自 {0}，与本脚本用的不同；版本不一致时会被重启，隧道会丢。' -f $srv.Path)
+    }
+
+    # 设备
+    if (-not (Select-Device)) {
+        Add-Check 'error' '设备' '没有可用设备（见上）。' 'device'
+        return 1
+    }
+    $sec = Invoke-ShellSections ([ordered]@{
+            props   = 'getprop ro.product.model; getprop ro.build.version.release; getprop ro.build.version.sdk; getprop ro.build.display.id'
+            battery = 'dumpsys battery'
+            thermal = 'dumpsys thermalservice | grep -m1 Thermal.Status'
+            power   = 'dumpsys power | grep -m1 mWakefulness='
+            path    = "pm path $Pkg"
+            pkg     = "dumpsys package $Pkg"
+            wifi    = 'cmd wifi status 2>&1 | head -6'
+            ip      = 'ip -4 addr show wlan0'
+            pid     = "pidof $Pkg"
+            df      = 'df -h /sdcard | tail -1'
+        })
+    $props = @(([string]$sec['props']) -split "`n" | ForEach-Object { $_.Trim() })
+    while ($props.Count -lt 4) { $props += '' }
+    Add-Check 'ok' '设备' ('{0}  {1}  Android {2} (SDK {3})  {4}' -f $script:Serial, $props[0], $props[1], $props[2], $props[3])
+
+    # 电量与温度
+    $bat = ConvertFrom-Battery ([string]$sec['battery'])
+    $lvl = 'ok'
+    $note = ''
+    if ($null -ne $bat.level -and $bat.level -lt 30 -and -not (Test-BatteryCharging $bat)) { $lvl = 'warn'; $note = '  电量低于 30% 且没在充电，一场 20–30 分钟可能撑不住' }
+    if (Test-BatteryPluggedNotCharging $bat) { $lvl = 'warn'; $note += '  插着电源但没在充电（电脑 USB 口供电不够？换原装充电器或满电再开始）' }
+    if ($null -ne $bat.temp -and $bat.temp -ge 40) { $lvl = 'warn'; $note += '  电池温度偏高' }
+    Add-Check $lvl '电量' ((Format-Battery $bat) + $note)
+    $tm = [regex]::Match([string]$sec['thermal'], 'Thermal Status:\s*(\d+)')
+    if ($tm.Success) {
+        $ts = [int]$tm.Groups[1].Value
+        $names = @('正常', '轻微', '中等', '严重', '危急', '紧急', '即将关机')
+        $tn = '未知'
+        if ($ts -ge 0 -and $ts -lt $names.Count) { $tn = $names[$ts] }
+        if ($ts -ge 2) { Add-Check 'warn' '温度' ('系统热状态 {0}（{1}），可能降频掉帧' -f $ts, $tn) } else { Add-Check 'ok' '温度' ('系统热状态 {0}（{1}）' -f $ts, $tn) }
+    }
+    $pw = [string]$sec['power']
+    if ($pw -match 'Awake') { Add-Check 'ok' '电源' '屏幕唤醒（Awake）' }
+    else { Add-Check 'info' '电源' ('{0}：没戴时会休眠，且 Horizon OS 会拦下 App 启动（Guardian 提示）。戴上头显，或调试时先 prox off' -f $pw.Trim()) }
+    $df = ([string]$sec['df']).Trim()
+    if ($df) { Add-Check 'info' '存储' $df }
+
+    # App 与权限
+    $dump = [string]$sec['pkg']
+    if (([string]$sec['path']) -notmatch 'package:') {
+        Add-Check 'error' 'App' ('未安装 {0} → 先 build 再 install' -f $Pkg) 'app'
+    } else {
+        $iv = Get-InstalledVersion $dump
+        Add-Check 'ok' 'App' ('{0}  versionName={1}  versionCode={2}  更新于 {3}' -f $Pkg, $iv.name, $iv.code, $iv.updated)
+        if (Test-Path $DefaultApk) {
+            $ai = Get-ApkInfo $DefaultApk
+            $mt = (Get-Item $DefaultApk).LastWriteTime.ToString('yyyy-MM-dd HH:mm')
+            if ($ai) {
+                if ($ai.VersionCode -gt $iv.code) { Add-Check 'warn' 'App' ('本地 APK 更新（{0}，versionCode {1}，{2}）→ 运行 install' -f $ai.VersionName, $ai.VersionCode, $mt) }
+                else { Add-Check 'info' 'App' ('本地 APK {0}（versionCode {1}，{2}）与头显上的相同或更旧' -f $ai.VersionName, $ai.VersionCode, $mt) }
+            } else {
+                Add-Check 'info' 'App' ('本地 APK：{0}（{1}）' -f $DefaultApk, $mt)
+            }
+        }
+        $pf = Get-PermState $dump $PermFace
+        if ($pf -eq 'true') { Add-Check 'ok' '权限' 'FACE_TRACKING 已授予' }
+        elseif ($pf -eq 'false') { Add-Check 'error' '权限' 'FACE_TRACKING 未授予 → quest.ps1 grant' 'ft_perm'; $script:DoctorNeedGrant = $true }
+        else { Add-Check 'error' '权限' 'App 没有声明 FACE_TRACKING（Manifest 有问题）' 'ft_perm' }
+        $pe = Get-PermState $dump $PermEye
+        if ($pe -eq 'true') { Add-Check 'ok' '权限' 'EYE_TRACKING 已授予' }
+        elseif ($pe -eq 'false') { Add-Check 'warn' '权限' 'EYE_TRACKING 未授予 → quest.ps1 grant（没有它就没有注视数据）'; $script:DoctorNeedGrant = $true }
+        else { Add-Check 'warn' '权限' 'App 没有声明 EYE_TRACKING：这是旧版 APK，装上新版后才有（约定 1.3）' }
+        if ((Get-PermState $dump $PermAudio) -eq 'true') {
+            Add-Check 'info' '权限' ('RECORD_AUDIO 已授予。新版 App 只请求视觉面部追踪，音频来源的帧会被标成 ft_src=2 不计覆盖率；想彻底排除可 adb shell pm revoke {0} {1}' -f $Pkg, $PermAudio)
+        }
+        $ap = ([string]$sec['pid']).Trim()
+        if ($ap) { Add-Check 'info' 'App 进程' ('运行中 pid {0}' -f $ap) } else { Add-Check 'info' 'App 进程' '未运行' }
+    }
+
+    # Wi-Fi
+    $wifi = [string]$sec['wifi']
+    $headsetIp = ''
+    $ipm = [regex]::Match([string]$sec['ip'], 'inet\s+(\d+\.\d+\.\d+\.\d+)')
+    if ($ipm.Success) { $headsetIp = $ipm.Groups[1].Value }
+    $ssid = [regex]::Match($wifi, 'SSID: "([^"]*)"')
+    if ($ssid.Success) {
+        $rssi = [regex]::Match($wifi, 'RSSI: (-?\d+)')
+        $freq = [regex]::Match($wifi, 'Frequency: (\d+)MHz')
+        $t = '已连接 {0}  IP {1}' -f $ssid.Groups[1].Value, $headsetIp
+        if ($rssi.Success) { $t += ('  信号 {0} dBm' -f $rssi.Groups[1].Value) }
+        if ($freq.Success) { $t += ('  {0} MHz' -f $freq.Groups[1].Value) }
+        Add-Check 'ok' 'Wi-Fi' $t
+    } else {
+        Add-Check 'warn' 'Wi-Fi' '未连接：只能走 USB 隧道，隧道断了 App 无法切到备用地址'
+    }
+
+    # 隧道
+    $rev = Test-Reverse
+    if ($rev) { Add-Check 'ok' '隧道' ('adb reverse tcp:{0} → 本机 tcp:{0}' -f $TunnelPort) }
+    else { Add-Check 'warn' '隧道' ('未建立 adb reverse tcp:{0} → quest.ps1 tunnel（launch -Usb / up 会自动建）' -f $TunnelPort) }
+
+    # 后端健康（本机侧）
+    $h1 = Get-Http "$BackendLocal/health" 3000
+    if ($h1.ok) { Add-Check 'ok' '后端' ('{0}/health 正常（{1}）' -f $BackendLocal, (Get-Prop $h1.data 'device')) }
+    else { Add-Check 'error' '后端' (Get-HttpFailText $h1 "$BackendLocal/health") 'backend' }
+    $h2 = Get-Http "$ViteLocal/health" 3000
+    if ($h2.ok) { Add-Check 'ok' '网页端口' ('{0}/health 正常（Vite 反代到后端）' -f $ViteLocal) }
+    else { Add-Check 'error' '网页端口' ((Get-HttpFailText $h2 "$ViteLocal/health") + '：头显所有路径都经 9500，先运行 start.bat') 'vite' }
+
+    # 头显侧到后端的三条路径
+    $targets = @()
+    if ($rev) { $targets += @{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort } }
+    $lanIp = Get-PcLanIpFor $headsetIp
+    if ($lanIp) { $targets += @{ Label = 'lan'; Addr = $lanIp; Port = $TunnelPort } }
+    $du = $null
+    try { $du = [Uri](Get-DefaultBackendUrl) } catch { $du = $null }
+    if ($du) { $targets += @{ Label = 'public'; Addr = $du.Host; Port = $du.Port } }
+    $probe = Test-DeviceHttp -Targets $targets -WaitSec 2
+    $anyOk = $false
+    foreach ($t in $targets) {
+        $resp = [string]$probe[$t.Label]
+        $name = '{0} http://{1}:{2}' -f $t.Label, $t.Addr, $t.Port
+        if ($resp -match '\s200\s') { $anyOk = $true; Add-Check 'ok' '头显→后端' ('{0} 通' -f $name) }
+        else {
+            $why = $resp
+            if (-not $why) { $why = '无响应' }
+            Add-Check 'warn' '头显→后端' ('{0} 不通（{1}）' -f $name, $why)
+        }
+    }
+    if (-not $rev) { Add-Check 'info' '头显→后端' 'usb 路径未测：隧道还没建' }
+    if (-not $anyOk -and $targets.Count -gt 0) { Add-Check 'error' '头显→后端' '头显到后端没有一条路径是通的' 'reach' }
+
+    # 头显 App 的回报（经后端）
+    $hs = Get-Http "$BackendLocal/api/stimlib/playback/headset" 3000
+    if ($hs.ok) {
+        $age = Get-Prop $hs.data 'age_s'
+        if ($null -eq $age) { Add-Check 'info' '头显回报' '后端还没收到过 App 的状态回报' }
+        else {
+            $t = '{0} 秒前' -f $age
+            foreach ($k in @('app_version', 'instance_id', 'transport', 'backend_url', 'ft_src', 'fea_hz', 'battery', 'user_present')) {
+                $v = Get-Prop $hs.data $k
+                if ($null -ne $v -and "$v" -ne '') { $t += ('  {0}={1}' -f $k, (Format-Val $v)) }
+            }
+            if ([double]$age -lt 3) { Add-Check 'ok' '头显回报' $t } else { Add-Check 'info' '头显回报' $t }
+        }
+    } elseif ($h1.ok) {
+        Add-Check 'warn' '头显回报' (Get-HttpFailText $hs '/api/stimlib/playback/headset')
+    }
+
+    Write-Host ''
+    if ($script:CheckErr -gt 0) {
+        Show-Msg ('结论：{0} 个错误，{1} 个警告。' -f $script:CheckErr, $script:CheckWarn) 'error'
+        return 1
+    }
+    Show-Msg ('结论：没有错误，{0} 个警告。' -f $script:CheckWarn) 'ok'
+    return 0
+}
+
+# ── 子命令：build ────────────────────────────────────────────────────
+function Find-Unity {
+    if ($env:UNITY_EXE -and (Test-Path $env:UNITY_EXE)) { return $env:UNITY_EXE }
+    foreach ($d in (Get-UnityEditorDirs)) {
+        $p = [IO.Path]::Combine($d.FullName, 'Editor', 'Unity.exe')
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+function Get-UnityHoldingProject {
+    # Unity 是否已打开本工程：进程命令行含 -projectPath，或 Temp\UnityLockfile 被占用
+    $norm = $ProjectDir.TrimEnd('\').Replace('/', '\').ToLower()
+    $pat = [regex]::Escape($norm) + '\\?("|\s|$)'
+    foreach ($p in @(Get-CimInstance Win32_Process -Filter "Name='Unity.exe'" -ErrorAction SilentlyContinue)) {
+        $cl = ([string]$p.CommandLine).Replace('/', '\').ToLower()
+        if ($cl -match $pat) { return ('Unity.exe pid {0}' -f $p.ProcessId) }
+    }
+    $lock = [IO.Path]::Combine($ProjectDir, 'Temp', 'UnityLockfile')
+    if (Test-Path $lock) {
+        try {
+            $fs = [IO.File]::Open($lock, 'Open', 'ReadWrite', 'None')
+            $fs.Close()
+        } catch {
+            return ('Temp\UnityLockfile 被占用')
+        }
+    }
+    return ''
+}
+
+function Get-FileTail {
+    # 读正在被写的日志的最后几行（共享读，不和 Unity 抢锁）
+    param([string]$Path, [int]$Lines = 1)
+    if (-not (Test-Path $Path)) { return @() }
+    try {
+        $fs = New-Object System.IO.FileStream($Path, 'Open', 'Read', 'ReadWrite')
+        $len = $fs.Length
+        $take = [math]::Min($len, 65536)
+        [void]$fs.Seek($len - $take, 'Begin')
+        $buf = New-Object byte[] $take
+        $n = $fs.Read($buf, 0, $take)
+        $fs.Close()
+        $text = [System.Text.Encoding]::UTF8.GetString($buf, 0, $n)
+        $all = @($text -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+        if ($all.Count -le $Lines) { return $all }
+        return $all[($all.Count - $Lines)..($all.Count - 1)]
+    } catch { return @() }
+}
+
+function Invoke-Build {
+    Show-Msg '== build：Unity batchmode 构建 APK ==' 'title'
+    $m1 = [IO.Path]::Combine($ProjectDir, 'Assets', 'Editor', 'M1Build.cs')
+    if (-not (Test-Path $m1)) {
+        Show-Msg ('找不到 {0}：Unity 侧的 M1Build.BuildAndroid（约定 1.1）还没加。' -f $m1) 'error'
+        return 1
+    }
+    $unity = Find-Unity
+    if (-not $unity) {
+        Show-Msg ('找不到 Unity.exe（{0}\<版本>\Editor\Unity.exe），可设环境变量 UNITY_EXE。' -f $UnityHubEditor) 'error'
+        return 1
+    }
+    $pv = Get-ProjectUnityVersion
+    if ($pv -and ($unity -notmatch [regex]::Escape("\$pv\"))) {
+        if (-not $Force) {
+            Show-Msg ('工程版本是 {0}，但找到的编辑器是 {1}；用别的版本打开会升级工程。装对应版本，或加 -Force。' -f $pv, $unity) 'error'
+            return 1
+        }
+        Show-Msg ('警告：编辑器版本与工程（{0}）不一致，-Force 继续。' -f $pv) 'warn'
+    }
+    $holder = Get-UnityHoldingProject
+    if ($holder) {
+        Show-Msg ('Unity 已经打开了本工程（{0}），batchmode 无法再打开同一工程。先关掉编辑器，或在编辑器里用菜单 M1/Build Android APK。' -f $holder) 'error'
+        return 1
+    }
+    if (-not (Test-Path $BuildDir)) { [void](New-Item -ItemType Directory -Force -Path $BuildDir) }
+    $log = Join-Path $BuildDir 'build.log'
+    $t0 = Get-Date
+    Show-Msg ('Unity：{0}' -f $unity) 'dim'
+    Show-Msg ('工程：{0}' -f $ProjectDir) 'dim'
+    Show-Msg ('日志：{0}（首次打开要重建 Library，可能很久）' -f $log) 'dim'
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $unity
+    $psi.Arguments = Join-CmdArgs @('-batchmode', '-quit', '-projectPath', $ProjectDir, '-buildTarget', 'Android',
+        '-executeMethod', 'M1Build.BuildAndroid', '-logFile', $log)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try { [void]$p.Start() } catch {
+        Show-Msg ('启动 Unity 失败：{0}' -f $_.Exception.Message) 'error'
+        return 1
+    }
+    Show-Msg ('构建中（Unity pid {0}）…' -f $p.Id)
+    while (-not $p.WaitForExit(15000)) {
+        $el = [int]((Get-Date) - $t0).TotalSeconds
+        $last = @(Get-FileTail $log 1)
+        $tail = ''
+        if ($last.Count -gt 0) { $tail = [string]$last[0]; if ($tail.Length -gt 110) { $tail = $tail.Substring(0, 110) + '…' } }
+        Show-Msg ('  已用 {0} 秒  {1}' -f $el, $tail) 'dim'
+    }
+    $p.WaitForExit()
+    $code = $p.ExitCode
+    $el = [int]((Get-Date) - $t0).TotalSeconds
+    $apkNew = $false
+    if (Test-Path $DefaultApk) { $apkNew = ((Get-Item $DefaultApk).LastWriteTime -ge $t0.AddSeconds(-2)) }
+    if ($code -eq 0 -and $apkNew) {
+        $sz = (Get-Item $DefaultApk).Length / 1MB
+        Show-Msg ('构建成功（{0} 秒）：{1}  {2:N1} MB' -f $el, $DefaultApk, $sz) 'ok'
+        $ai = Get-ApkInfo $DefaultApk
+        if ($ai) {
+            Show-Msg ('  包名 {0}  versionName {1}  versionCode {2}' -f $ai.Package, $ai.VersionName, $ai.VersionCode)
+            if ($ai.Package -ne $Pkg) { Show-Msg ('  警告：包名不是约定的 {0}' -f $Pkg) 'warn' }
+        }
+        Show-Msg '下一步：quest.ps1 install' 'dim'
+        return 0
+    }
+    if ($code -ne 0) { Show-Msg ('构建失败：Unity 退出码 {0}（{1} 秒）。' -f $code, $el) 'error' }
+    else { Show-Msg ('Unity 正常退出，但没有生成新的 {0}。' -f $DefaultApk) 'error' }
+    $errLines = @(Get-FileTail $log 400 | Where-Object { $_ -match 'error|Exception|BuildFailed|Build Finished|Aborting|failed' } | Select-Object -Last 25)
+    if ($errLines.Count -gt 0) {
+        Show-Msg '日志里的相关行：' 'warn'
+        foreach ($l in $errLines) { Show-Msg ('  ' + $l) 'dim' }
+    }
+    Show-Msg ('完整日志：{0}' -f $log)
+    return 1
+}
+
+# ── 子命令：grant / install ──────────────────────────────────────────
+function Invoke-Grant {
+    Show-Msg '== grant：授予面部 / 眼动追踪权限 ==' 'title'
+    if (-not (Test-AppInstalled)) {
+        Show-Msg ('{0} 未安装，先 install。' -f $Pkg) 'error'
+        return 1
+    }
+    $dump = (Invoke-Shell -Cmd "dumpsys package $Pkg" -TimeoutMs 15000).Out
+    $faceOk = $false
+    foreach ($perm in @($PermFace, $PermEye)) {
+        $r = Invoke-Shell -Cmd "pm grant $Pkg $perm" -TimeoutMs 15000
+        $dump = (Invoke-Shell -Cmd "dumpsys package $Pkg" -TimeoutMs 15000).Out
+        $st = Get-PermState $dump $perm
+        $short = $perm.Substring($perm.LastIndexOf('.') + 1)
+        if ($st -eq 'true') {
+            Show-Msg ('  {0}：已授予' -f $short) 'ok'
+            if ($perm -eq $PermFace) { $faceOk = $true }
+            continue
+        }
+        $lines = @($r.Text -split "`r?`n" | Where-Object { $_.Trim() -ne '' })
+        $why = $lines | Where-Object { $_ -match 'has not requested|SecurityException|IllegalArgumentException|Unknown permission' } | Select-Object -First 1
+        if (-not $why) { $why = $lines | Select-Object -Last 1 }
+        if (-not $why) { $why = '原因不明' }
+        $why = ([string]$why).Trim()
+        if ($perm -eq $PermEye) {
+            if ($st -eq '') {
+                Show-Msg ('  {0}：失败（App 的 Manifest 没声明这个权限——旧版 APK 是这样，装上新 APK 后再 grant）' -f $short) 'warn'
+            } else {
+                Show-Msg ('  {0}：失败（{1}）' -f $short, $why) 'warn'
+            }
+        } else {
+            Show-Msg ('  {0}：失败（{1}）' -f $short, $why) 'error'
+        }
+    }
+    # 新版 Meta SDK 还会声明 horizonos.permission.*，声明了就一起授予（没声明不报）
+    foreach ($perm in @('horizonos.permission.FACE_TRACKING', 'horizonos.permission.EYE_TRACKING')) {
+        $st = Get-PermState $dump $perm
+        if ($st -eq 'false') {
+            [void](Invoke-Shell -Cmd "pm grant $Pkg $perm" -TimeoutMs 15000)
+            $st2 = Get-PermState ((Invoke-Shell -Cmd "dumpsys package $Pkg" -TimeoutMs 15000).Out) $perm
+            if ($st2 -eq 'true') { Show-Msg ('  {0}：已授予' -f $perm) 'ok' } else { Show-Msg ('  {0}：授予失败' -f $perm) 'warn' }
+        }
+    }
+    if ((Get-PermState $dump $PermAudio) -eq 'true') {
+        Show-Msg ('  RECORD_AUDIO 也是已授予状态（不影响：新版只用视觉面部追踪）。') 'dim'
+    }
+    if (Get-AppPid) {
+        Show-Msg '  App 正在运行：已关闭的面部追踪不会因授权自动恢复，用 launch（am start -S）重启 App。' 'warn'
+    }
+    if (-not $faceOk) { return 1 }
+    return 0
+}
+
+function Invoke-Install {
+    Show-Msg '== install：安装 APK ==' 'title'
+    $path = $Apk
+    if (-not $path) { $path = $DefaultApk }
+    if (-not (Test-Path $path)) {
+        Show-Msg ('找不到 APK：{0}（先运行 build，或用 -Apk 指定）' -f $path) 'error'
+        return 1
+    }
+    $path = (Resolve-Path $path).Path
+    $info = Get-ApkInfo $path
+    if ($info) {
+        Show-Msg ('APK：{0}  包名 {1}  versionName {2}  versionCode {3}' -f $path, $info.Package, $info.VersionName, $info.VersionCode)
+        if ($info.Package -ne $Pkg) {
+            Show-Msg ('APK 包名不是约定的 {0}，拒绝安装（装上去脚本也管不到它）。' -f $Pkg) 'error'
+            return 1
+        }
+    } else {
+        Show-Msg ('APK：{0}' -f $path)
+    }
+    Show-Msg ('安装到 {0}（adb install -r，保留数据与已授予权限）…' -f $script:Serial)
+    $r = Invoke-Adb -AdbArgs @('install', '-r', $path) -TimeoutMs 600000
+    $ok = ($r.Text -match '(?m)^\s*Success\s*$')
+    if (-not $ok) {
+        $fm = [regex]::Match($r.Text, '(INSTALL_[A-Z_]+)')
+        $fcode = ''
+        if ($fm.Success) { $fcode = $fm.Groups[1].Value }
+        if ($fcode -eq 'INSTALL_FAILED_UPDATE_INCOMPATIBLE' -or $r.Text -match 'signatures do not match') {
+            if (-not $Reinstall) {
+                Show-Msg '安装失败：INSTALL_FAILED_UPDATE_INCOMPATIBLE——APK 的签名和头显上已装的不同（换了电脑或 keystore 打包）。' 'error'
+                Show-Msg '只能卸载后重装：quest.ps1 install -Reinstall' 'warn'
+                Show-Msg '  代价：App 数据全部清空（stimcache 刺激缓存、PlayerPrefs 里保存的后端地址）和已授予的权限；脚本装完会自动 grant。' 'warn'
+                return 1
+            }
+            Show-Msg '签名冲突，按 -Reinstall 卸载旧版（App 数据与权限会丢失）…' 'warn'
+            $u = Invoke-Adb -AdbArgs @('uninstall', $Pkg) -TimeoutMs 120000
+            if ($u.Text -notmatch 'Success') {
+                Show-Msg ('卸载失败：{0}' -f $u.Text) 'error'
+                return 1
+            }
+            $r = Invoke-Adb -AdbArgs @('install', $path) -TimeoutMs 600000
+            $ok = ($r.Text -match '(?m)^\s*Success\s*$')
+            if (-not $ok) {
+                Show-Msg ('重装失败：{0}' -f $r.Text) 'error'
+                return 1
+            }
+        } else {
+            $hint = ''
+            switch ($fcode) {
+                'INSTALL_FAILED_VERSION_DOWNGRADE' { $hint = 'APK 的 versionCode 比已装的低；重新 build 一次（versionCode 按当前时间生成）。' }
+                'INSTALL_FAILED_INSUFFICIENT_STORAGE' { $hint = '头显存储空间不足。' }
+                'INSTALL_FAILED_NO_MATCHING_ABIS' { $hint = 'APK 的 CPU 架构不对（应为 ARM64）。' }
+                'INSTALL_FAILED_OLDER_SDK' { $hint = 'APK 的 minSdk 高于头显系统。' }
+                'INSTALL_PARSE_FAILED_NO_CERTIFICATES' { $hint = 'APK 没签名或已损坏，重新 build。' }
+            }
+            Show-Msg ('安装失败：{0}' -f $r.Text) 'error'
+            if ($hint) { Show-Msg $hint 'warn' }
+            return 1
+        }
+    }
+    $iv = Get-InstalledVersion ((Invoke-Shell -Cmd "dumpsys package $Pkg" -TimeoutMs 15000).Out)
+    Show-Msg ('安装成功：versionName {0}  versionCode {1}' -f $iv.name, $iv.code) 'ok'
+    return (Invoke-Grant)
+}
+
+# ── 子命令：tunnel / launch / stop / prox ─────────────────────────────
+function Invoke-Tunnel {
+    Show-Msg ('== tunnel：adb reverse tcp:{0} tcp:{0} ==' -f $TunnelPort) 'title'
+    if (Test-Reverse) {
+        Show-Msg ('隧道已存在：头显 127.0.0.1:{0} → 本机 {0}' -f $TunnelPort) 'ok'
+    } else {
+        $r = Invoke-Adb -AdbArgs @('reverse', "tcp:$TunnelPort", "tcp:$TunnelPort") -TimeoutMs 10000
+        if (-not (Test-Reverse)) {
+            Show-Msg ('adb reverse 失败：{0}' -f $r.Text) 'error'
+            return 1
+        }
+        Show-Msg ('已建立隧道：头显 127.0.0.1:{0} → 本机 {0}' -f $TunnelPort) 'ok'
+    }
+    $v = Get-Http "$ViteLocal/health" 3000
+    if (-not $v.ok) {
+        Show-Msg ((Get-HttpFailText $v "本机 $ViteLocal/health") + '：隧道另一头没有服务，先运行 start.bat。') 'error'
+        return 1
+    }
+    $res = Test-DeviceHttp -Targets @(@{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort }) -WaitSec 1
+    $resp = [string]$res['usb']
+    if ($resp -match '\s200\s') {
+        Show-Msg ('头显经隧道访问 http://127.0.0.1:{0}/health 正常。' -f $TunnelPort) 'ok'
+        return 0
+    }
+    if (-not $resp) { $resp = '无响应' }
+    Show-Msg ('头显经隧道访问 /health 失败（{0}）。' -f $resp) 'error'
+    return 1
+}
+
+function Invoke-Launch {
+    param([string]$Mode = '', [string]$TargetUrl = '')
+    Show-Msg '== launch：启动头显 App ==' 'title'
+    if (-not (Test-AppInstalled)) {
+        Show-Msg ('{0} 未安装，先 install。' -f $Pkg) 'error'
+        return 1
+    }
+    $backend = ''
+    switch ($Mode) {
+        'usb' {
+            if ((Invoke-Tunnel) -ne 0) {
+                Show-Msg 'USB 隧道不可用，取消启动。' 'error'
+                return 1
+            }
+            $backend = "http://127.0.0.1:$TunnelPort"
+        }
+        'wifi' {
+            $lan = Get-PcLanIpFor (Get-HeadsetWlanIp)
+            if ($lan) {
+                $backend = 'http://{0}:{1}' -f $lan, $TunnelPort
+                Show-Msg ('Wi-Fi 局域网直连 {0}（连不上时 App 会自动切到默认地址）。' -f $backend)
+            } else {
+                $backend = 'default'
+                Show-Msg ('没找到与头显同网段的本机地址，清除覆盖、用默认地址 {0}。' -f (Get-DefaultBackendUrl))
+            }
+        }
+        'url' {
+            if ($TargetUrl -ne 'default' -and $TargetUrl -notmatch '^https?://[^\s'']+$') {
+                Show-Msg ('-Url 要以 http:// 或 https:// 开头（或写 default 清除覆盖）：{0}' -f $TargetUrl) 'error'
+                return 1
+            }
+            $backend = $TargetUrl
+        }
+        default {
+            Show-Msg '未指定 -Usb / -Wifi / -Url：沿用头显上次保存的后端地址。' 'dim'
+        }
+    }
+    Invoke-Wake
+    # 启动前记下旧实例：旧进程在 am start -S 杀掉它之前还会每秒回报，不能拿它的回报当成新实例的确认。
+    # $prevInst：$null = 后端读不到（不知道）；'' = 还没有带 instance_id 的回报（旧版 App 或从没回报过）
+    $prevInst = $null
+    $pre = Get-Http "$BackendLocal/api/stimlib/playback/headset" 2000
+    if ($pre.ok -and $pre.data) { $prevInst = [string](Get-Prop $pre.data 'instance_id') }
+    $oldPid = Get-AppPid
+    # 头显时钟的启动时刻：失败时只在这之后的 logcat 里找原因（系统日志刷得很快，按行数回看不够）
+    $devTs = (Invoke-Shell -Cmd "date '+%m-%d %H:%M:%S.000'" -TimeoutMs 8000).Out.Trim()
+    $cmd = "am start -S -n $Pkg/$Activity"
+    if ($backend) { $cmd += " --es backend_url '$backend'" }
+    Show-Msg ('adb shell {0}' -f $cmd) 'dim'
+    $r = Invoke-Shell -Cmd $cmd -TimeoutMs 30000
+    foreach ($l in ($r.Text -split "`r?`n")) { if ($l.Trim()) { Show-Msg ('  ' + $l.Trim()) 'dim' } }
+    if ($r.Text -match '(?m)^\s*Error' -or $r.Text -match 'Exception') {
+        Show-Msg 'am start 报错，App 没有启动。' 'error'
+        return 1
+    }
+    # am start 不管成败都返回 0，只认 pidof；旧进程被杀后可能还要一瞬间才消失，所以要和启动前的 pid 不同
+    $appPid = ''
+    $deadline = (Get-Date).AddSeconds(10)
+    while ((Get-Date) -lt $deadline) {
+        $appPid = Get-AppPid
+        if ($appPid -and $appPid -ne $oldPid) { break }
+        $appPid = ''
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not $appPid) {
+        $blk = ''
+        if ($devTs -match '^\d\d-\d\d \d\d:\d\d:\d\d') {
+            $blk = (Invoke-Shell -Cmd ("logcat -d -T '{0}' | grep 'Launch is blocked' | tail -1" -f $devTs) -TimeoutMs 15000).Out.Trim()
+        }
+        $pw = (Invoke-Shell -Cmd 'dumpsys power | grep -m1 mWakefulness=' -TimeoutMs 8000).Out
+        if ($blk) {
+            $why = $blk
+            $bm = [regex]::Match($blk, 'because:\s*(.*?)\.?\s*Caching')
+            if ($bm.Success) { $why = $bm.Groups[1].Value }
+            Show-Msg ('Horizon OS 拦下了这次启动：{0}。没戴头显时常见（边界 / Guardian 提示）。' -f $why) 'error'
+            Show-Msg '系统会缓存这次启动，提示消失后（例如戴上头显）会自己把 App 拉起来；不想要时之后再 stop 一次。' 'warn'
+        } elseif ($pw -notmatch 'Awake') {
+            Show-Msg '10 秒内没看到 App 进程：头显仍在休眠（没戴），Horizon OS 把启动推迟到戴上为止，唤醒键也叫不醒。戴上头显，或调试时先 prox off 再 launch。' 'error'
+        } else {
+            Show-Msg '10 秒内没看到 App 进程，启动失败（可能刚起就崩了），用 logs 查看。' 'error'
+        }
+        return 1
+    }
+    Show-Msg ('App 已启动：pid {0}' -f $appPid) 'ok'
+    # 等新实例的第一次状态回报。新 pid 出现时旧进程已被杀，此后的回报（ts_ms 是后端收到的本机时间）才可能来自新实例；
+    # 回报带 instance_id 时再加一道：必须和启动前记下的不同，才算新实例（防旧实例在途的最后一次回报）
+    $t0ms = Get-NowMs
+    $sawOld = $false
+    $deadline = (Get-Date).AddSeconds(12)
+    while ((Get-Date) -lt $deadline) {
+        $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 2000
+        if ($h.ok -and $h.data) {
+            $ts = Get-Prop $h.data 'ts_ms'
+            $fresh = ($null -ne $ts -and [int64]$ts -gt $t0ms)
+            $inst = [string](Get-Prop $h.data 'instance_id')
+            $isNew = $false
+            if ($inst) {
+                if ($null -ne $prevInst) { $isNew = ($inst -ne $prevInst) } else { $isNew = $fresh }
+                if ($fresh -and -not $isNew) { $sawOld = $true }
+            } else {
+                $isNew = $fresh
+            }
+            if ($isNew) {
+                $t = '后端已收到新实例的回报'
+                foreach ($k in @('instance_id', 'app_version', 'transport', 'backend_url')) {
+                    $v = Get-Prop $h.data $k
+                    if ($null -ne $v -and "$v" -ne '') { $t += ('  {0}={1}' -f $k, $v) }
+                }
+                Show-Msg $t 'ok'
+                if (-not $inst) { Show-Msg '  回报里没有 instance_id：头显装的是旧版 App（约定 1.5），只能按回报时间判断。' 'warn' }
+                # backend_url intent 是否生效（约定 1.2）：App 连不上指定地址时会自己切到默认地址，这里要指出来
+                $tr = [string](Get-Prop $h.data 'transport')
+                $bu = [string](Get-Prop $h.data 'backend_url')
+                if ($Mode -eq 'usb' -and $tr -and $tr -ne 'usb') {
+                    Show-Msg ('  要求走 USB 隧道，但 App 回报 transport={0}：backend_url 没生效或隧道对 App 不通，App 已切到 {1}。' -f $tr, $bu) 'warn'
+                } elseif ($backend -and $backend -ne 'default' -and $bu -and ($bu.TrimEnd('/') -ne $backend.TrimEnd('/'))) {
+                    Show-Msg ('  传入的 backend_url={0}，但 App 当前用的是 {1}（指定地址连不上时 App 会切到默认地址）。' -f $backend, $bu) 'warn'
+                }
+                return 0
+            }
+        }
+        Start-Sleep -Milliseconds 1000
+    }
+    if ($sawOld) {
+        Show-Msg ('进程已起，但 12 秒内后端只收到旧实例（instance_id={0}）的回报，新实例没连上后端：检查 backend_url / 隧道，用 watch / logs 查看。' -f $prevInst) 'warn'
+    } else {
+        Show-Msg '进程已起，但 12 秒内后端没收到它的回报：头显没戴（休眠）、装的是不回报状态的旧版 App，或后端地址不通。用 watch / logs 查看。' 'warn'
+    }
+    return 0
+}
+
+function Invoke-Stop {
+    Show-Msg '== stop：force-stop ==' 'title'
+    [void](Invoke-Shell -Cmd "am force-stop $Pkg" -TimeoutMs 15000)
+    for ($i = 0; $i -lt 10; $i++) {
+        if (-not (Get-AppPid)) {
+            Show-Msg ('{0} 已停止。' -f $Pkg) 'ok'
+            return 0
+        }
+        Start-Sleep -Milliseconds 500
+    }
+    Show-Msg ('force-stop 后进程仍在（pid {0}）。' -f (Get-AppPid)) 'error'
+    return 1
+}
+
+function Invoke-Prox {
+    $a = $Arg.ToLower()
+    $action = ''
+    $desc = ''
+    if ($a -eq 'off') {
+        $action = 'com.oculus.vrpowermanager.prox_close'
+        $desc = '已停用距离传感器：摘下头显也不会休眠（直到 prox on 或重启头显）。采集结束记得 prox on。'
+    } elseif ($a -eq 'on') {
+        $action = 'com.oculus.vrpowermanager.automation_disable'
+        $desc = '已恢复距离传感器的正常行为。'
+    } else {
+        Show-Msg '用法：quest.ps1 prox off|on' 'error'
+        return 2
+    }
+    $r = Invoke-Shell -Cmd "am broadcast -a $action" -TimeoutMs 15000
+    if ($r.Text -match 'Broadcast completed') {
+        Show-Msg $desc 'ok'
+        return 0
+    }
+    Show-Msg ('广播失败：{0}' -f $r.Text) 'error'
+    return 1
+}
+
+# ── 子命令：status / watch / logs ─────────────────────────────────────
+function Write-ObjectLines {
+    param($Obj, [string]$Indent = '  ')
+    foreach ($p in $Obj.PSObject.Properties) {
+        $v = $p.Value
+        if ($p.Name -eq 'cached_ids' -and $v -is [array]) { $v = ('[{0} 个]' -f $v.Count) }
+        Write-Host ('{0}{1} = {2}' -f $Indent, $p.Name, (Format-Val $v))
+    }
+}
+
+function Invoke-Status {
+    $code = 0
+    Show-Msg '== /api/stimlib/playback/headset ==' 'title'
+    $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 3000
+    if ($h.ok -and $h.data) {
+        Write-ObjectLines $h.data
+        $age = Get-Prop $h.data 'age_s'
+        if ($null -ne $age -and [double]$age -lt 3) { Show-Msg ('  → 头显在线（{0} 秒前回报）' -f $age) 'ok' }
+        elseif ($null -ne $age) { Show-Msg ('  → 头显离线（最后回报 {0} 秒前）' -f $age) 'warn' }
+        else { Show-Msg '  → 后端还没收到过头显回报' 'warn' }
+    } else {
+        Show-Msg ('  ' + (Get-HttpFailText $h "$BackendLocal/api/stimlib/playback/headset")) 'error'
+        $code = 1
+    }
+
+    Write-Host ''
+    Show-Msg '== /api/stimlib/preflight ==' 'title'
+    $q = ''
+    if ($Subject) { $q = '?subject_id=' + [Uri]::EscapeDataString($Subject) }
+    $pf = Get-Http "$BackendLocal/api/stimlib/preflight$q" 5000
+    if ($pf.status -eq 404) {
+        Show-Msg '  后端还没有 /api/stimlib/preflight（新代码要重启后端才生效）。' 'warn'
+    } elseif ($pf.ok -and $pf.data) {
+        $ok = Get-Prop $pf.data 'ok'
+        if ($ok) { Show-Msg '  ok = true（可以开始）' 'ok' } else { Show-Msg '  ok = false（有 error 级检查未通过）' 'error' }
+        foreach ($c in @(Get-Prop $pf.data 'checks')) {
+            if ($null -eq $c) { continue }
+            $cok = Get-Prop $c 'ok'
+            $lv = [string](Get-Prop $c 'level')
+            $tag = '[通过]'
+            $color = 'ok'
+            if (-not $cok) {
+                if ($lv -eq 'error') { $tag = '[错误]'; $color = 'error' } else { $tag = '[警告]'; $color = 'warn' }
+            }
+            Show-Msg ('  {0} {1} {2}' -f $tag, (Format-Label ([string](Get-Prop $c 'key')) 14), (Get-Prop $c 'msg')) $color
+        }
+        foreach ($k in @('subject_sessions', 'planned_trials', 'min_trials', 'est_minutes')) {
+            $v = Get-Prop $pf.data $k
+            if ($null -ne $v) { Write-Host ('  {0} = {1}' -f $k, (Format-Val $v)) }
+        }
+    } else {
+        Show-Msg ('  ' + (Get-HttpFailText $pf '/api/stimlib/preflight')) 'error'
+        $code = 1
+    }
+
+    # 设备侧电量（App 没回报 battery 时也能看到；没有设备就跳过）
+    if ($script:Adb) {
+        Start-AdbServer
+        if (Select-Device -Quiet -WaitAuthSec 0) {
+            Write-Host ''
+            Show-Msg '== 设备（adb） ==' 'title'
+            $sec = Invoke-ShellSections ([ordered]@{ battery = 'dumpsys battery'; thermal = 'dumpsys thermalservice | grep -m1 Thermal.Status'; pid = "pidof $Pkg" })
+            $bb = ConvertFrom-Battery ([string]$sec['battery'])
+            Write-Host ('  {0}  电量 {1}' -f $script:Serial, (Format-Battery $bb))
+            if ($null -ne $bb.level -and $bb.level -lt 30 -and -not (Test-BatteryCharging $bb)) { Show-Msg '  电量低于 30% 且没在充电' 'warn' }
+            if (Test-BatteryPluggedNotCharging $bb) { Show-Msg '  插着电源但没在充电（供电不够，电量仍在下降）' 'warn' }
+            $tm = [regex]::Match([string]$sec['thermal'], 'Thermal Status:\s*(\d+)')
+            if ($tm.Success) { Write-Host ('  系统热状态 {0}' -f $tm.Groups[1].Value) }
+            $ap = ([string]$sec['pid']).Trim()
+            if ($ap) { Write-Host ('  App 进程 pid {0}' -f $ap) } else { Write-Host '  App 未运行' }
+            if (Test-Reverse) { Write-Host ('  隧道 tcp:{0} 已建立' -f $TunnelPort) } else { Write-Host '  隧道未建立' }
+        }
+    }
+    return $code
+}
+
+function Format-HeadsetLine {
+    # watch 的一行：只列出存在的字段，旧后端 / 旧 App 缺的字段直接省略
+    param($D)
+    $parts = @()
+    $age = Get-Prop $D 'age_s'
+    if ($null -eq $age) { $parts += '回报=无' } else { $parts += ('回报{0}s前' -f $age) }
+    $st = Get-Prop $D 'state'; if ($st) { $parts += ('state=' + $st) }
+    $sid = Get-Prop $D 'stimulus_id'; if ($sid) { $parts += ('stim=' + $sid) }
+    $ph = Get-Prop $D 'phase_seen'; if ($ph) { $parts += ('phase=' + $ph) }
+    $hz = Get-Prop $D 'fea_hz'; if ($null -ne $hz) { $parts += ('FEA {0}Hz' -f $hz) }
+    $fo = Get-Prop $D 'fea_ok'; if ($null -ne $fo) { $parts += ('fea_ok=' + (Format-Val $fo)) }
+    $bl = Get-Prop $D 'backlog'; if ($null -ne $bl) { $parts += ('积压' + $bl) }
+    $dr = Get-Prop $D 'dropped'; if ($null -ne $dr) { $parts += ('丢' + $dr) }
+    $ft = Get-Prop $D 'ft_src'; if ($ft) { $parts += ('ft=' + $ft) }
+    $fp = Get-Prop $D 'ft_perm'
+    $ep = Get-Prop $D 'et_perm'
+    if ($null -ne $fp -or $null -ne $ep) {
+        $s = 'perm='
+        if ($fp) { $s += 'F' } else { $s += 'f' }
+        if ($ep) { $s += 'E' } else { $s += 'e' }
+        $parts += $s
+    }
+    $tr = Get-Prop $D 'transport'; if ($tr) { $parts += $tr }
+    $up = Get-Prop $D 'user_present'
+    if ($null -ne $up) { if ($up) { $parts += '戴着' } else { $parts += '未戴' } }
+    $b = Get-Prop $D 'battery'
+    if ($null -ne $b -and [double]$b -ge 0) {
+        $bs = Get-Prop $D 'battery_state'
+        $s = '电量{0}%' -f [int]([double]$b * 100)
+        if ($bs) { $s += ('(' + $bs + ')') }
+        $parts += $s
+    }
+    $ck = Get-Prop $D 'clock_offset_ms'; if ($null -ne $ck) { $parts += ('clk{0}ms' -f $ck) }
+    $er = Get-Prop $D 'error'; if ($er) { $parts += ('err=' + $er) }
+    return ($parts -join ' ')
+}
+
+function Write-WatchEvent {
+    param([string]$Text)
+    $line = '[{0}] ** {1}' -f (Get-Date).ToString('HH:mm:ss'), $Text
+    Show-Msg $line 'warn'
+    if ($LogFile) { try { Add-Content -Path $LogFile -Value ((Get-Date).ToString('yyyy-MM-dd ') + $line) -Encoding UTF8 } catch { } }
+}
+
+function Update-WatchFlag {
+    # watch 跟踪一个状态量：第一次看到就异常、或之后值发生变化时写一条事件（异常写 BadText，恢复写 GoodText）
+    param([hashtable]$Prev, [string]$Key, $Value, [bool]$Bad, [string]$BadText, [string]$GoodText = '')
+    $had = $Prev.ContainsKey($Key)
+    $old = $Prev[$Key]
+    $Prev[$Key] = $Value
+    if ($had -and "$old" -eq "$Value") { return }
+    if ($Bad) { Write-WatchEvent $BadText }
+    elseif ($had -and $GoodText) { Write-WatchEvent $GoodText }
+}
+
+function Invoke-Watch {
+    $lim = ''
+    if ($Seconds -gt 0) { $lim = '，{0} 秒后自动结束' -f $Seconds }
+    Show-Msg ('== watch：每 2 秒检查设备 / 隧道 / 头显回报，Ctrl+C 退出{0} ==' -f $lim) 'title'
+    if ($LogFile) {
+        # 目录不存在时 Add-Content 会失败（下面写日志都吞掉了异常），先建好；写不进就提示一次
+        $ld = Split-Path -Parent $LogFile
+        if ($ld -and -not (Test-Path $ld)) { try { [void](New-Item -ItemType Directory -Force -Path $ld) } catch { } }
+        try {
+            Add-Content -Path $LogFile -Value ('{0} === watch 开始  设备 {1} ===' -f (Get-Date).ToString('yyyy-MM-dd HH:mm:ss'), $script:Serial) -Encoding UTF8 -ErrorAction Stop
+            Show-Msg ('事件与状态行同时追加到 {0}' -f $LogFile) 'dim'
+        } catch {
+            Show-Msg ('日志文件写不进（{0}），只在屏幕上显示。' -f $_.Exception.Message) 'warn'
+        }
+    }
+    $t0 = Get-Date
+    $prevDev = $null
+    $prevPid = $null
+    $prevOnline = $null
+    $prevBe = $null
+    $beGraceUntil = [datetime]::MinValue
+    $flags = @{}          # Update-WatchFlag 记的上一次值：ft_perm / ft_src / fea_ok / fea_hz / user_present / transport / battery_low
+    $feaLowN = 0          # fea_hz 连续低于门槛的次数
+    $batText = ''
+    $batLow = $null
+    $batAt = [datetime]::MinValue
+    try {
+        while ($true) {
+            $loop = Get-Date
+            if ($Seconds -gt 0 -and ($loop - $t0).TotalSeconds -ge $Seconds) { break }
+            Start-AdbServer
+            $seg = @()
+            $st = Invoke-Adb -AdbArgs @('get-state') -TimeoutMs 5000
+            $devOk = ($st.Out.Trim() -eq 'device')
+            if ($null -ne $prevDev -and $devOk -ne $prevDev) {
+                if ($devOk) { Write-WatchEvent '设备恢复连接' } else { Write-WatchEvent ('设备断开（数据线 / adb 服务）：{0}' -f $st.Text) }
+            }
+            $prevDev = $devOk
+            if ($devOk) {
+                $seg += '设备ok'
+                if (Test-Reverse) {
+                    $seg += '隧道ok'
+                } elseif (Add-Reverse) {
+                    Write-WatchEvent ('隧道 tcp:{0} 丢失，已重建' -f $TunnelPort)
+                    $seg += '隧道重建'
+                } else {
+                    Write-WatchEvent ('隧道 tcp:{0} 丢失，重建失败' -f $TunnelPort)
+                    $seg += '隧道--'
+                }
+                $appPid = Get-AppPid
+                if ($null -ne $prevPid -and $appPid -ne $prevPid) {
+                    if (-not $appPid) { Write-WatchEvent ('App 进程退出（原 pid {0}）' -f $prevPid) }
+                    elseif (-not $prevPid) { Write-WatchEvent ('App 已启动 pid {0}' -f $appPid) }
+                    else { Write-WatchEvent ('App 重启 pid {0} → {1}' -f $prevPid, $appPid) }
+                }
+                $prevPid = $appPid
+                if ($appPid) { $seg += ('App:' + $appPid) } else { $seg += 'App--' }
+            } else {
+                $seg += '设备--'
+            }
+
+            $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 1500
+            $beOk = [bool]($h.ok -and $h.data)
+            # 后端自己请求失败（例如重启后端那几秒）单独报，不算成头显回报中断
+            if ($null -eq $prevBe -or $beOk -ne $prevBe) {
+                if (-not $beOk) {
+                    Write-WatchEvent ('后端请求失败（{0}）：这段时间看不到头显回报，不代表头显掉线' -f (Get-HttpFailText $h "$BackendLocal/api/stimlib/playback/headset"))
+                } elseif ($null -ne $prevBe) {
+                    Write-WatchEvent '后端恢复可达'
+                    $beGraceUntil = (Get-Date).AddSeconds(3)
+                }
+            }
+            $prevBe = $beOk
+            $online = $false
+            $hsText = ''
+            $D = $null
+            if ($beOk) {
+                $D = $h.data
+                $age = Get-Prop $D 'age_s'
+                $online = ($null -ne $age -and [double]$age -lt 3)
+                $hsText = Format-HeadsetLine $D
+                # 后端刚恢复的几秒里 App 可能还没来得及回报（后端重启后 age_s 为空），先不判断在线变化
+                if ((Get-Date) -ge $beGraceUntil) {
+                    if ($null -ne $prevOnline -and $online -ne $prevOnline) {
+                        if ($online) { Write-WatchEvent '头显回报恢复' }
+                        else { Write-WatchEvent '头显回报中断（后端正常，但 >3 秒没收到 playback/status：App 退出 / 隧道或网络断 / 头显休眠）' }
+                    }
+                    $prevOnline = $online
+                }
+            } else {
+                $hsText = Get-HttpFailText $h '后端'
+            }
+
+            # 头显回报的质量字段（约定 1.5 / 开始前检查 2.3）：只在 App 在线时判断，旧版 App 没有的字段跳过
+            $appBat = $null
+            if ($online) {
+                $up = Get-Prop $D 'user_present'
+                if ($null -ne $up) { Update-WatchFlag $flags 'user_present' ([bool]$up) (-not $up) '头显被摘下（user_present=false）' '头显已戴上（user_present=true）' }
+                $fp = Get-Prop $D 'ft_perm'
+                if ($null -ne $fp) { Update-WatchFlag $flags 'ft_perm' ([bool]$fp) (-not $fp) '面部追踪权限 ft_perm=false：采不到 FEA → quest.ps1 grant 后重新 launch' '面部追踪权限已授予（ft_perm=true）' }
+                $tr = [string](Get-Prop $D 'transport')
+                if ($tr) {
+                    $oldTr = [string]$flags['transport']
+                    Update-WatchFlag $flags 'transport' $tr $false '' ('连接方式 {0} → {1}（backend_url={2}）' -f $oldTr, $tr, (Get-Prop $D 'backend_url'))
+                }
+                if ($up -eq $false) {
+                    # 没戴时面部数据本来就没有：不判断 ft_src / fea_ok / fea_hz，免得一摘头显刷出一串事件
+                    $feaLowN = 0
+                } else {
+                    $fs = [string](Get-Prop $D 'ft_src')
+                    if ($fs) {
+                        $why = '没有面部数据'
+                        if ($fs -eq 'audio') { $why = '音频驱动的面部数据，不计覆盖率' }
+                        Update-WatchFlag $flags 'ft_src' $fs ($fs -ne 'visual') ('面部数据来源 ft_src={0}（{1}；开始前检查要求 visual）' -f $fs, $why) '面部数据来源恢复为 visual'
+                    }
+                    $fo = Get-Prop $D 'fea_ok'
+                    if ($null -ne $fo) { Update-WatchFlag $flags 'fea_ok' ([bool]$fo) (-not $fo) 'App 回报 fea_ok=false：2 秒内没有有效的面部数据' 'fea_ok 恢复为 true' }
+                    # fea_hz 只认新版 App 自己报的值（有 instance_id）；旧后端会拿后端实收速率顶替（空闲时为 0），不判断
+                    $hz = Get-Prop $D 'fea_hz'
+                    $appHz = ([bool](Get-Prop $D 'instance_id')) -and ($null -ne $D.PSObject.Properties['fea_hz_recv'])
+                    if ($appHz -and $null -ne $hz) {
+                        if ([double]$hz -lt $MinFeaHz) { $feaLowN++ } else { $feaLowN = 0 }
+                        # 连续 3 次（约 6 秒）低于门槛才报：App 刚启动时它的 5 秒统计窗口还没填满
+                        if ($feaLowN -ge 3) { Update-WatchFlag $flags 'fea_hz' 'low' $true ('FEA 采样率 {0} Hz，低于开始前检查门槛 {1} Hz' -f $hz, $MinFeaHz) }
+                        elseif ($feaLowN -eq 0) { Update-WatchFlag $flags 'fea_hz' 'ok' $false '' ('FEA 采样率恢复到 {0} Hz' -f $hz) }
+                    }
+                }
+                $v = Get-Prop $D 'battery'
+                if ($null -ne $v -and [double]$v -ge 0) {
+                    $appBat = [double]$v
+                    $bs = [string](Get-Prop $D 'battery_state')
+                    $batLow = ($appBat -lt 0.3 -and $bs -ne 'Charging' -and $bs -ne 'Full')
+                }
+            }
+            # App 没回报电量（旧版 / 离线 / 未知）时，每 30 秒用 adb 补一次
+            if ($null -eq $appBat -and $devOk) {
+                if (((Get-Date) - $batAt).TotalSeconds -ge 30) {
+                    $bb = ConvertFrom-Battery ((Invoke-Shell -Cmd 'dumpsys battery' -TimeoutMs 8000).Out)
+                    $batText = ''
+                    if ($null -ne $bb.level) {
+                        $batText = '电量(adb){0}%' -f $bb.level
+                        $batLow = ($bb.level -lt 30 -and -not (Test-BatteryCharging $bb))
+                        if (Test-BatteryCharging $bb) { $batText += '(充)' }
+                        elseif (Test-BatteryPluggedNotCharging $bb) { $batText += '(插电未充)' }
+                        if ($batLow) { $batText += '(低!)' }
+                    }
+                    $batAt = Get-Date
+                }
+                if ($batText) { $hsText += (' ' + $batText) }
+            }
+            if ($null -ne $batLow) { Update-WatchFlag $flags 'battery_low' $batLow $batLow '电量低于 30% 且没在充电' '电量已回到 30% 以上或开始充电' }
+
+            $line = '{0} {1} | {2}' -f $loop.ToString('HH:mm:ss'), ($seg -join ' '), $hsText
+            if ($online -and $devOk) { Show-Msg $line 'ok' } elseif ($devOk) { Show-Msg $line 'warn' } else { Show-Msg $line 'error' }
+            if ($LogFile) { try { Add-Content -Path $LogFile -Value ($loop.ToString('yyyy-MM-dd ') + $line) -Encoding UTF8 } catch { } }
+
+            $left = 2000 - [int]((Get-Date) - $loop).TotalMilliseconds
+            if ($left -gt 0) { Start-Sleep -Milliseconds $left }
+        }
+    } finally {
+        Show-Msg 'watch 已退出。' 'dim'
+    }
+    return 0
+}
+
+function Invoke-Logs {
+    $lim = ''
+    if ($Seconds -gt 0) { $lim = '，{0} 秒后自动结束' -f $Seconds }
+    Show-Msg ('== logs：logcat（Unity 标签 + 本包进程 + 崩溃），Ctrl+C 退出{0} ==' -f $lim) 'title'
+    $appPid = Get-AppPid
+    if ($appPid) { Show-Msg ('App pid {0}' -f $appPid) 'dim' } else { Show-Msg 'App 当前未运行（启动后会自动跟上）' 'dim' }
+    # 最近出现过的本包 pid（含已死的实例）：回放历史时 pidof 拿不到崩溃那个进程，靠系统行里的 pid 补上
+    $pids = New-Object System.Collections.Generic.List[string]
+    if ($appPid) { $pids.Add($appPid) }
+    # 系统日志刷得很快（App 在跑时约 0.1 秒一行），launch 失败后 10 多秒再看，300 行早就翻过去了
+    $p = Start-Logcat '2000'
+    if ($null -eq $p) { return 1 }
+    $t0 = Get-Date
+    $pidAt = Get-Date
+    $task = $null
+    $re = New-Object System.Text.RegularExpressions.Regex('^\S+\s+\S+\s+(\d+)\s+\d+\s+([VDIWEFA])\s+(.*?)\s*:\s')
+    $lifeTags = @('ActivityManager', 'ActivityTaskManager', 'AndroidRuntime', 'DEBUG', 'libc', 'CRASH', 'Zygote', 'libprocessgroup')
+    # 从系统行里认出本包的 pid：「Start proc 123:pkg/u0a78」「Killing 123:pkg/…」「Process pkg (pid 123) has died」
+    # 「Process: pkg, PID: 123」（Java 崩溃）「pid: 123, tid: …, name: … >>> pkg <<<」（原生崩溃 tombstone）
+    $pk = [regex]::Escape($Pkg)
+    $rePid = New-Object System.Text.RegularExpressions.Regex(
+        ('\b(\d+):{0}(?=[/:\s]|$)|{0} \(pid (\d+)\)|Process: {0}, PID: (\d+)|pid: (\d+), tid: \d+, name: .*>>> {0}' -f $pk))
+    try {
+        while ($true) {
+            if ($Seconds -gt 0 -and ((Get-Date) - $t0).TotalSeconds -ge $Seconds) { break }
+            if ($null -eq $p) {
+                # 断线后每 2 秒重连一次（adb 服务被别的程序重启、拔线都会让 logcat 退出）
+                Start-Sleep -Seconds 2
+                Start-AdbServer
+                $p = Start-Logcat '1'
+                if ($null -ne $p) { Show-Msg ('--- {0} logcat 已重连 ---' -f (Get-Date).ToString('HH:mm:ss')) 'title' }
+                continue
+            }
+            if (((Get-Date) - $pidAt).TotalSeconds -ge 3) {
+                $np = Get-AppPid
+                if ($np -ne $appPid) {
+                    if ($np) { Show-Msg ('--- App pid {0} ---' -f $np) 'title' } else { Show-Msg '--- App 进程已退出 ---' 'title' }
+                    $appPid = $np
+                    if ($np -and -not $pids.Contains($np)) {
+                        $pids.Add($np)
+                        while ($pids.Count -gt 8) { $pids.RemoveAt(0) }
+                    }
+                }
+                $pidAt = Get-Date
+            }
+            if ($null -eq $task) { $task = $p.StandardOutput.ReadLineAsync() }
+            if (-not $task.Wait(300)) { continue }
+            $line = $task.Result
+            $task = $null
+            if ($null -eq $line) {
+                Show-Msg ('--- {0} logcat 断开（拔线 / adb 服务重启），重连中… ---' -f (Get-Date).ToString('HH:mm:ss')) 'warn'
+                try { $p.Dispose() } catch { }
+                $p = $null
+                continue
+            }
+            $m = $re.Match($line)
+            if (-not $m.Success) { continue }
+            $lpid = $m.Groups[1].Value
+            $lvl = $m.Groups[2].Value
+            $tag = $m.Groups[3].Value
+            $sysPkg = ($line.Contains($Pkg) -and $lifeTags -contains $tag)
+            if ($sysPkg) {
+                # 一看到 Start proc 等行就记下新 pid，不等 3 秒一次的 pidof；只留最近 8 个
+                $pm = $rePid.Match($line)
+                if ($pm.Success) {
+                    for ($gi = 1; $gi -le 4; $gi++) {
+                        $g = $pm.Groups[$gi]
+                        if ($g.Success -and -not $pids.Contains($g.Value)) {
+                            $pids.Add($g.Value)
+                            while ($pids.Count -gt 8) { $pids.RemoveAt(0) }
+                        }
+                    }
+                }
+            }
+            # 保留：Unity 标签、本包（含已死实例）进程的所有行、系统里关于本包的启动/退出/崩溃行、
+            # 任何进程的 Java / Unity 崩溃（AndroidRuntime、CRASH 的 E/F 行：FATAL EXCEPTION 在「Process: pkg」之前，
+            # 回放历史时那会儿还不知道 pid）、原生崩溃（DEBUG / libc 的 F 行）。
+            # 其他提到包名的系统行（VrGuardianService / AppManagerInternal 等每 0.1 秒刷一次）一律不要
+            $keep = ($tag -eq 'Unity') -or $pids.Contains($lpid) -or $sysPkg -or
+                (($lvl -eq 'E' -or $lvl -eq 'F') -and ($tag -eq 'AndroidRuntime' -or $tag -eq 'CRASH')) -or
+                ($lvl -eq 'F' -and ($tag -eq 'DEBUG' -or $tag -eq 'libc'))
+            if (-not $keep) { continue }
+            if ($lvl -eq 'E' -or $lvl -eq 'F') { Show-Msg $line 'error' }
+            elseif ($lvl -eq 'W') { Show-Msg $line 'warn' }
+            else { Write-Host $line }
+        }
+    } finally {
+        if ($null -ne $p) {
+            try { if (-not $p.HasExited) { $p.Kill() } } catch { }
+            try { $p.Dispose() } catch { }
+        }
+    }
+    return 0
+}
+
+function Start-Logcat {
+    # 起一个 adb logcat 子进程（stdout 重定向、UTF-8）；-T 是先回放的历史行数
+    param([string]$Tail = '300')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = $script:Adb
+    $psi.Arguments = Join-CmdArgs @('-s', $script:Serial, 'logcat', '-v', 'threadtime', '-T', $Tail)
+    $psi.UseShellExecute = $false
+    $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    $psi.StandardOutputEncoding = [System.Text.Encoding]::UTF8
+    $p = New-Object System.Diagnostics.Process
+    $p.StartInfo = $psi
+    try { [void]$p.Start() } catch {
+        Show-Msg ('启动 logcat 失败：{0}' -f $_.Exception.Message) 'error'
+        return $null
+    }
+    return $p
+}
+
+# ── 子命令：up ───────────────────────────────────────────────────────
+function Invoke-Up {
+    $rc = Invoke-Doctor
+    # 权限缺失由下面的 grant 修；头显→后端不通由 tunnel 那步再验证
+    $blocking = @($script:DoctorErrKeys | Where-Object { $_ -ne 'ft_perm' -and $_ -ne 'reach' })
+    if (@($script:DoctorErrKeys | Where-Object { $_ -eq 'device' -or $_ -eq 'adb' }).Count -gt 0) { return 1 }
+    if ($blocking.Count -gt 0) {
+        if (-not $Force) {
+            Show-Msg ('doctor 有错误（{0}），已停止。修好后重试，或加 -Force 跳过。' -f ($blocking -join ', ')) 'error'
+            return 1
+        }
+        Show-Msg ('doctor 有错误（{0}），-Force 继续。' -f ($blocking -join ', ')) 'warn'
+    }
+    Write-Host ''
+    if ($script:DoctorNeedGrant) {
+        $g = Invoke-Grant
+        if ($g -ne 0 -and -not $Force) {
+            Show-Msg 'FACE_TRACKING 授权失败，采不到 FEA，已停止（-Force 可跳过）。' 'error'
+            return 1
+        }
+        Write-Host ''
+    }
+    $l = Invoke-Launch -Mode 'usb'
+    if ($l -ne 0) { return 1 }
+    Write-Host ''
+    # up 是每场采集的入口：没给 -LogFile 时默认按天写到 QuestProScene\Logs（已被 .gitignore 忽略），
+    # 事后对照 events.csv 解释掉线 / 隧道重建 / FEA 异常的空档
+    if (-not $LogFile) { $script:LogFile = [IO.Path]::Combine($DefaultLogDir, ('watch_{0}.log' -f (Get-Date).ToString('yyyyMMdd'))) }
+    return (Invoke-Watch)
+}
+
+function Show-Help {
+    Write-Host @"
+Quest Pro 设备脚本（接口约定 2026-11-22 第 5 节）
+
+用法：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> [参数]
+
+  doctor                           全面检查：adb / 授权 / 型号系统 / 电量温度 / App 版本 / 权限 / Wi-Fi / 隧道 / 后端
+  build                            Unity batchmode 构建 → QuestProScene\Builds\m1collect.apk（日志 build.log）
+  install [-Apk path] [-Reinstall] adb install -r，装完自动 grant；签名冲突时用 -Reinstall（会清空 App 数据）
+  grant                            pm grant FACE_TRACKING、EYE_TRACKING
+  tunnel                           adb reverse tcp:$TunnelPort tcp:$TunnelPort，并从头显侧验证
+  launch [-Usb|-Wifi|-Url <u>]     am start -S 启动 App 并传 backend_url；-Usb 先建隧道
+  watch [-Seconds n] [-LogFile f]  守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / FEA 异常 / 低电量记为带时间戳的事件
+  logs [-Seconds n]                logcat，只看 Unity 与本包（含崩溃；先回放最近 2000 行）
+  prox off|on                      停用 / 恢复距离传感器
+  status [-Subject id]             打印头显状态和开始前检查（preflight）
+  stop                             停止 App
+  up [-Seconds n] [-LogFile f] [-Force]
+                                   doctor → grant（需要时）→ tunnel → launch -Usb → watch；
+                                   watch 日志默认 QuestProScene\Logs\watch_yyyyMMdd.log
+
+通用：-Serial <序列号>（只连一台设备时可省略）
+"@
+}
+
+# ── 入口 ─────────────────────────────────────────────────────────────
+$oldEnc = $null
+try {
+    # 输出被重定向（管道 / 文件 / 其他程序采集）时用 UTF-8；在控制台里不动，避免改到用户窗口的代码页
+    if ([Console]::IsOutputRedirected) {
+        $oldEnc = [Console]::OutputEncoding
+        [Console]::OutputEncoding = New-Object System.Text.UTF8Encoding($false)
+    }
+} catch { $oldEnc = $null }
+
+$exitCode = 0
+try {
+    $cmd = $Command.ToLower()
+    $known = @('doctor', 'build', 'install', 'grant', 'tunnel', 'launch', 'watch', 'logs', 'prox', 'status', 'stop', 'up', 'help')
+    if ($known -notcontains $cmd) {
+        Show-Msg ('未知子命令：{0}' -f $Command) 'error'
+        Show-Help
+        $exitCode = 2
+    } elseif ($cmd -eq 'help') {
+        Show-Help
+    } else {
+        $script:Adb = Find-Adb
+        $needDevice = @('install', 'grant', 'tunnel', 'launch', 'watch', 'logs', 'prox', 'stop')
+        $ready = $true
+        if ($needDevice -contains $cmd) {
+            if (-not $script:Adb) {
+                Show-Msg '找不到 adb.exe（PATH / Unity Hub 编辑器 / %LOCALAPPDATA%\Android\Sdk 都没有），可设环境变量 ADB_PATH。' 'error'
+                $ready = $false
+            } else {
+                Start-AdbServer
+                $ready = Select-Device
+            }
+        }
+        if (-not $ready) {
+            $exitCode = 1
+        } else {
+            $mode = ''
+            $n = 0
+            if ($Usb) { $mode = 'usb'; $n++ }
+            if ($Wifi) { $mode = 'wifi'; $n++ }
+            if ($Url) { $mode = 'url'; $n++ }
+            if ($cmd -eq 'launch' -and $n -gt 1) {
+                Show-Msg '-Usb / -Wifi / -Url 只能选一个。' 'error'
+                $r = 2
+            } else {
+                switch ($cmd) {
+                    'doctor' { if (-not $script:Adb) { $r = Invoke-Doctor } else { Start-AdbServer; $r = Invoke-Doctor } }
+                    'build' { $r = Invoke-Build }
+                    'install' { $r = Invoke-Install }
+                    'grant' { $r = Invoke-Grant }
+                    'tunnel' { $r = Invoke-Tunnel }
+                    'launch' { $r = Invoke-Launch -Mode $mode -TargetUrl $Url }
+                    'watch' { $r = Invoke-Watch }
+                    'logs' { $r = Invoke-Logs }
+                    'prox' { $r = Invoke-Prox }
+                    'status' { $r = Invoke-Status }
+                    'stop' { $r = Invoke-Stop }
+                    'up' {
+                        if (-not $script:Adb) { $r = Invoke-Doctor } else { Start-AdbServer; $r = Invoke-Up }
+                    }
+                }
+            }
+            # 函数里漏到输出流的东西都不算返回值，只取最后一个
+            $last = @($r) | Select-Object -Last 1
+            try { $exitCode = [int]$last } catch { $exitCode = 1 }
+        }
+    }
+} finally {
+    if ($null -ne $oldEnc) { try { [Console]::OutputEncoding = $oldEnc } catch { } }
+}
+exit $exitCode

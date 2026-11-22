@@ -25,6 +25,7 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prepare_timeline_dataset as P                              # noqa: E402
+import capture_io as cio                                            # noqa: E402
 
 CLASS_NAMES = P.CLASS_NAMES
 
@@ -56,13 +57,23 @@ def metrics(y_true, y_pred):
     return cm, float(acc), float(f1.mean()), prec, rec, f1
 
 
-def collect(root, tolerance_s):
-    """把每条自评与其时刻的 FEA 配对：(feats, 自评标签)。"""
+def collect(root, tolerance_s, include_pilot=False):
+    """把每条自评与其时刻的 FEA 配对：(feats, 自评标签)。
+
+    与其他读取脚本一样默认跳过 review exclude / kind=compare / pilot 会话（capture_io.skip_reason）。
+    """
     feats_all, y_all, subj_all = [], [], []
     n_sess = n_rep = 0
     for fea_path in sorted(glob.glob(os.path.join(root, "*", "*", "fea.csv"))):
         sess_dir = os.path.dirname(fea_path)
         subject = os.path.basename(os.path.dirname(sess_dir))
+        info = cio.session_info(sess_dir)
+        why = cio.skip_reason(info, include_pilot)
+        if why:
+            print(f"[跳过] {subject}/{os.path.basename(sess_dir)}：{why}")
+            continue
+        for w in info["errors"] + cio.contract_warnings(info):      # review.json 损坏时 exclude 读不到，须提示
+            print(f"[警告] {subject}/{os.path.basename(sess_dir)}：{w}")
         reports = P.load_selfreport(os.path.join(sess_dir, "selfreport.csv"))
         if not reports:
             continue
@@ -89,13 +100,14 @@ def main():
     ap.add_argument("--tolerance-s", type=float, default=1.0,
                     help="自评时刻与最近 FEA 帧的最大容差秒数")
     ap.add_argument("--out", default=None, help="把结果写入该 JSON 文件")
+    ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
     args = ap.parse_args()
 
     if not os.path.isdir(args.root):
         print(f"[错误] 找不到采集根目录：{args.root}")
         raise SystemExit(2)
 
-    feats, y, subj, n_sess, n_rep = collect(args.root, args.tolerance_s)
+    feats, y, subj, n_sess, n_rep = collect(args.root, args.tolerance_s, args.include_pilot)
     if len(y) == 0:
         print(f"[错误] {args.root} 下没有可用于校准的样本。")
         print("       校准需要**带自评**的会话（selfreport.csv 非空）——自评是唯一")

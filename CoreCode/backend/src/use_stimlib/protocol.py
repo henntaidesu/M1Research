@@ -8,9 +8,13 @@
         每 break_every 个试次插一次休息 break_s（操作员可点「跳过」提前结束）
     结束
 
-数据质量（每试次）：刺激期间实际收到的 FEA 帧数 / 期望帧数 = fea_cov。
-    fea_cov < min_fea_coverage 或头显没确认呈现（ack 超时）→ 该试次记为 bad；
-    requeue_bad 时把它追加到队尾重看一次（attempt=2，分析时可按 attempt 过滤）。
+数据质量（每试次，见 playback.py 与接口约定 2.2 / 2.5）：
+    fea_cov = 刺激期间按 100 ms 分箱、至少有一帧视觉 FEA 的箱数 / 总箱数（不依赖声明的采样率）。
+    quality：ok / bad（已呈现但覆盖率 < min_fea_coverage）/ not_shown（确认超时或确认前被跳过）/
+             skipped（呈现后被操作员跳过，或刺激阶段内被「停止」截断）/ interrupted（刺激阶段内暂停过）。
+    requeue_bad 时：not_shown 原样补到队尾（attempt 不变）；bad / interrupted 在 attempt < max_attempts
+    且 ethics_tier 为 0 时重看（attempt = 已曝光次数 + 1）；skipped 不重排；每个刺激最多重排 3 次。
+    「可用试次」= quality 为 ok 且 attempt 为 1 且已评分。
 
 order：
     fixed    按场景列表顺序（场景1 → 场景2 → …），extra_ids 接在后面
@@ -31,6 +35,10 @@ from . import catalog, library, scenes, trialtypes
 
 PROTOCOL_PATH = config.IMAGE_DIR / "protocol.json"
 _LOCK = threading.Lock()
+
+# 每名受试者建议至少有这么多「需评分」的试次（少于它只给 warnings，不阻止开始；
+# 开始前检查的 trials 项、prepare_trial_dataset.py --min-trials 的默认值都用它）
+MIN_TRIALS = 14
 
 DEFAULTS = {
     "scene_ids": [],            # 空 = 全部场景（按场景列表顺序）
@@ -111,7 +119,9 @@ def save(body: dict) -> dict:
 def resolve(p: dict | None = None, seed: int = 0) -> dict:
     """把流程展开成可执行的试次列表，并检查每个场景 / catalog 刺激能否播放。
 
-    返回 {"items": [...按场景列表顺序，再接 extra_ids...], "problems": [...]}；problems 非空就不能开始实验。
+    返回 {"items": [...按场景列表顺序，再接 extra_ids...], "problems": [...], "warnings": [...]}；
+    problems 非空就不能开始实验（除非开始前检查选了强制开始）；warnings 只提示，不阻止开始
+    （目前只有一条：需评分的试次数 < MIN_TRIALS）。
     seed 只影响 events 的抖动（同一种子展开结果相同）。
     """
     p = p or get()
@@ -143,7 +153,16 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
         items.append(catalog.to_headset(it, seed))
     if not items and not problems:
         problems.append("流程里没有场景")
-    return {"items": items, "problems": problems}
+    warnings = []
+    n_rated = n_rated_trials(items)
+    if items and n_rated < MIN_TRIALS:
+        warnings.append(f"计划的需评分试次只有 {n_rated} 个，少于建议的 {MIN_TRIALS} 个（每名受试者可用试次会偏少）")
+    return {"items": items, "problems": problems, "warnings": warnings}
+
+
+def n_rated_trials(items: list) -> int:
+    """需要自评的试次数（rating=none 的刺激不算）。"""
+    return sum(1 for s in items if (s.get("rating") or "full") != "none")
 
 
 def playlist(p: dict, seed: int) -> list:

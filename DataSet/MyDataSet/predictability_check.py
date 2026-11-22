@@ -1,4 +1,8 @@
-"""可预测性预检：未来的情绪，真的能从过去的 FEA 里预测出来吗？
+"""【旧滑窗链路】可预测性预检：未来的情绪，真的能从过去的 FEA 里预测出来吗？
+
+注意（审查 D2）：自评按试次绑定后，prepare_timeline_dataset 的窗都整段落在同一试次内，y ≡ y_now，
+I(y_now ; y_future) = H(y_future)，条件互信息恒为 0——预检退化、没有意义，脚本遇到这种数据集会拒绝运行。
+正式评测走试次级链路：prepare_trial_dataset.py → CoreCode/backend/train_trial.py。
 
 对应 Docs/研究逻辑修复方案_情绪预测线_2026-07-20.md §0——**在写任何模型之前先做**，
 因为它能在投入训练前就否掉一个 horizon，避免「训了个打不过 persistence 的 GRU」。
@@ -131,6 +135,11 @@ def main():
         print("[错误] npz 缺 y_now（窗末当前标签），无法算条件互信息。请用新版切窗脚本重切。")
         raise SystemExit(2)
     y_now = z["y_now"].astype("int64")
+    if len(y) and np.array_equal(y, y_now):
+        print("[拒绝] 该数据集 y ≡ y_now（窗口与试次绑定，标签整段恒定）：I(y_now;y) = H(y)，")
+        print("       条件互信息必为 0，预检退化（D2）。这是旧滑窗链路；正式评测请用")
+        print("       prepare_trial_dataset.py → CoreCode/backend/train_trial.py（试次级 LOSO）。")
+        raise SystemExit(2)
 
     print(f"数据集：{npz}")
     print(f"样本 {len(y)} | window_s={meta.get('window_s')} horizon_s={meta.get('horizon_s')} "

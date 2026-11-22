@@ -1,4 +1,10 @@
-"""训练情绪预测（时序）模型：读 D1 切好的滑窗数据集 → 训 GRU → 存权重+sidecar。
+"""【旧滑窗链路】训练情绪预测（时序）模型：读 D1 切好的滑窗数据集 → 训 GRU → 存权重+sidecar。
+
+正式评测已改走试次级链路（Docs/采集链路真机化_接口约定_2026-11-22.md §4.1）：
+qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py。
+本链路保留作参考。**注意（审查 D2）**：自评按试次绑定后，prepare_timeline_dataset 只保留整窗落在同一试次
+刺激期内的窗，y 与 y_now 是同一个试后自评，y ≡ y_now——persistence 基线退化为满分（而且 y_now 本身就是
+标签泄漏），「模型打不过 persistence 就没有价值」这句判定在这种数据上不成立，见 _verdict 的说明。
 
 数据集由 DataSet/MyDataSet/prepare_timeline_dataset.py 产出：
     <dataset_dir>/{meta.json, train.npz, val.npz[, test.npz], all.npz}
@@ -29,24 +35,21 @@ from collections import Counter, defaultdict
 from pathlib import Path
 
 from .. import config
+from . import metrics
 
 logger = logging.getLogger(__name__)
 
 EN = config.TRAIN_CLASSES
 
+# persistence 退化时附在判定后的说明（D2）
+_DEGENERATE_NOTE = ("persistence 基线退化：窗口与试次绑定，y ≡ y_now（窗末标签就是同一试次的试后自评，"
+                    "既恒等于目标又是标签泄漏），它的满分不说明模型没有价值，本判定不可用。"
+                    "正式评测请用试次级链路 train_trial.py（对比多数类 / 规则投票基线）。")
+
 
 def _macro_f1(cm):
-    """cm[t][p] 混淆矩阵 → macro-F1（纯 Python，避免引 sklearn）。"""
-    c = len(cm)
-    f1s = []
-    for k in range(c):
-        tp = cm[k][k]
-        fp = sum(cm[t][k] for t in range(c)) - tp
-        fn = sum(cm[k][p] for p in range(c)) - tp
-        prec = tp / (tp + fp) if (tp + fp) else 0.0
-        rec = tp / (tp + fn) if (tp + fn) else 0.0
-        f1s.append(2 * prec * rec / (prec + rec) if (prec + rec) else 0.0)
-    return sum(f1s) / c
+    """cm[t][p] 混淆矩阵 → macro-F1，只对真值里出现过的类别取平均（D11；纯 Python，避免引 sklearn）。"""
+    return metrics.macro_f1(cm)
 
 
 def _score(y_true, y_pred):
@@ -104,7 +107,10 @@ def _baselines(tr_y, va_y, va_y_now, va_blocks, seed=0):
     if va_y_now is not None:
         acc, f1 = _score(va_y, va_y_now)
         out["persistence"] = {"acc": round(acc, 4), "macro_f1": round(f1, 4),
-                              "block": _block_score(va_y, va_y_now, va_blocks)}
+                              "block": _block_score(va_y, va_y_now, va_blocks),
+                              # 试次绑定的窗：y ≡ y_now，persistence 恒为满分（D2）
+                              "degenerate": bool(len(va_y) and np.array_equal(np.asarray(va_y),
+                                                                               np.asarray(va_y_now)))}
     else:
         out["persistence"] = None
     return out
@@ -194,6 +200,9 @@ def _verdict(model_m, base):
     mk = model_m.get("block") or model_m
     pk = p.get("block") or p
     d = mk["macro_f1"] - pk["macro_f1"]
+    if p.get("degenerate"):
+        return (f"模型 macro-F1 {mk['macro_f1']:.4f}，persistence {pk['macro_f1']:.4f}（{d:+.4f}）。"
+                + _DEGENERATE_NOTE)
     if d > 0:
         return f"模型 macro-F1 高于 persistence {d:+.4f}（{'block' if model_m.get('block') else 'window'}-level）"
     return (f"模型 macro-F1 未超过 persistence（{d:+.4f}）——按研究逻辑修复方案 §3，"
@@ -301,9 +310,16 @@ def train_predict_loso(dataset_dir: str, params: dict = None) -> dict:
     m_f1 = summary["model"]["block_macro_f1"] or summary["model"]["macro_f1"] or 0.0
     p_f1 = (summary["baselines"]["persistence"]["block_macro_f1"]
             or summary["baselines"]["persistence"]["macro_f1"])
-    summary["verdict"] = (
-        f"LOSO 均值 macro-F1 {m_f1:.4f} vs persistence {p_f1:.4f}："
-        + ("模型有增益" if p_f1 is not None and m_f1 > p_f1 else "模型未超过 persistence，无价值"))
+    degenerate = bool(dmeta.get("trial_bound")) or any(
+        (fd["baselines"].get("persistence") or {}).get("degenerate") for fd in folds)
+    summary["persistence_degenerate"] = degenerate
+    p_txt = "n/a" if p_f1 is None else f"{p_f1:.4f}"
+    if degenerate:
+        summary["verdict"] = f"LOSO 均值 macro-F1 {m_f1:.4f} vs persistence {p_txt}：" + _DEGENERATE_NOTE
+    else:
+        summary["verdict"] = (
+            f"LOSO 均值 macro-F1 {m_f1:.4f} vs persistence {p_txt}："
+            + ("模型有增益" if p_f1 is not None and m_f1 > p_f1 else "模型未超过 persistence，无价值"))
     logger.info("[predict-loso] %s", summary["verdict"])
 
     # 报告写到 reports/ 子目录：PREDICT_CHECKPOINT_DIR 根下的 *.json 约定为模型 sidecar，

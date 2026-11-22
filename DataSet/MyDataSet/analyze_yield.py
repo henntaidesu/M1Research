@@ -1,11 +1,15 @@
 """预实验有效率分析（刺激重建方案 B.4 第 9 步）：按刺激统计「这个刺激值不值得留」。
 
-输入：<root>/<subject>/<session>/{meta.json, fea.csv, events.csv, stimulus.csv, selfreport.csv, posed.csv}
-（use_stimlib/playback.py 落盘的 Capture 格式；没有 trial 列的旧会话跳过）。
+输入：<root>/<subject>/<session>/{meta.json, review.json, fea.csv, events.csv, stimulus.csv, selfreport.csv, posed.csv}
+（use_stimlib/playback.py 落盘的 Capture 格式）。读取规则见 capture_io.py（约定 §4.2）：默认跳过
+review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot 保留 pilot）；fea.csv 丢弃 ft_src == 2 的行。
+没有 trial 列的旧会话不出试次；没有 stimulus.csv 的会话（静息 / 表演阶段就停了）也读 posed.csv（D6）。
 
 每个试次算：
     rated        有没有同一 trial 的自评
-    quality ok   fea_cov ≥ --min-cov（stimulus.csv 的 fea_cov；缺列时按帧数 / (时长 × --rate-hz) 重算）
+    quality ok   stimulus.csv 有 quality 列时 = (quality == "ok")（与写入端、prepare_trial_dataset 一致，D14）；
+                 旧数据没有该列时退回 fea_cov ≥ --min-cov（缺 fea_cov 时按 100 ms 分箱覆盖率重算，约定 §2.2）
+    usable       可用试次（约定 §2.5）：quality == "ok" 且 attempt == 1 且已评分；旧数据沿用 quality != bad
     onset_src    headset / server / timeout
     rating_ms    自评用时
     V / A        自评效价 / 唤醒（1–9）
@@ -13,12 +17,15 @@
                  NEU 要求效价 4–6 且唤醒 ≤ 4
     agree        自评 7 类 == 刺激的 target_emotion（从 --catalog 的 <id>.json 读；旧会话 target_emotion
                  列里若本来就是 7 类名也认）
-    reactivity   面部反应度 = 刺激期每帧 Σ|FEA − 注视期均值|（70 维 L1）的均值。注视期取该试次最近一次
-                 fixation 阶段开始到 onset；找不到时用 onset 前 --fix-s 秒
+    reactivity   面部反应度 = 刺激期每帧 Σ|FEA − 注视期均值|（70 维 L1）的均值。注视期取该试次自己的
+                 [fixation 开始, 进入 stimulus 阶段)——不含等头显确认首帧的加载期（D15）；找不到时用 onset 前 --fix-s 秒
 事件锁定（events.csv 里头显打点的 evt:*，complete / video_stall 除外）：
     evt_peak     事件后 0–3 s 内 L1(FEA − 事件前 1 s 均值) 的峰值（5 帧滑动平均后）减去事件前 1 s 内同一量的均值，
                  即扣掉噪声底；evt_latency_s 是峰值时刻
 表演段（posed.csv）：每段 Σ|FEA − 静息期均值| 的均值，按提示类别汇总（表演能动到多大，作为自发反应的参照尺度）。
+            只算可用段（capture_io.posed_usable）：短于 max(200 ms, posed_hold_s × 0.5)（被停止 / 跳过截断）、
+            hold 期间暂停过（interrupted / paused_ms 列，旧数据按 events.csv 暂停区间）、长于 posed_hold_s × 1.5 + 0.5 s
+            的段不算，按原因计入 dropped。
 
 汇总：按刺激、按 kind / trial_class、按条件、按受试者。另给每种 kind 反应最大的 5 个 blendshape。
 淘汰建议（n ≥ --min-n 的刺激）：hit 率 < --drop-hit，或反应度在同 trial_class 的下四分位
@@ -38,6 +45,9 @@ import sys
 from collections import Counter, defaultdict
 
 import numpy as np
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import capture_io as cio                                                      # noqa: E402
 
 CLASS_NAMES = ["angry", "disgust", "fear", "happy", "neutral", "sad", "surprise"]
 CONDITION_KEYS = ["HVHA", "HVLA", "LVHA", "LVLA", "NEU"]
@@ -75,28 +85,9 @@ def read_csv(path):
 
 
 def load_fea(path):
-    """fea.csv → (ts int64, feats (N,70) f32)，按时间排序；63 维旧数据补零。"""
-    ts, feats = [], []
-    if not os.path.exists(path):
-        return None, None
-    with open(path, encoding="utf-8", newline="") as f:
-        r = csv.reader(f)
-        next(r, None)
-        for row in r:
-            if len(row) < 64:
-                continue
-            try:
-                bs = [float(x) for x in row[1:1 + FEA_DIM]]
-                t = int(float(row[0]))
-            except ValueError:
-                continue
-            ts.append(t)
-            feats.append(bs + [0.0] * (FEA_DIM - len(bs)))
-    if not ts:
-        return None, None
-    ts, feats = np.array(ts, dtype="int64"), np.array(feats, dtype="float32")
-    o = np.argsort(ts, kind="stable")
-    return ts[o], feats[o]
+    """fea.csv → (ts int64, feats (N,70) f32)，按时间排序；63 维旧数据补零；丢弃 ft_src == 2 与重叠的 api_fea 行。"""
+    fd = cio.load_fea(path)
+    return (None, None) if fd is None else (fd.ts, fd.feats)
 
 
 def window(ts, feats, a, b):
@@ -147,7 +138,10 @@ def hit(cond, v, a):
 
 
 def fixation_start(phase_rows, onset):
-    """onset 之前最近一次 fixation 阶段的开始时刻（30 s 以内），没有返回 None。"""
+    """onset 之前最近一次 fixation 阶段的开始时刻（30 s 以内），没有返回 None。
+
+    旧接口；主流程改用 cio.baseline_window（该试次自己的注视阶段，截到进入 stimulus 阶段为止）。
+    """
     best = None
     for t, ph in phase_rows:
         if t > onset:
@@ -164,18 +158,22 @@ def smooth(x, k=5):
 
 
 # ── 每个会话 ────────────────────────────────────────────────────────
-def analyze_session(sdir, subject, cat, args):
+def analyze_session(sdir, subject, cat, args, meta=None):
     session = os.path.basename(sdir)
     stim = read_csv(os.path.join(sdir, "stimulus.csv"))
-    if not stim or "trial" not in stim[0]:
-        return None
+    if stim and "trial" not in stim[0]:
+        stim = []                                      # 旧格式（没有 trial 列）不出试次，表演段照读
     ts, feats = load_fea(os.path.join(sdir, "fea.csv"))
+    if ts is None and not stim:
+        return None
     events = read_csv(os.path.join(sdir, "events.csv"))
     reports = {}
     for r in read_csv(os.path.join(sdir, "selfreport.csv")):
         reports[r.get("trial")] = r                    # 同一 trial 多次提交时取最后一次
     phase_rows = sorted((_int(e["ts_ms"], 0), e.get("phase") or "") for e in events if e.get("event") == "phase")
-    phase_ev = [(t, ph) for t, ph in phase_rows]
+    prows = cio.phase_rows(events)
+    has_quality = bool(stim) and "quality" in stim[0]
+    new_fmt = cio.is_new_stimulus_format(stim)
 
     trials = []
     for r in stim:
@@ -194,17 +192,21 @@ def analyze_session(sdir, subject, cat, args):
         n_frames = 0 if wt is None else len(wt)
         cov = _float(r.get("fea_cov"))
         if cov is None:
-            cov = n_frames / max(1e-6, (off - on) / 1000 * args.rate_hz)
-        fs = fixation_start(phase_ev, on)
-        if fs is None or on - fs < 200:
-            fs = on - int(args.fix_s * 1000)
-        _, bf = window(ts, feats, fs, on)
+            cov = cio.coverage_bins(ts, on, off)        # 不再按名义帧率算（D1）
+        fs, fe, _src = cio.baseline_window(prows, r.get("trial"), on, args.fix_s)
+        _, bf = window(ts, feats, fs, fe)
         react, react_dims = None, None
         if wf is not None and len(wf) >= MIN_FRAMES and bf is not None and len(bf) >= MIN_FRAMES:
             dev = np.abs(wf - bf.mean(axis=0))
             react = float(dev.sum(axis=1).mean())
             react_dims = dev.mean(axis=0)
         rep = reports.get(r.get("trial"))
+        quality = (r.get("quality") or "").strip()
+        quality_ok = (quality == "ok") if has_quality else bool(cov >= args.min_cov)
+        if has_quality:
+            usable = cio.trial_usable(r, rep is not None, new_fmt)[0]
+        else:
+            usable = quality_ok and (_int(r.get("attempt"), 1) or 1) == 1 and rep is not None
         v = a = None
         l7 = ""
         rms = None
@@ -219,7 +221,9 @@ def analyze_session(sdir, subject, cat, args):
             "attempt": _int(r.get("attempt"), 1), "stimulus_id": sid, "kind": kind, "trial_class": tclass,
             "condition": cond, "target_emotion": target, "onset_src": r.get("onset_src") or "?",
             "onset_ms": on, "dur_s": round((off - on) / 1000, 3), "fea_cov": round(float(cov), 3),
-            "quality_ok": bool(cov >= args.min_cov), "rated": rep is not None, "valence": v, "arousal": a,
+            "quality": quality, "exposed": cio.was_exposed(r), "quality_ok": bool(quality_ok), "usable": bool(usable),
+            "rating_src": (rep.get("rating_src") or "") if rep else "",
+            "rated": rep is not None, "valence": v, "arousal": a,
             "label7": l7, "rating_ms": rms, "rating_mode": mode,
             "hit": hit(cond, v, a) if rep else None,
             "agree": (l7 == target) if (rep and target and l7 in CLASS_NAMES) else None,
@@ -263,17 +267,21 @@ def analyze_session(sdir, subject, cat, args):
             break
     if rest_mean is None and feats is not None:
         rest_mean = np.median(feats, axis=0)
+    # 截断（posed_short）/ 被暂停打断（posed_interrupted）/ 异常长（posed_long）的段照样列出，但不算反应度
+    # （capture_io.posed_usable，与 prepare_trial_dataset 同一规则）
     posed = []
-    for p in read_csv(os.path.join(sdir, "posed.csv")):
+    for p, ok, why in cio.posed_rows(sdir, meta, events):
         on, off = _int(p.get("onset_ms")), _int(p.get("offset_ms"))
-        if on is None or off is None:
-            continue
-        _, pf = window(ts, feats, on, off)
         val = None
-        if pf is not None and len(pf) >= MIN_FRAMES and rest_mean is not None:
-            val = round(float(np.abs(pf - rest_mean).sum(axis=1).mean()), 5)
+        if ok:
+            _, pf = window(ts, feats, on, off)
+            if pf is not None and len(pf) >= MIN_FRAMES and rest_mean is not None:
+                val = round(float(np.abs(pf - rest_mean).sum(axis=1).mean()), 5)
         posed.append({"subject": subject, "session": session, "emotion": p.get("emotion") or "",
-                      "rep": _int(p.get("rep"), 0), "fea_cov": _float(p.get("fea_cov")), "reactivity": val})
+                      "rep": _int(p.get("rep"), 0), "onset_ms": on,
+                      "dur_s": None if on is None or off is None else round((off - on) / 1000, 3),
+                      "fea_cov": _float(p.get("fea_cov")), "usable": ok, "drop_reason": why or "",
+                      "reactivity": val})
     return trials, evts, posed
 
 
@@ -296,12 +304,15 @@ def _rate(xs):
 def summarize(ts):
     rated = [t for t in ts if t["rated"]]
     ok = [t for t in ts if t["quality_ok"]]
+    usable = [t for t in ts if t.get("usable")]
     evp = [e["peak"] for t in ts for e in t["evt"]]
     return {
         "n": len(ts), "n_subjects": len({t["subject"] for t in ts}),
         "rated_pct": len(rated) / len(ts) if ts else None,
         "ok_pct": len(ok) / len(ts) if ts else None,
+        "usable_pct": len(usable) / len(ts) if ts else None,
         "onset_src": dict(Counter(t["onset_src"] for t in ts)),
+        "quality": dict(Counter(t.get("quality") or "?" for t in ts)),
         "rating_s": None if _mean([t["rating_ms"] for t in rated]) is None
         else _mean([t["rating_ms"] for t in rated]) / 1000,
         "v_mean": _mean([t["valence"] for t in rated]), "v_sd": _sd([t["valence"] for t in rated]),
@@ -377,6 +388,7 @@ def _src(d):
 
 SUM_COLS = [("n", lambda r: str(r["n"])), ("subj", lambda r: str(r["n_subjects"])),
             ("rated", lambda r: _f(r["rated_pct"], pct=True)), ("ok", lambda r: _f(r["ok_pct"], pct=True)),
+            ("usable", lambda r: _f(r.get("usable_pct"), pct=True)),
             ("onset_src", lambda r: _src(r["onset_src"])), ("rate_s", lambda r: _f(r["rating_s"], 1)),
             ("V", lambda r: _pm(r["v_mean"], r["v_sd"])), ("A", lambda r: _pm(r["a_mean"], r["a_sd"])),
             ("hit", lambda r: _f(r["hit"], pct=True)), ("agree7", lambda r: _f(r["agree"], pct=True)),
@@ -398,8 +410,10 @@ def main():
     ap.add_argument("--catalog", default="DataSet/MyDataSet/Stimulus/catalog",
                     help="刺激清单目录（读 target_emotion；只读）")
     ap.add_argument("--subjects", nargs="*", help="只分析这些受试者")
-    ap.add_argument("--min-cov", type=float, default=0.8, help="quality ok 的 fea_cov 下限")
-    ap.add_argument("--rate-hz", type=float, default=60.0, help="缺 fea_cov 列时重算覆盖率用的名义帧率")
+    ap.add_argument("--min-cov", type=float, default=0.8, help="旧数据（无 quality 列）判 quality ok 的 fea_cov 下限")
+    ap.add_argument("--rate-hz", type=float, default=60.0,
+                    help="（已不使用，仅为兼容旧命令保留）缺 fea_cov 时改按 100 ms 分箱重算覆盖率")
+    ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
     ap.add_argument("--fix-s", type=float, default=3.0, help="找不到注视阶段时，用 onset 前多少秒作基线")
     ap.add_argument("--evt-pre-s", type=float, default=1.0)
     ap.add_argument("--evt-post-s", type=float, default=3.0)
@@ -408,18 +422,22 @@ def main():
     ap.add_argument("--drop-hit", type=float, default=0.5, help="hit 率低于此值建议淘汰")
     ap.add_argument("--out", help="另存结果：.json = 全部汇总 + 每试次；.csv = 每刺激一行（另写 <stem>_trials.csv）")
     args = ap.parse_args()
-    for stream in (sys.stdout, sys.stderr):
-        if hasattr(stream, "reconfigure"):
-            stream.reconfigure(encoding="utf-8")
+    cio.utf8_stdout()
 
     cat = load_catalog(args.catalog)
     trials, evts, posed, sessions = [], [], [], 0
-    for meta_path in sorted(glob.glob(os.path.join(args.root, "*", "*", "meta.json"))):
-        sdir = os.path.dirname(meta_path)
-        subject = os.path.basename(os.path.dirname(sdir))
-        if args.subjects and subject not in args.subjects:
+    all_sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot, subjects=args.subjects)
+    skipped = cio.report_skipped(all_sessions, file=sys.stderr)       # 标准输出只放 markdown 报告
+    for w in cio.subject_id_warnings(all_sessions):
+        print(f"[警告] {w}", file=sys.stderr)
+    for s in all_sessions:
+        if s["skip"]:
             continue
-        res = analyze_session(sdir, subject, cat, args)
+        sdir, subject = s["dir"], s["subject"]
+        # meta / review.json 损坏（review 损坏时其 exclude 标记读不到）、meta.fea_dim / emotion_order 不符（D19）
+        for w in s["errors"] + cio.contract_warnings(s):
+            print(f"[警告] {subject}/{s['session']}：{w}", file=sys.stderr)
+        res = analyze_session(sdir, subject, cat, args, s["meta"])
         if res is None:
             continue
         sessions += 1
@@ -428,9 +446,11 @@ def main():
         posed += res[2]
     if args.first_attempt_only:
         trials = [t for t in trials if t["attempt"] == 1]
-    if not trials:
-        print(f"[无数据] {args.root} 下没有带 trial 列的会话", file=sys.stderr)
+    if not trials and not posed:
+        print(f"[无数据] {args.root} 下没有带 trial 列的会话，也没有表演段", file=sys.stderr)
         raise SystemExit(1)
+    if not trials:
+        print(f"[提示] {args.root} 下没有带 trial 列的会话，只汇总表演段", file=sys.stderr)
 
     per_stim = group(trials, lambda t: t["stimulus_id"])
     stim_class = {t["stimulus_id"]: t["trial_class"] for t in trials}
@@ -450,19 +470,29 @@ def main():
     per_evt = {f"{s} / {k}": {"n": len(v), "peak": _mean([e["peak"] for e in v]),
                               "peak_sd": _sd([e["peak"] for e in v]),
                               "latency_s": _mean([e["latency_s"] for e in v])} for (s, k), v in sorted(evt_g.items())}
+    # 表演段只用可用段（capture_io.posed_usable）；不可用的按原因计数，某类全被丢掉时该类 n = 0
     pos_g = defaultdict(list)
+    pos_drop = defaultdict(Counter)
     for p in posed:
-        pos_g[p["emotion"]].append(p["reactivity"])
-    per_posed = {e: {"n": len(v), "reactivity": _mean(v), "sd": _sd(v)}
+        pos_g.setdefault(p["emotion"], [])
+        if p["usable"]:
+            pos_g[p["emotion"]].append(p["reactivity"])
+        else:
+            pos_drop[p["emotion"]][p["drop_reason"]] += 1
+    per_posed = {e: {"n": len(v), "reactivity": _mean(v), "sd": _sd(v), "dropped": dict(pos_drop[e])}
                  for e, v in sorted(pos_g.items(), key=lambda kv: CLASS_NAMES.index(kv[0])
                                     if kv[0] in CLASS_NAMES else 99)}
+    posed_dropped = dict(sum(pos_drop.values(), Counter()))
+    usable_posed = [p for p in posed if p["usable"]]
 
     # ── markdown ──
     subs = sorted({t["subject"] for t in trials})
     out = [f"# 预实验有效率报告\n",
            f"- 数据：`{args.root}`，{len(subs)} 名受试者 / {sessions} 场 / {len(trials)} 次呈现"
            f"（{'仅 attempt=1' if args.first_attempt_only else '含重看'}）",
-           f"- 质量阈值 fea_cov ≥ {args.min_cov}；hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
+           f"- 跳过的会话：{skipped or '无'}（review exclude / compare / pilot）",
+           f"- ok = stimulus.csv 的 quality == ok（旧数据无该列时 fea_cov ≥ {args.min_cov}）；"
+           f"usable = ok 且 attempt == 1 且已评分；hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
            f"反应度 = 刺激期 Σ|FEA − 注视基线|（70 维 L1）均值，只算 quality ok 的试次",
            f"- 淘汰建议：n ≥ {args.min_n} 且（hit < {args.drop_hit:.0%} 或反应度 ≤ 同 trial_class 下四分位）"]
     drops = [s for s, r in per_stim.items() if r["drop"]]
@@ -488,11 +518,15 @@ def main():
         out.append("（没有头显打点的 evt:* 事件）")
     out.append("\n### 表演校准（posed.csv，相对静息期均值）\n")
     if per_posed:
-        out += ["| emotion | n | reactivity |", "|---|---|---|"]
-        out += [f"| {e} | {r['n']} | {_pm(r['reactivity'], r['sd']) if r['reactivity'] is not None else '–'} |"
-                for e, r in per_posed.items()]
+        out.append(f"- 只算可用段（capture_io.posed_usable）：{len(usable_posed)} / {len(posed)} 段；不可用："
+                   + (_src(posed_dropped) if posed_dropped else "无")
+                   + "（posed_short = 被停止 / 跳过截断，posed_interrupted = hold 期间暂停过，"
+                     "posed_long = 长于 posed_hold_s × 1.5 + 0.5 s）\n")
+        out += ["| emotion | n | reactivity | dropped |", "|---|---|---|---|"]
+        out += [f"| {e} | {r['n']} | {_pm(r['reactivity'], r['sd']) if r['reactivity'] is not None else '–'} "
+                f"| {_src(r['dropped']) or '–'} |" for e, r in per_posed.items()]
         sp = _mean([t["reactivity"] for t in trials if t["quality_ok"]])
-        pr = _mean([p["reactivity"] for p in posed if p["emotion"] != "neutral"])
+        pr = _mean([p["reactivity"] for p in usable_posed if p["emotion"] != "neutral"])
         if sp is not None and pr:
             out.append(f"\n自发 / 表演（非 neutral）反应度之比：{sp / pr:.2f}（注意两者基线不同：注视期 vs 静息期）")
     else:
@@ -500,13 +534,15 @@ def main():
     print("\n".join(out))
 
     if args.out:
+        os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
         rows = [{k: v for k, v in t.items() if k not in ("_dims", "evt")} | {
             "evt_peak": _mean([e["peak"] for e in t["evt"]])} for t in trials]
         if args.out.lower().endswith(".json"):
             with open(args.out, "w", encoding="utf-8") as f:
-                json.dump({"params": vars(args), "per_stimulus": per_stim, "per_kind": per_kind,
+                json.dump({"params": vars(args), "skipped_sessions": skipped, "per_stimulus": per_stim, "per_kind": per_kind,
                            "per_condition": per_cond, "per_subject": per_subj, "top_blendshapes": tops,
-                           "events": per_evt, "posed": per_posed, "trials": rows, "event_trials": evts},
+                           "events": per_evt, "posed": per_posed, "posed_dropped": posed_dropped,
+                           "posed_segments": posed, "trials": rows, "event_trials": evts},
                           f, ensure_ascii=False, indent=1)
         else:
             cols = ["stimulus_id", "kind", "trial_class", "condition", "target_emotion", "n", "n_subjects",
@@ -521,10 +557,11 @@ def main():
                     w.writerow(["" if r.get(c) is None else (round(r[c], 4) if isinstance(r[c], float) else r[c])
                                 for c in cols])
             tpath = os.path.splitext(args.out)[0] + "_trials.csv"
-            with open(tpath, "w", encoding="utf-8-sig", newline="") as f:
-                w = csv.DictWriter(f, fieldnames=list(rows[0]))
-                w.writeheader()
-                w.writerows(rows)
+            if rows:
+                with open(tpath, "w", encoding="utf-8-sig", newline="") as f:
+                    w = csv.DictWriter(f, fieldnames=list(rows[0]))
+                    w.writeheader()
+                    w.writerows(rows)
         print(f"\n[已保存] {args.out}", file=sys.stderr)
 
 

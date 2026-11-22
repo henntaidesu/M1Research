@@ -20,8 +20,9 @@
 // 依赖 com.unity.webrtc（已加进 Packages/manifest.json）。
 //
 // 用法：挂到场景任意物体（cameraRig 留空自动查找 OVRCameraRig）。
-//   addressSource 指向场景里的 VREmotionSelectionUI 时，会跟随其运行时地址栏改的地址；
-//   留空则用本脚本的 backendBaseUrl。
+//   addressSource 指向场景里的 VREmotionSelectionUI 时，用它序列化的 backendBaseUrl 字段（通常留空）；
+//   两处都留空就走 BackendConfig.BaseUrl（含 intent / 文件覆盖与 failover）。
+//   采集模式下 VREmotionSelectionUI 被禁用，但只读它的字段，不受影响。
 
 using System.Collections;
 using System.Linq;
@@ -33,7 +34,7 @@ public class HeadsetViewStreamer : MonoBehaviour
 {
     [Header("引用（留空自动查找）")]
     public OVRCameraRig cameraRig;
-    [Tooltip("指向场景里的 VREmotionSelectionUI，跟随其运行时改的后端地址；留空则用下面的默认值")]
+    [Tooltip("指向场景里的 VREmotionSelectionUI，读它序列化的 backendBaseUrl 字段；两处都留空则用 BackendConfig.BaseUrl")]
     public VREmotionSelectionUI addressSource;
 
     [Header("后端（只用于交换 SDP，画面不走这里）")]

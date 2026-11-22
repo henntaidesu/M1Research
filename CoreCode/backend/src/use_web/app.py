@@ -432,6 +432,15 @@ def _stimlib_call(fn, *args, **kw):
         return JSONResponse(status_code=409, content={"ok": False, "error": str(e)})
 
 
+@app.on_event("startup")
+async def stimlib_mark_orphans():
+    """后端启动时，把 status 仍为 running 的刺激库会话（上次进程崩溃 / 被关掉遗留的）标成 aborted。"""
+    try:
+        stimlib_playback.mark_orphaned_sessions()
+    except Exception:      # noqa: BLE001 —— 只是整理元数据，失败不能挡住启动
+        logger.exception("标记中断遗留会话失败")
+
+
 @app.get("/api/stimlib/options")
 async def stimlib_options():
     """条件表 + 固定场景表 + 生成默认参数 + 序列默认参数。"""
@@ -495,7 +504,21 @@ async def stimlib_playback_status(body: dict = Body(default=None)):
 
 @app.get("/api/stimlib/playback/headset")
 async def stimlib_playback_headset():
+    """头显回报的全部字段（约定 1.5）+ online（最近一次回报 < 3 s）/ age_s；presence 是旧的通用心跳，仅供参考。"""
     return {**stimlib_playback.headset_status(), "presence": stimulus_control.presence()}
+
+
+@app.get("/api/stimlib/preflight")
+async def stimlib_preflight(request: Request, subject_id: str = ""):
+    """开始前检查（约定 2.3）：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials, est_minutes}。
+
+    不登录也能调（tools/quest.ps1 status 用，见 auth._PUBLIC_EXACT），但开了登录、又没带会话 Cookie 时
+    不返回受试者数据：subject_sessions 为空，subject_reuse 项不检查。
+    """
+    redact = auth.is_enabled() and not auth.check_token(request.cookies.get(auth.COOKIE_NAME))
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        executor, lambda: _stimlib_call(stimlib_playback.preflight, subject_id, redact_subject=redact))
 
 
 @app.post("/api/stimlib/playback/cmd")
@@ -528,7 +551,10 @@ async def stimlib_playback_prefetch(body: dict = Body(default=None)):
 
 @app.post("/api/stimlib/sequence/start")
 async def stimlib_sequence_start(body: dict = Body(default=None)):
-    return _stimlib_call(stimlib_playback.start_sequence, body or {})
+    """开始一场实验：{subject_id, kind?, seed?, consent_tier2?, resume_session?, force?, pilot?, subject_info?}。
+    开始前检查有 error 级不通过且没有 force 时返回 400。"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_playback.start_sequence, body or {}))
 
 
 @app.post("/api/stimlib/sequence/skip")
@@ -550,14 +576,22 @@ async def stimlib_sessions():
 
 @app.get("/api/stimlib/sessions/{subject_id}/{session_id}")
 async def stimlib_session_detail(subject_id: str, session_id: str):
-    return _stimlib_call(stimlib_playback.session_detail, subject_id, session_id)
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        executor, lambda: _stimlib_call(stimlib_playback.session_detail, subject_id, session_id))
+
+
+@app.post("/api/stimlib/sessions/{subject_id}/{session_id}/review")
+async def stimlib_session_review(subject_id: str, session_id: str, body: dict = Body(default=None)):
+    """会后复核：{exclude?, exclude_reason?, pilot?, notes?, questionnaires?} 合并写入 review.json，返回合并后的结果。"""
+    return _stimlib_call(stimlib_playback.save_review, subject_id, session_id, body or {})
 
 
 @app.post("/api/stimlib/fea")
 async def stimlib_fea(body: dict = Body(default=None)):
-    """头显批量 FEA（StimulusPlayer，60Hz，每秒一批，附时钟偏移）。"""
+    """头显批量 FEA（StimulusPlayer，逐帧采样，每秒一批，附 batch_id 与时钟偏移；行格式见约定 1.4）。"""
     stimulus_control.mark_seen()
-    return stimlib_playback.record_fea_batch(body or {})
+    return _stimlib_call(stimlib_playback.record_fea_batch, body or {})
 
 
 # ── ① 场景预设 / ④ 实验流程 ──
@@ -606,7 +640,9 @@ async def stimlib_protocol_get():
     def _get():
         p = stimlib_protocol.get()
         res = stimlib_protocol.resolve(p)
-        return {"protocol": p, "problems": res["problems"], "n_trials": len(res["items"]),
+        return {"protocol": p, "problems": res["problems"], "warnings": res["warnings"],
+                "n_trials": len(res["items"]), "n_rated_trials": stimlib_protocol.n_rated_trials(res["items"]),
+                "min_trials": stimlib_protocol.MIN_TRIALS,
                 "estimate_s": stimlib_protocol.estimate_s(p, len(res["items"]), res["items"])}
     return await loop.run_in_executor(executor, _get)
 
@@ -621,7 +657,8 @@ async def stimlib_protocol_put(body: dict = Body(default=None)):
 
 @app.post("/api/stimlib/rating")
 async def stimlib_rating(body: dict = Body(default=None)):
-    """头显自评：{stimulus_id, valence 1-9, arousal 1-9, label7?, intensity?, rating_ms?, mode?(full/quick)}。"""
+    """自评：{stimulus_id, valence 1-9, arousal 1-9, label7?, intensity?, rating_ms?, mode?(full/quick),
+    src?(headset/operator)}。src=operator 是受试者手柄失灵时操作员在网页代评。"""
     return _stimlib_call(stimlib_playback.submit_rating, body or {})
 
 
@@ -664,8 +701,11 @@ async def stimlib_compare_get(include_manual: bool = False):
 # 头显和笔记本都会被带到外网，服务器主动连不进它们的 NAT，只能靠头显应用自己的心跳。
 @app.get("/api/headset/presence")
 async def headset_presence():
-    """头显应用在不在线，以及它该连的服务器地址（打包进 APK 的那个）。"""
-    return {**stimulus_control.presence(), "base_url": config.PUBLIC_BASE_URL}
+    """头显应用在不在线，以及它该连的服务器地址（打包进 APK 的默认值）。
+    headset_backend_url / transport 是新版采集 App 回报的当前活动地址与连接方式（usb / wifi），未回报时为空。"""
+    hs = stimlib_playback.headset_status()
+    return {**stimulus_control.presence(), "base_url": config.PUBLIC_BASE_URL,
+            "headset_backend_url": hs.get("backend_url") or "", "transport": hs.get("transport") or ""}
 
 
 # ── 头显用户视角回传（WebRTC 点对点：头显 → 浏览器，画面不过后端）──────
@@ -764,7 +804,7 @@ async def fea_ingest(body: dict = Body(default=None)):
     result["success"] = True
     result["timestamp_ms"] = ts
     _latest_fea["data"] = result
-    stimlib_playback.record_fea(ts, bs)      # 刺激库播放序列运行中才落盘
+    stimlib_playback.record_fea(ts, bs)      # 已是空函数：刺激库会话的 fea.csv 只收 /api/stimlib/fea 批量行
 
     sid = _affect_active["session_id"]
     if sid:

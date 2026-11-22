@@ -15,7 +15,7 @@ MonoBehaviour:
   handSkeletonVersion: 1
   colorSpace: 7
   requestsVisualFaceTracking: 1
-  requestsAudioFaceTracking: 1
+  requestsAudioFaceTracking: 0
   enableFaceTrackingVisemesOutput: 0
   telemetryProjectGuid: 3aa1031b-3b37-40ed-a780-7ed5c9233bb1
   bodyTrackingFidelity: 1

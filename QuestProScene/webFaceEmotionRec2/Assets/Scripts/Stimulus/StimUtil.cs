@@ -3,6 +3,7 @@
 // 从 StimulusPlayer 里原样抽出来，行为不变。
 
 using System.Collections;
+using System.Collections.Generic;
 using System.Text;
 using UnityEngine;
 using UnityEngine.Networking;
@@ -12,22 +13,70 @@ public static class StimNet
 {
     private static string Base => BackendConfig.BaseUrl;
 
+    // 可以在后端切换时中止的在途请求（只登记重发安全的：FEA 批次按 batch_id 去重、状态回报是快照）
+    private class Inflight { public UnityWebRequest req; public string baseUrl; }
+    private static readonly List<Inflight> _abortable = new List<Inflight>();
+
     public static long NowMs() => System.DateTimeOffset.UtcNow.ToUnixTimeMilliseconds();
 
     public static string Esc(string s) => (s ?? "").Replace("\\", "\\\\").Replace("\"", "\\\"")
                                                     .Replace("\n", "\\n").Replace("\r", "\\r");
 
-    public static IEnumerator Post(string path, string json, System.Action<long, string> done)
+    /// <summary>
+    /// POST JSON 到 BackendConfig.BaseUrl + path。地址在发出时取：切换之后新发的请求走新地址，
+    /// 已经发出的不会改道——abortOnFailover 的请求由 AbortInFlight 中止，调用方按失败处理、下一轮重发即可。
+    /// 被中止时 done 收到 responseCode 0。
+    /// </summary>
+    /// <param name="timeoutSec">超时秒数；FEA 积压补传的大批次要给长一点</param>
+    /// <param name="abortOnFailover">后端切换（旧地址失效）时允许被 AbortInFlight 中止。只给重发安全的请求用</param>
+    public static IEnumerator Post(string path, string json, System.Action<long, string> done, int timeoutSec = 8,
+        bool abortOnFailover = false)
     {
-        using (var req = new UnityWebRequest(Base + path, "POST"))
+        string baseUrl = Base;
+        using (var req = new UnityWebRequest(baseUrl + path, "POST"))
         {
             req.uploadHandler = new UploadHandlerRaw(Encoding.UTF8.GetBytes(json));
             req.downloadHandler = new DownloadHandlerBuffer();
             req.SetRequestHeader("Content-Type", "application/json");
-            req.timeout = 8;
-            yield return req.SendWebRequest();
+            req.timeout = Mathf.Max(1, timeoutSec);
+            Inflight reg = null;
+            if (abortOnFailover)
+            {
+                reg = new Inflight { req = req, baseUrl = baseUrl };
+                _abortable.Add(reg);
+            }
+            try
+            {
+                yield return req.SendWebRequest();
+            }
+            finally
+            {
+                if (reg != null) _abortable.Remove(reg);   // Dispose 之前摘掉，免得之后对已释放的请求调 Abort
+            }
             done?.Invoke(req.responseCode, req.downloadHandler?.text ?? req.error);
         }
+    }
+
+    /// <summary>
+    /// 中止所有发往 baseUrl、登记了 abortOnFailover 的在途 POST，返回中止的个数。
+    /// StimulusPlayer 在 failover 切换时调用：不然它们要在失效的旧地址上等满超时（FEA 批次最长 30 秒）。
+    /// </summary>
+    public static int AbortInFlight(string baseUrl)
+    {
+        string b = (baseUrl ?? "").Trim().TrimEnd('/');
+        int n = 0;
+        for (int i = _abortable.Count - 1; i >= 0; i--)
+        {
+            var f = _abortable[i];
+            if (f.baseUrl != b) continue;
+            _abortable.RemoveAt(i);
+            try
+            {
+                if (!f.req.isDone) { f.req.Abort(); n++; }
+            }
+            catch (System.Exception) { }                  // 协程被 StopCoroutine 掉、请求已释放：忽略
+        }
+        return n;
     }
 }
 
