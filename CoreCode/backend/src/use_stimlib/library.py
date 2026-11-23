@@ -131,10 +131,19 @@ def set_qc(pair_id: str, qc: str, note: str = "") -> dict | None:
 
 
 def delete_pair(pair_id: str) -> bool:
+    """删整个对目录。持 _LOCK：生成线程在 _LOCK 下「重读 meta → 改 → 写回」，与删除互斥，
+    就不会在删除之后把内存里的旧 meta 写回去、重建出一个僵尸对。
+    meta.json 先删：Windows 下 rmtree(ignore_errors) 可能删不掉正被读取的 video.mp4，
+    目录残留时也不会再被 list_pairs 当成一个对（没有 meta 的目录会被跳过）。"""
     d = pair_dir(pair_id)
-    if not d.exists():
-        return False
-    shutil.rmtree(d, ignore_errors=True)
+    with _LOCK:
+        if not d.exists():
+            return False
+        try:
+            (d / "meta.json").unlink(missing_ok=True)
+        except OSError:
+            pass
+        shutil.rmtree(d, ignore_errors=True)
     return True
 
 

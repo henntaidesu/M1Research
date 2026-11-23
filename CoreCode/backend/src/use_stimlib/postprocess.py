@@ -4,8 +4,10 @@
 做法是生成前把全景最左边 pad 列复制接到右边（宽度 W+pad），模型在这段重叠区里看到的是
 连续内容；生成后把右侧重叠区与左侧同一位置交叉淡化回填，左右边缘就自然衔接了。
 
-循环：Wan 一次只出约 5 秒。刺激需要几十秒，用交叉淡化循环（尾部 K 帧淡入头部 K 帧）
-拼成无跳变的循环再重复。不用正放-倒放：雨、瀑布倒着动一眼就看得出来。
+循环：Wan 一次只出约 5 秒。刺激需要几十秒，拼成无跳变的循环再重复（整数个周期）。
+正式管线用 looplib.make_loop（最佳切点 + 光流对齐过渡，见 videoproc.py）；这里的 crossfade_loop
+（尾部 K 帧淡入头部 K 帧）只作片段太短时的兜底——切点固定时两端常差很多，会出现半透明双影。
+不用正放-倒放：雨、瀑布倒着动一眼就看得出来。
 
 图片线的静态图取自**同一条处理链**的第 0 帧（同分辨率、同放大、同接缝处理），
 保证两条线的唯一差别是「动不动」，而不是清晰度或色彩。
@@ -81,15 +83,35 @@ def crossfade_loop(frames: list, k: int) -> list:
     return loop
 
 
-def encode_mp4(loop: list, path, width: int, height: int, fps: int, duration_s: float, crf: int = 20) -> None:
-    """循环帧重复到 duration_s 秒，放大到 width×height，编码 H.264（Quest 硬解兼容）。"""
+def frames_for_duration(period_len: int, fps: int, duration_s: float, whole_periods: bool = True) -> int:
+    """写进文件的总帧数。whole_periods=True：最接近 duration_s 的**整数个周期**——
+    播放器自己循环文件时（VideoCore isLooping）也无跳变；否则文件会停在周期中间（720 % 109 = 66），
+    每次绕回都硬跳一下。"""
+    if whole_periods and period_len > 0:
+        return max(1, int(round(duration_s * fps / period_len))) * period_len
+    return max(1, int(round(duration_s * fps)))
+
+
+def encode_mp4(loop: list, path, width: int, height: int, fps: int, duration_s: float, crf: int = 20,
+               whole_periods: bool = True, cache_mb: int = 1024) -> int:
+    """循环帧重复到约 duration_s 秒（默认整数个周期），放大到 width×height，编码 H.264（Quest 硬解兼容）。
+    返回实际写入的帧数（时长 = 帧数 / fps）。
+
+    放大后的帧按周期缓存（每帧只放大一次），缓存总量不超过 cache_mb；超出的帧每次现放大
+    （后端进程同时在服务实验，不能因为参数大就吃掉几 GB 内存）。"""
     import imageio_ffmpeg
 
-    total = max(1, int(round(duration_s * fps)))
+    total = frames_for_duration(len(loop), fps, duration_s, whole_periods)
+    max_cached = max(0, int(cache_mb * 2 ** 20 // max(1, width * height * 3)))
     writer = imageio_ffmpeg.write_frames(
         str(path), (width, height), fps=fps, codec="libx264", pix_fmt_out="yuv420p", quality=None,
         macro_block_size=16,
-        output_params=["-crf", str(crf), "-preset", "medium", "-profile:v", "high",
+        # RGB→YUV 用 BT.709 矩阵并写明色彩标签：Android/Unity 对未标注的 HD 视频按 BT.709 解码，
+        # ffmpeg 默认的 BT.601 矩阵会让头显里的视频比同场景的 still.jpg 饱和度高约 5%（图片线/视频线不一致）。
+        output_params=["-vf", "scale=out_color_matrix=bt709:out_range=tv",
+                       "-colorspace", "bt709", "-color_primaries", "bt709", "-color_trc", "bt709",
+                       "-color_range", "tv",
+                       "-crf", str(crf), "-preset", "medium", "-profile:v", "high",
                        "-movflags", "+faststart"],
     )
     writer.send(None)
@@ -97,11 +119,36 @@ def encode_mp4(loop: list, path, width: int, height: int, fps: int, duration_s: 
         cache = {}
         for i in range(total):
             j = i % len(loop)
-            if j not in cache:
-                cache[j] = np.ascontiguousarray(resize(loop[j], width, height))
-            writer.send(cache[j])
+            f = cache.get(j)
+            if f is None:
+                f = np.ascontiguousarray(resize(loop[j], width, height))
+                if j < max_cached:
+                    cache[j] = f
+            writer.send(f)
     finally:
         writer.close()
+    return total
+
+
+def replace_file(src, dst, timeout_s: float = 10.0, sleep_s: float = 0.5, on_wait=None) -> None:
+    """os.replace，目标被占用时最多等 timeout_s 秒重试（Windows：静态文件服务 / 头显正在下载旧视频时
+    replace 会 PermissionError）。第一次被占用时调用 on_wait()（记日志用）。超时仍被占用就抛 PermissionError。"""
+    import os
+    import time
+
+    t0 = time.monotonic()
+    told = False
+    while True:
+        try:
+            os.replace(src, dst)
+            return
+        except PermissionError:
+            if time.monotonic() - t0 >= timeout_s:
+                raise
+            if not told and on_wait is not None:
+                told = True
+                on_wait()
+            time.sleep(sleep_s)
 
 
 def _lat_weights(height: int) -> np.ndarray:

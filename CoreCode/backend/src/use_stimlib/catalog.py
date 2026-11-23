@@ -13,6 +13,15 @@ trial_class 决定试次模板（trialtypes.py）：immersive / event / mimicry�
     "<pair_id>:image" → skybox_image，"<pair_id>:video" → skybox_video，trial_class=immersive，rating=full。
 所以 get_stimulus(id) 是全后端唯一的刺激查找入口：先查 catalog，再查图片库。
 
+发给头显的刺激对象带 luma（0–1）：图片库刺激 = 该对 still.jpg 的平均亮度（视频线也用它：still.jpg 就是
+处理后的视频第 0 帧），定义同 Unity SkyboxImagePresenter.MeanLuma——sRGB 编码值上
+(0.299R + 0.587G + 0.114B) / 255 的全图均值（不按纬度加权，与 meta.features 的 luminance 不同）；
+头显据此把注视 / 恢复期的灰屏亮度匹配到下一个刺激。算不出（没有 still.jpg、非图片库刺激）时为 −1。
+
+视频线的人工复核：图片库刺激 "<pair_id>:video" 的 qc 不再改整对的 qc（那会连图片线一起隐藏），
+而是写 meta.video_review = {verdict, note, ts_ms, sha}（set_video_review；sha = 复核时的 meta.sha.video，
+重新生成视频后自动失效，见 protocol.review_valid）。
+
 events 里可带抖动：{key, t_s, jitter_s: [lo, hi]}；to_headset 按种子确定性地算出实际时刻
 （同一受试者同一种子重放得到同样的时刻，不同受试者不同，避免可预期）。
 """
@@ -21,6 +30,7 @@ import json
 import os
 import random
 import threading
+import time
 
 from .. import config
 from ..safe_path import is_safe_id
@@ -56,6 +66,8 @@ _DEFAULTS = {
 
 _LOCK = threading.Lock()
 _sha_cache: dict = {}             # 素材路径 → (mtime_ns, size, sha1)
+_luma_cache: dict = {}            # still.jpg 路径 → (mtime_ns, size, luma)
+REVIEW_VERDICTS = ("ok", "reject", "")
 
 
 # ── 读写 ────────────────────────────────────────────────────────────
@@ -123,12 +135,64 @@ def save(item: dict) -> dict:
     return it
 
 
+def set_video_review(pair_id: str, verdict: str, note: str = "") -> dict | None:
+    """视频线人工复核：verdict = ok（视频可用）/ reject（视频剔除）/ ""（撤销复核）。
+
+    写 meta.video_review = {verdict, note, ts_ms, sha = 当前 meta.sha.video}；在 library._LOCK 下
+    重读 → 改 → 写回（生成线程替换视频时也在这把锁下重读 meta，不会互相覆盖）。不改整对的 qc。
+    该对不存在返回 None；还没有视频时 ValueError。返回该对（同 GET /api/stimlib/items 的一项）。
+    """
+    verdict = str(verdict or "")
+    if verdict not in REVIEW_VERDICTS:
+        raise ValueError("verdict 只能是 ok / reject / 空串（撤销）")
+    with library._LOCK:
+        meta = library.read_meta(pair_id)
+        if not meta:
+            return None
+        sha = (meta.get("sha") or {}).get("video") or ""
+        if not (meta.get("files") or {}).get("video") or not sha:
+            raise ValueError("该对还没有视频，不能复核")
+        if verdict:
+            meta["video_review"] = {"verdict": verdict, "note": str(note or "")[:200],
+                                    "ts_ms": int(time.time() * 1000), "sha": sha}
+        else:
+            meta.pop("video_review", None)
+        library.write_meta(pair_id, meta)
+    return {**library._with_urls(meta), "video_review_valid": bool(verdict)}
+
+
+def _review_qc(meta: dict) -> str:
+    """有效的人工复核（sha 与当前视频一致）→ ok / reject；没有或已失效 → 空串。"""
+    rev = meta.get("video_review")
+    sha = (meta.get("sha") or {}).get("video") or ""
+    if isinstance(rev, dict) and sha and rev.get("sha") == sha and rev.get("verdict") in ("ok", "reject"):
+        return rev["verdict"]
+    return ""
+
+
+def _lib_qc(meta: dict, line: str) -> str:
+    """图片库刺激在 catalog 里显示的 qc：整对 qc；视频线被有效复核过时，reject 以外取复核结论。"""
+    qc = meta.get("qc", "pending")
+    if line == "video" and qc != "reject":
+        qc = _review_qc(meta) or qc
+    return qc
+
+
 def patch(item_id: str, body: dict) -> dict | None:
-    """网页质检：改 qc / enabled / note。图片库的刺激（"<pair_id>:<line>"）只能改 qc，转给 library.set_qc。"""
+    """网页质检：改 qc / enabled / note。图片库的刺激（"<pair_id>:<line>"）只能改 qc：
+    "<pair_id>:image" 转给 library.set_qc（整对）；"<pair_id>:video" 转成视频复核 set_video_review
+    （qc ok → 视频可用，reject → 视频剔除，pending → 撤销复核），不再改整对的 qc。"""
     if ":" in item_id:
         if "qc" not in body:
             raise ValueError("图片库刺激只能改 qc（启用 / 停用请在场景里换选图）")
-        m = library.set_qc(item_id.partition(":")[0], str(body["qc"]), str(body.get("note") or ""))
+        pid, _, line = item_id.partition(":")
+        qc = str(body["qc"])
+        if line == "video":
+            if qc not in QCS:
+                raise ValueError("qc 只能是 pending / ok / reject")
+            m = set_video_review(pid, "" if qc == "pending" else qc, str(body.get("note") or ""))
+        else:
+            m = library.set_qc(pid, qc, str(body.get("note") or ""))
         return get(item_id) if m else None
     with _LOCK:
         it = _read(item_id)
@@ -154,7 +218,7 @@ def list_items(kind: str | None = None, qc: str | None = None, include_library: 
             if it:
                 out.append(it)
     if include_library:
-        out += [_from_library(s, m.get("qc", "pending")) for m in library.list_pairs() for s in m["stimuli"]]
+        out += [_from_library(s, _lib_qc(m, s["line"])) for m in library.list_pairs() for s in m["stimuli"]]
     return [it for it in out if (not kind or it["kind"] == kind) and (not qc or it["qc"] == qc)]
 
 
@@ -177,7 +241,7 @@ def get(item_id: str) -> dict | None:
             meta = library.read_meta(stim["pair_id"]) or {}
         except ValueError:
             meta = {}
-        return _from_library(stim, meta.get("qc", "pending"))
+        return _from_library(stim, _lib_qc(meta, stim["line"]))
     try:
         return _read(item_id)
     except ValueError:
@@ -217,6 +281,44 @@ def _sha1(path) -> str:
     return _sha_cache[key][2]
 
 
+def _mean_luma(path) -> float:
+    """图片 sRGB 编码值上 (0.299R + 0.587G + 0.114B) / 255 的全图均值（同 Unity SkyboxImagePresenter.MeanLuma）。
+
+    JPEG 用 draft 模式按 1/4 解码（DCT 缩放保持块均值，误差 < 0.002），2048×1024 的图几毫秒。"""
+    import numpy as np
+    from PIL import Image
+    with Image.open(path) as im:
+        if im.format == "JPEG":
+            im.draft("RGB", (max(1, im.width // 4), max(1, im.height // 4)))
+        a = np.asarray(im.convert("RGB"), dtype=np.float32)
+    if a.size == 0:
+        raise ValueError("空图")
+    y = a[..., 0] * 0.299 + a[..., 1] * 0.587 + a[..., 2] * 0.114
+    return float(y.mean() / 255.0)
+
+
+def pair_luma(pair_id: str) -> float:
+    """图片库一对的 still.jpg 平均亮度（0–1，保留 4 位）；图片线、视频线共用。没有 still / 读不出返回 −1。
+    按 (路径, mtime_ns, 大小) 缓存：生成线程替换 still.jpg 后自动重算。"""
+    if not is_safe_id(pair_id):                 # 不用 library.pair_dir：两次 resolve() 每次轮询都要几百微秒
+        return -1.0
+    path = config.STIMLIB_DIR / pair_id / "still.jpg"
+    try:
+        st = path.stat()
+    except OSError:
+        return -1.0
+    key = str(path)
+    hit = _luma_cache.get(key)
+    if hit and hit[0] == st.st_mtime_ns and hit[1] == st.st_size:
+        return hit[2]
+    try:
+        v = round(min(1.0, max(0.0, _mean_luma(path))), 4)
+    except Exception:           # noqa: BLE001 —— 坏图 / 正在被替换：当作未知，下次轮询再算
+        return -1.0
+    _luma_cache[key] = (st.st_mtime_ns, st.st_size, v)
+    return v
+
+
 def _jittered_events(it: dict, seed: int) -> list:
     """events 的抖动按 (种子, id) 确定性展开；结果按时刻排序，限制在 [0, duration_s]。"""
     rng = random.Random(f"{seed}:{it['id']}")
@@ -243,13 +345,15 @@ def to_headset(it: dict, seed: int = 0) -> dict:
         "duration_s": float(it.get("duration_s") or 0), "habituation_group": it.get("habituation_group") or "", "ethics_tier": int(it.get("ethics_tier") or 0),
     }
     if it.get("_lib"):
-        return {**it["_lib"], **extra}
+        lib = it["_lib"]
+        return {**lib, **extra, "luma": pair_luma(lib.get("pair_id") or "")}
     p = asset_path(it)
     has_file = p is not None and p.is_file()
     media = "video" if it["kind"] in ("skybox_video", "mimicry") else ("image" if it["kind"] == "skybox_image" else "")
     return {"id": it["id"], "pair_id": it["id"], "line": "catalog", "media": media,
             "url": f"{FILES_URL}/{it['file']}" if has_file else "", "sha": _sha1(p) if has_file else "",
-            "condition": it["condition"], "scene_id": "", "scene_name": it.get("name") or it["id"], **extra}
+            "condition": it["condition"], "scene_id": "", "scene_name": it.get("name") or it["id"], **extra,
+            "luma": -1.0}
 
 
 def problems_of(it: dict | None, item_id: str) -> list:

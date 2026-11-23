@@ -36,9 +36,20 @@ export const listItems = () => call('/api/stimlib/items')
 export const setQc = (pairId, qc, note = '') =>
   call(`/api/stimlib/items/${enc(pairId)}`, { method: 'PATCH', body: { qc, note } })
 export const deletePair = (pairId) => call(`/api/stimlib/items/${enc(pairId)}`, { method: 'DELETE' })
+/** 视频线逐个复核（接口约定 2.11）：verdict 'ok' / 'reject' / ''（清除）。只在 sha == meta.sha.video 时有效，
+ *  重新生成视频后自动失效。和 setQc（整对剔除，图片线视频线都不能用）互不影响。 */
+export const setVideoReview = (pairId, verdict, note = '') =>
+  call(`/api/stimlib/items/${enc(pairId)}/video_review`, { method: 'POST', body: { verdict, note } })
 export const genStatus = () => call('/api/stimlib/generate/status')
 export const genStart = (params) => call('/api/stimlib/generate', { method: 'POST', body: params })
 export const genStop = () => call('/api/stimlib/generate/stop', { method: 'POST' })
+/** 为已有的图片对生成 / 重新生成视频（不出新全景，同一个生成线程，进度看 genStatus）。
+ *  target：{pair_ids: [...]} 或 {selected: true, scene_ids: [...]}（scene_ids 为空 = 所有场景的已选图）；
+ *  overrides：可选 {video: {...}, output: {...}}，不给的项用后端默认。成功后 still/thumb 换成视频第 0 帧。 */
+export const genVideo = (target, overrides = {}) =>
+  call('/api/stimlib/generate', { method: 'POST', body: { ...overrides, ...target, mode: 'video' } })
+export const genVideoForPairs = (pairIds, overrides) => genVideo({ pair_ids: pairIds }, overrides)
+export const genVideoForSelected = (sceneIds = [], overrides) => genVideo({ selected: true, scene_ids: sceneIds }, overrides)
 
 // ④ 实验流程
 export const getProtocol = () => call('/api/stimlib/protocol')
@@ -51,10 +62,13 @@ export const patchCatalog = (id, body) => call(`/api/stimlib/catalog/${enc(id)}`
 // ⑤ 运行
 export const playbackState = () => call('/api/stimlib/playback')
 export const headsetStatus = () => call('/api/stimlib/playback/headset')
+/** cmd 'resume' 在 app_unfocused / user_absent 且头显 3 秒内的回报仍显示该状况时返回 409（err.status）；
+ *  确认后可带 {force: true} 强制继续（记为 resume 事件 detail「<原因> forced」）。 */
 export const playbackCmd = (cmd, extra = {}) =>
   call('/api/stimlib/playback/cmd', { method: 'POST', body: { cmd, ...extra } })
 export const prefetch = (ids) => call('/api/stimlib/playback/prefetch', { method: 'POST', body: { ids } })
-/** 开始前检查：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials, est_minutes}。 */
+/** 开始前检查：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials,
+ *  est_minutes（名义）, est_expected_minutes, est_upper_minutes}。 */
 export const preflight = (subjectId = '') =>
   call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}`)
 /** body：{kind, subject_id, seed, consent_tier2, force, pilot, subject_info, resume_session?, ...}。 */

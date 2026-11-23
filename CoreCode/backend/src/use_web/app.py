@@ -450,9 +450,25 @@ async def stimlib_options():
 
 @app.get("/api/stimlib/items")
 async def stimlib_items(condition: str = "", qc: str = ""):
+    """刺激库全部对（meta + urls + stimuli）。附 video_review_valid：meta.video_review 是否针对当前视频
+    （sha == meta.sha.video；重新生成视频后自动失效）。"""
     loop = asyncio.get_event_loop()
     items = await loop.run_in_executor(executor, lambda: stimlib_library.list_pairs(condition, qc))
+    for it in items:
+        it["video_review_valid"] = stimlib_protocol.review_valid(it) is not None
     return {"items": items}
+
+
+@app.post("/api/stimlib/items/{pair_id}/video_review")
+async def stimlib_item_video_review(pair_id: str, body: dict = Body(default=None)):
+    """视频线人工复核：{verdict: "ok"（视频可用）| "reject"（视频剔除）| ""（撤销）, note?}。
+    写 meta.video_review（带当前 sha.video，重新生成后失效），不改整对的 qc；返回该对。"""
+    body = body or {}
+    res = _stimlib_call(stimlib_catalog.set_video_review, pair_id, str(body.get("verdict") or ""),
+                        str(body.get("note") or ""))
+    if res is None:
+        return JSONResponse(status_code=404, content={"ok": False, "error": "不存在"})
+    return res
 
 
 @app.patch("/api/stimlib/items/{pair_id}")
@@ -478,6 +494,11 @@ async def stimlib_generate_status():
 
 @app.post("/api/stimlib/generate")
 async def stimlib_generate(body: dict = Body(default=None)):
+    """实验运行中拒绝（409）：生成会替换已选对的 still / video 与 sha，头显会按旧 sha 的文件名下载到新内容。
+    开始实验时生成已经在跑的情况由开始前检查的 generator 项拦。"""
+    if stimlib_playback.sequence_running():
+        return JSONResponse(status_code=409, content={
+            "ok": False, "error": "实验正在运行：生成会替换刺激文件，请在本场结束后再生成"})
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_generator.start, body or {}))
 
@@ -523,7 +544,9 @@ async def stimlib_preflight(request: Request, subject_id: str = ""):
 
 @app.post("/api/stimlib/playback/cmd")
 async def stimlib_playback_cmd(body: dict = Body(default=None)):
-    """手动播放指令：show / blank / pause / resume / seek / rate / stop。"""
+    """手动播放指令：show / blank / pause / resume / seek / rate / stop。
+    resume：自动暂停原因是 app_unfocused / user_absent 且头显 3 s 内的回报仍显示该状况时返回 409，
+    带 {force: true} 强制继续（resume 事件 detail 记 "<原因> forced"）。"""
     body = body or {}
     cmd = str(body.get("cmd") or "")
     pb = stimlib_playback
@@ -531,7 +554,7 @@ async def stimlib_playback_cmd(body: dict = Body(default=None)):
         "show": lambda: pb.cmd_show(str(body.get("stimulus_id") or ""), str(body.get("subject_id") or "")),
         "blank": pb.cmd_blank,
         "pause": lambda: pb.cmd_pause(True),
-        "resume": lambda: pb.cmd_pause(False),
+        "resume": lambda: pb.cmd_pause(False, force=body.get("force") is True),
         "seek": lambda: pb.cmd_seek(float(body.get("pos_s") or 0)),
         "rate": pb.cmd_rate,
         "stop": pb.cmd_stop,
@@ -638,12 +661,18 @@ async def stimlib_protocol_get():
     loop = asyncio.get_event_loop()
 
     def _get():
+        """estimate_s = 名义时长；estimate = {nominal_s, expected_s, upper_s, parts, parts_upper}（protocol.estimate_range）。
+        items：按场景列表顺序展开的刺激摘要（视频线附 video_qc_pass / video_qc_mean / video_review，供 ④ 显示）。"""
         p = stimlib_protocol.get()
         res = stimlib_protocol.resolve(p)
+        keys = ("id", "pair_id", "line", "media", "sha", "luma", "scene_id", "scene_no", "scene_name", "condition",
+                "kind", "trial_class", "video_qc_pass", "video_qc_mean", "video_review")
         return {"protocol": p, "problems": res["problems"], "warnings": res["warnings"],
                 "n_trials": len(res["items"]), "n_rated_trials": stimlib_protocol.n_rated_trials(res["items"]),
                 "min_trials": stimlib_protocol.MIN_TRIALS,
-                "estimate_s": stimlib_protocol.estimate_s(p, len(res["items"]), res["items"])}
+                "estimate_s": stimlib_protocol.estimate_s(p, len(res["items"]), res["items"]),
+                "estimate": res["estimate"],
+                "items": [{k: s.get(k) for k in keys if k in s} for s in res["items"]]}
     return await loop.run_in_executor(executor, _get)
 
 

@@ -17,6 +17,12 @@
       kind, trial_class, rating_mode, onset_src, rating_src (N,) str   刺激类型 / 试次模板 / 快评或完整 SAM /
                         onset 来源 / 评分来源 headset|operator（旧会话没有这些列时为空串）
       prior_exposures (N,) i64  该受试者在更早的会话里（含被跳过的会话）已看过该刺激几次——只用于核对，不参与过滤
+      stim_sha (N,) str  呈现的刺激文件版本（stimulus.csv 的 sha 列；旧会话按 meta.playlist 补，都没有为空串）。
+                        同一 stimulus_id 有多个 sha = 重新生成过，按刺激统计 / 留一刺激时别混在一起（会打印警告）
+      rest_mean (N, 70) f32  最近的前一个静息段（同一会话里、onset 之前开始的 rest 阶段：开头的静息基线或休息后的
+                        after_break 静息）的均值；rest_src (N,) str = "nearest" / "pooled"（该会话没有可用的前一个
+                        静息段时退回该受试者全部静息段的均值，同 subjects.json）/ ""（都没有，rest_mean 为 0）。
+                        静息段都去掉了暂停与 App 失焦区间（capture_io.rest_spans）
       gaze (N, T, 5) f32  [gaze_l_yaw, gaze_l_pitch, gaze_r_yaw, gaze_r_pitch, gaze_conf]，与 X 同一网格，缺失为 NaN
       head (N, T, 3) f32  [head_yaw, head_pitch, head_roll]（度，−180..180）
                         gaze / head 只在至少一个会话的 fea.csv 有这些列时输出
@@ -26,10 +32,10 @@
                  posed_interrupted  hold 期间暂停 / 自动暂停过（interrupted / paused_ms 列；旧数据按 events.csv 暂停区间）
                  posed_long         长于 posed_hold_s × 1.5 + 500 ms
                有效帧比例 < --min-valid 或类别名不认识的计入 posed_invalid
-  events.npz   事件锁定窗口（头显打点的 evt:<key>，如巨响时刻；complete / video_stall 不算刺激事件）：
+  events.npz   事件锁定窗口（头显打点的 evt:<key>，如巨响时刻；NON_STIM_EVENTS 里的诊断打点不算刺激事件）：
       X (M, E, 70) f32  [事件 − --evt-pre-s, 事件 + --evt-post-s) 的 FEA；mask (M, E) bool
       subj, session, stimulus_id, key (M,) str；trial (M,) i64
-  subjects.json 每名受试者静息期的 70 维均值 / 标准差（个人 z 分数用）
+  subjects.json 每名受试者静息期的 70 维均值 / 标准差（个人 z 分数用；静息段去掉暂停与 App 失焦区间）
   meta.json    含 build_id（本次运行的标识，三个 npz 里各存一份 0 维 build_id）与 files（本次实际写出的 npz）
   每次运行先删掉 <out>/ 里旧的三个 npz 再写；某项为空就不生成该文件。没有受试者通过 --min-trials 时
   不生成 trials.npz 且返回 1（即使写出了表演段 / 事件窗口）。train_trial.py 读取时按 build_id / n_trials / subjects
@@ -62,7 +68,9 @@ import capture_io as cio                                                      # 
 
 CLASS_NAMES = cio.CLASS_NAMES
 FEA_DIM = cio.FEA_DIM
-NON_STIM_EVENTS = {"complete", "video_stall"}     # 头显打点里不是刺激事件的（片段播完、视频卡顿）
+# 头显打点里不是刺激事件的诊断打点（片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误）；
+# 与 analyze_yield.py 同一集合（接口约定：头显诊断事件）
+NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error"}
 OUT_NPZ = ("trials.npz", "posed.npz", "events.npz")   # 每次运行先删再写，本次为空的那项就不存在
 
 # 旧接口（其他脚本可能 import）
@@ -126,7 +134,7 @@ def main():
     trials = {k: [] for k in ("X", "mask", "fix_mean", "fix_ok", "valence", "arousal", "label7", "intensity", "subj",
                               "session", "stimulus_id", "condition", "trial", "attempt", "fea_cov",
                               "kind", "trial_class", "rating_mode", "onset_src", "rating_src", "prior_exposures",
-                              "gaze", "head")}
+                              "stim_sha", "rest_mean", "rest_src", "gaze", "head")}
     posed = {k: [] for k in ("X", "mask", "emotion", "rep", "subj", "session")}
     evts = {k: [] for k in ("X", "mask", "subj", "session", "stimulus_id", "key", "trial")}
     E = int(round((args.evt_pre_s + args.evt_post_s) * args.rate_hz))
@@ -136,6 +144,7 @@ def main():
     fea_stats = Counter()
     any_gaze = any_head = False
     legacy_sessions, fix_src = [], Counter()
+    sha_rows = []                                     # (stimulus_id, sha, "subject/session")：同一 id 多版本的警告
 
     if not os.path.isdir(args.root):
         print(f"[错误] 找不到采集根目录：{args.root}")
@@ -166,11 +175,16 @@ def main():
         prows = cio.phase_rows(events)
         per_subj[subject]["sessions"] += 1
 
-        # 静息段：每个有 fea.csv 的会话都读（没有 stimulus.csv 的也读，D6）
-        for a, b in cio.phase_spans(events, "rest", end_fallback=int(ts[-1])):
+        # 静息段：每个有 fea.csv 的会话都读（没有 stimulus.csv 的也读，D6）；去掉暂停与 App 失焦区间
+        # （受试者在系统菜单里的帧不是静息）。rest_by_phase：每个 rest 阶段的均值，试次取最近的前一个
+        rest_by_phase = {}
+        for a, b, ph0 in cio.rest_spans(events, end_fallback=int(ts[-1])):
             lo, hi = np.searchsorted(ts, a), np.searchsorted(ts, b)
             if hi - lo > 30:
                 subj_stats.setdefault(subject, []).append(feats[lo:hi])
+                rest_by_phase.setdefault(ph0, []).append(feats[lo:hi])
+        rest_phases = sorted((ph0, np.concatenate(v).mean(0)) for ph0, v in rest_by_phase.items())
+        rest_starts = [ph0 for ph0, _ in rest_phases]
 
         # 试次
         stim = cio.read_csv(os.path.join(sdir, "stimulus.csv"))
@@ -180,7 +194,9 @@ def main():
                 legacy_sessions.append(f"{subject}/{session}")
             reports = cio.reports_by_trial(cio.read_csv(os.path.join(sdir, "selfreport.csv")))
             seen_before = prior.get((subject, session), {})
+            pl_sha = cio.playlist_sha_by_trial(s["meta"])
             for r in stim:
+                sha = cio.stim_sha(r, pl_sha)
                 trial_key = str(r.get("trial") or "")
                 rep = reports.get(trial_key)
                 per_subj[subject]["trials"] += 1
@@ -226,6 +242,11 @@ def main():
                 trials["onset_src"].append(r.get("onset_src") or "")
                 trials["rating_src"].append(rep.get("rating_src") or "")
                 trials["prior_exposures"].append(int(seen_before.get(r.get("image_id") or "", 0)))
+                trials["stim_sha"].append(sha)
+                sha_rows.append((r.get("image_id") or "", sha, f"{subject}/{session}"))
+                k = int(np.searchsorted(rest_starts, on, side="right")) - 1
+                trials["rest_mean"].append(rest_phases[k][1].astype("float32") if k >= 0 else None)
+                trials["rest_src"].append("nearest" if k >= 0 else "")
                 trials["gaze"].append(cio.grid_extra(fd, cio.GAZE_COLS, on, T, args.rate_hz, gap_ms, mk)
                                       if has_gaze else None)
                 trials["head"].append(cio.grid_extra(fd, cio.HEAD_COLS, on, T, args.rate_hz, gap_ms, mk, angular=True)
@@ -295,11 +316,20 @@ def main():
     # 本次生成的标识：写进每个 npz 和 meta.json，train_trial 据此核对 trials.npz 是不是这一次的
     build_id = f"{time.strftime('%Y%m%dT%H%M%S')}-{uuid.uuid4().hex[:8]}"
     out_keys = [k for k in trials if k not in ("gaze", "head")]
+    pooled = {sj: np.concatenate(v).mean(0).astype("float32") for sj, v in subj_stats.items()}
+    for i, rm in enumerate(trials["rest_mean"]):         # 该会话没有前一个静息段：退回该受试者全部静息段的均值
+        if rm is None:
+            pm = pooled.get(trials["subj"][i])
+            trials["rest_mean"][i] = pm if pm is not None else np.zeros(FEA_DIM, dtype="float32")
+            trials["rest_src"][i] = "pooled" if pm is not None else ""
+    sha_warns = cio.sha_warnings([sha_rows[i] for i in sel])
+    for w in sha_warns:
+        print(f"[警告] {w}")
     if sel:
         # 显式 dtype：Windows 上 numpy<2 的 np.asarray(int 列表) 默认是 int32，与文档的 i64 不符
         dtypes = {k: "int64" for k in ("valence", "arousal", "label7", "intensity", "trial", "attempt",
                                        "prior_exposures")}
-        dtypes.update(fea_cov="float32", fix_mean="float32", X="float32", mask=bool, fix_ok=bool)
+        dtypes.update(fea_cov="float32", fix_mean="float32", rest_mean="float32", X="float32", mask=bool, fix_ok=bool)
         out = {k: np.asarray(trials[k], dtype=dtypes.get(k))[sel] for k in out_keys}
         for k, names, flag in (("gaze", cio.GAZE_COLS, any_gaze), ("head", cio.HEAD_COLS, any_head)):
             if flag:
@@ -340,7 +370,12 @@ def main():
             "legacy_sessions": legacy_sessions, "fea_rows": dict(fea_stats),
             "per_subject": {sj: dict(per_subj[sj]) for sj in all_subj},
             "gaze_cols": cio.GAZE_COLS if any_gaze else [], "head_cols": cio.HEAD_COLS if any_head else [],
-            "n_prior_exposed": n_prior}
+            "n_prior_exposed": n_prior,
+            "rest_src": dict(Counter(trials["rest_src"][i] or "none" for i in sel)),
+            "stim_sha": {sid: sorted({trials["stim_sha"][i] for i in sel if trials["stimulus_id"][i] == sid})
+                         for sid in sorted({trials["stimulus_id"][i] for i in sel})},
+            "stim_sha_warnings": sha_warns,
+            "non_stim_events": sorted(NON_STIM_EVENTS)}
     with open(os.path.join(args.out, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
 

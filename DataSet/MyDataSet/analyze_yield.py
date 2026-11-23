@@ -19,15 +19,18 @@ review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot
                  列里若本来就是 7 类名也认）
     reactivity   面部反应度 = 刺激期每帧 Σ|FEA − 注视期均值|（70 维 L1）的均值。注视期取该试次自己的
                  [fixation 开始, 进入 stimulus 阶段)——不含等头显确认首帧的加载期（D15）；找不到时用 onset 前 --fix-s 秒
-事件锁定（events.csv 里头显打点的 evt:*，complete / video_stall 除外）：
+事件锁定（events.csv 里头显打点的 evt:*，NON_STIM_EVENTS 里的诊断打点除外）：
     evt_peak     事件后 0–3 s 内 L1(FEA − 事件前 1 s 均值) 的峰值（5 帧滑动平均后）减去事件前 1 s 内同一量的均值，
                  即扣掉噪声底；evt_latency_s 是峰值时刻
 表演段（posed.csv）：每段 Σ|FEA − 静息期均值| 的均值，按提示类别汇总（表演能动到多大，作为自发反应的参照尺度）。
+            静息期去掉暂停与 App 失焦区间（capture_io.rest_spans）。
             只算可用段（capture_io.posed_usable）：短于 max(200 ms, posed_hold_s × 0.5)（被停止 / 跳过截断）、
             hold 期间暂停过（interrupted / paused_ms 列，旧数据按 events.csv 暂停区间）、长于 posed_hold_s × 1.5 + 0.5 s
             的段不算，按原因计入 dropped。
 
 汇总：按刺激、按 kind / trial_class、按条件、按受试者。另给每种 kind 反应最大的 5 个 blendshape。
+刺激版本：每个试次带 stim_sha（stimulus.csv 的 sha 列，旧会话按 meta.playlist 补）。同一 stimulus_id 在纳入的
+会话里有多个 sha（重新生成过）时打印警告，「按刺激」表按 (id, sha 前 8 位) 分行（写成 "<id>@<sha8>"）。
 淘汰建议（n ≥ --min-n 的刺激）：hit 率 < --drop-hit，或反应度在同 trial_class 的下四分位
 （同类刺激不足 4 个时与全部刺激比）。不同 trial_class 的刺激期长短和诱发方式不同，反应度不跨类比较。
 
@@ -52,7 +55,8 @@ import capture_io as cio                                                      # 
 CLASS_NAMES = ["angry", "disgust", "fear", "happy", "neutral", "sad", "surprise"]
 CONDITION_KEYS = ["HVHA", "HVLA", "LVHA", "LVLA", "NEU"]
 FEA_DIM = 70
-NON_STIM_EVENTS = {"complete", "video_stall"}
+# 头显诊断打点（不是刺激事件）：片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误；与 prepare_trial_dataset 同一集合
+NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error"}
 # 与 prepare_timeline_dataset.py 的 OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2）
 OVR_FACE_EXPRESSIONS = [
     "Brow_Lowerer_L", "Brow_Lowerer_R", "Cheek_Puff_L", "Cheek_Puff_R", "Cheek_Raiser_L",
@@ -170,10 +174,10 @@ def analyze_session(sdir, subject, cat, args, meta=None):
     reports = {}
     for r in read_csv(os.path.join(sdir, "selfreport.csv")):
         reports[r.get("trial")] = r                    # 同一 trial 多次提交时取最后一次
-    phase_rows = sorted((_int(e["ts_ms"], 0), e.get("phase") or "") for e in events if e.get("event") == "phase")
     prows = cio.phase_rows(events)
     has_quality = bool(stim) and "quality" in stim[0]
     new_fmt = cio.is_new_stimulus_format(stim)
+    pl_sha = cio.playlist_sha_by_trial(meta)
 
     trials = []
     for r in stim:
@@ -218,7 +222,8 @@ def analyze_session(sdir, subject, cat, args, meta=None):
             mode = rep.get("rating_mode") or ""
         trials.append({
             "subject": subject, "session": session, "trial": _int(r.get("trial"), 0),
-            "attempt": _int(r.get("attempt"), 1), "stimulus_id": sid, "kind": kind, "trial_class": tclass,
+            "attempt": _int(r.get("attempt"), 1), "stimulus_id": sid, "stim_sha": cio.stim_sha(r, pl_sha),
+            "kind": kind, "trial_class": tclass,
             "condition": cond, "target_emotion": target, "onset_src": r.get("onset_src") or "?",
             "onset_ms": on, "dur_s": round((off - on) / 1000, 3), "fea_cov": round(float(cov), 3),
             "quality": quality, "exposed": cio.was_exposed(r), "quality_ok": bool(quality_ok), "usable": bool(usable),
@@ -257,11 +262,11 @@ def analyze_session(sdir, subject, cat, args, meta=None):
         if tr is not None and tr["stimulus_id"] == rec["stimulus_id"]:
             tr["evt"].append(rec)
 
-    # 表演段：相对静息期均值
-    rest = [(t, nxt) for (t, ph), (nxt, _) in zip(phase_rows, phase_rows[1:] + [(None, None)]) if ph == "rest"]
+    # 表演段：相对静息期均值（第一段可用的静息；去掉暂停与 App 失焦区间）
     rest_mean = None
-    for a0, b0 in rest:
-        _, rf = window(ts, feats, a0, b0 if b0 is not None else a0 + 60000)
+    end_fb = int(ts[-1]) if ts is not None and len(ts) else None
+    for a0, b0, _ph0 in cio.rest_spans(events, end_fallback=end_fb):
+        _, rf = window(ts, feats, a0, b0 if b0 != float("inf") else a0 + 60000)
         if rf is not None and len(rf) >= MIN_FRAMES:
             rest_mean = rf.mean(axis=0)
             break
@@ -452,11 +457,20 @@ def main():
     if not trials:
         print(f"[提示] {args.root} 下没有带 trial 列的会话，只汇总表演段", file=sys.stderr)
 
-    per_stim = group(trials, lambda t: t["stimulus_id"])
-    stim_class = {t["stimulus_id"]: t["trial_class"] for t in trials}
-    stim_kind = {t["stimulus_id"]: t["kind"] for t in trials}
-    stim_cond = {t["stimulus_id"]: t["condition"] for t in trials}
-    stim_target = {t["stimulus_id"]: t["target_emotion"] for t in trials}
+    # 同一 stimulus_id 有多个版本（重新生成过）：警告，并在「按刺激」里按 (id, sha) 分行
+    sha_warns = cio.sha_warnings([(t["stimulus_id"], t["stim_sha"], f"{t['subject']}/{t['session']}") for t in trials])
+    for w in sha_warns:
+        print(f"[警告] {w}", file=sys.stderr)
+    multi = {sid for sid in {t["stimulus_id"] for t in trials}
+             if len({t["stim_sha"] for t in trials if t["stimulus_id"] == sid and t["stim_sha"]}) > 1}
+    for t in trials:
+        t["stim_key"] = (f"{t['stimulus_id']}@{(t['stim_sha'] or '?')[:8]}" if t["stimulus_id"] in multi
+                         else t["stimulus_id"])
+    per_stim = group(trials, lambda t: t["stim_key"])
+    stim_class = {t["stim_key"]: t["trial_class"] for t in trials}
+    stim_kind = {t["stim_key"]: t["kind"] for t in trials}
+    stim_cond = {t["stim_key"]: t["condition"] for t in trials}
+    stim_target = {t["stim_key"]: t["target_emotion"] for t in trials}
     flag_drops(per_stim, stim_class, args.min_n, args.drop_hit)
     for s, r in per_stim.items():
         r.update(kind=stim_kind[s], trial_class=stim_class[s], condition=stim_cond[s], target_emotion=stim_target[s])
@@ -495,6 +509,8 @@ def main():
            f"usable = ok 且 attempt == 1 且已评分；hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
            f"反应度 = 刺激期 Σ|FEA − 注视基线|（70 维 L1）均值，只算 quality ok 的试次",
            f"- 淘汰建议：n ≥ {args.min_n} 且（hit < {args.drop_hit:.0%} 或反应度 ≤ 同 trial_class 下四分位）"]
+    if sha_warns:
+        out.append("- **刺激版本混用**：" + "；".join(sha_warns) + "（「按刺激」表按 `<id>@<sha 前 8 位>` 分行）")
     drops = [s for s, r in per_stim.items() if r["drop"]]
     out.append(f"- **建议淘汰 {len(drops)} 个**：" + (", ".join(f"`{s}`（{per_stim[s]['drop_reason']}）"
                                                        for s in drops) if drops else "无"))
@@ -539,7 +555,8 @@ def main():
             "evt_peak": _mean([e["peak"] for e in t["evt"]])} for t in trials]
         if args.out.lower().endswith(".json"):
             with open(args.out, "w", encoding="utf-8") as f:
-                json.dump({"params": vars(args), "skipped_sessions": skipped, "per_stimulus": per_stim, "per_kind": per_kind,
+                json.dump({"params": vars(args), "skipped_sessions": skipped, "sha_warnings": sha_warns,
+                           "per_stimulus": per_stim, "per_kind": per_kind,
                            "per_condition": per_cond, "per_subject": per_subj, "top_blendshapes": tops,
                            "events": per_evt, "posed": per_posed, "posed_dropped": posed_dropped,
                            "posed_segments": posed, "trials": rows, "event_trials": evts},

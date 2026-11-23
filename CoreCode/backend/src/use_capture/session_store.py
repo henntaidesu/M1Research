@@ -48,6 +48,19 @@ def _safe(s: str, fallback: str) -> str:
     return s or fallback
 
 
+def _subject_dir_name(subject: str) -> str:
+    """Capture 下已有同名（不分大小写）的受试者目录就沿用它的写法：NTFS 不分大小写，P01 / p01 本是同一个目录，
+    meta.subject_id 要与目录名一致（数据脚本按目录名认人）。与 use_stimlib/playback._subject_dir_name 同一规则。"""
+    try:
+        low = subject.lower()
+        for d in config.CAPTURE_DIR.iterdir():
+            if d.is_dir() and d.name.lower() == low:
+                return d.name
+    except OSError:
+        pass
+    return subject
+
+
 def _now_ms() -> int:
     return int(time.time() * 1000)
 
@@ -76,7 +89,7 @@ def start_session(body: dict) -> dict:
     返回 {"ok", "session_id", "dir"}。
     """
     body = body or {}
-    subject = _safe(body.get("subject_id"), "anon")
+    subject = _subject_dir_name(_safe(body.get("subject_id"), "anon"))
     session_id = body.get("session_id")
     if session_id:
         session_id = _safe(session_id, "")

@@ -1,5 +1,7 @@
 # Path B 完整指南（Unity 6）：把 FEA 采集打包成 APK 装进 Quest Pro
 
+> **历史文档（2026-11-23 标注）**：当前构建 / 安装 / 启动一律用 `tools/quest.ps1`（build → install → up），见 [tools/README.md](../tools/README.md) 与 [采集链路真机化_接口约定_2026-11-22.md](采集链路真机化_接口约定_2026-11-22.md) §1.1、§5。头显经 USB `adb reverse tcp:9500` → Vite 9500 → 后端 9501；FEA 由 `StimulusPlayer` 每帧采样、批量上传 `/api/stimlib/fea`。下面的局域网 IP（10.0.10.10:9501 直连）、`QuestProFaceCapture` → `/api/fea`（采集模式 `AppMode.CollectionOnly` 下已停用）、Build And Run 步骤已不再使用。Unity 6 的踩坑记录（坑 0–6）仍然有效。
+
 自包含、从零到跑通，**按 Unity 6（6000.x）逻辑**编写。头显独立运行一个 Unity 应用，
 读取 70 维面部数据（FEA），经局域网 POST 到 PC 后端，驱动网页「微情感生成」。
 

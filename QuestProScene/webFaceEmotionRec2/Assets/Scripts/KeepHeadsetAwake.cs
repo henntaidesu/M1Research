@@ -14,6 +14,9 @@
 //   ✘ Application.runInBackground 在 Android 上**不起作用**（Unity 文档写明忽略）。头显失焦（弹出系统菜单）
 //     时 App 仍在跑，靠的是 AndroidManifest 里的 com.oculus.vr.focusaware，不是这个属性。下面仍设置它，
 //     只是为了编辑器 / PC 上的行为一致。
+//   ✘ focusaware 只保证 App 继续跑、继续回报，**面部追踪照样停**：受试者按手柄 Meta 键打开系统菜单
+//     （或系统弹窗挡住 App）期间没有 FEA。StimulusPlayer 把它作为 app_focus = false / focus_lost_ms 回报
+//     （约定 §1.5），后端立即按 app_unfocused 自动暂停并提示操作员（以前要等 4 秒、笼统地报 fea_stalled）。
 //   ✘ **摘下头显时的自动休眠管不了**：那是接近传感器 + 系统电源策略，
 //     App 层无权覆盖。需要在设备侧处理：
 //       - 头显 设置 → 电源/显示 里把息屏时间调长；

@@ -18,7 +18,10 @@ TEMPLATES = {
     "event": {"fixation_s": [2.0, 4.0], "stimulus_s": 12.0, "rating_timeout_s": 12.0, "recovery_s": 6.0},
     "mimicry": {"fixation_s": 2.0, "stimulus_s": 8.0, "rating_timeout_s": 10.0, "recovery_s": 3.0},
 }
-RATING_EST_S = {"full": 15.0, "quick": 4.0, "none": 0.0}     # 估算整场时长用
+RATING_EST_S = {"full": 15.0, "quick": 4.0, "none": 0.0}     # 估算整场时长用（名义值，protocol.estimate_s）
+# protocol.estimate_range 用：真机 pilot 有经验的自测者完整 SAM 15–17 s，新受试者更慢
+RATING_EXPECTED_S = {"full": 20.0, "quick": 5.0, "none": 0.0}
+RATING_UPPER_S = {"full": 30.0, "quick": 8.0, "none": 0.0}
 
 
 def template(trial_class: str, overrides: dict | None = None) -> dict:
@@ -73,13 +76,24 @@ def plan(stim: dict, st: dict, seed: int = 0, trial: int = 0) -> dict:
             "rating_timeout_s": float(rto) or None, "recovery_s": float(rec)}
 
 
-def estimate_s(stim: dict, st: dict) -> float:
-    """单个试次的大致时长（随机注视取中值，评分按 RATING_EST_S，有超时的取较小者）。"""
+def estimate_plan(stim: dict, st: dict) -> dict:
+    """估时用的 plan：随机注视取中值（plan 本身按种子抽一个值）。"""
     p = plan(stim, st)
     t = template(p["trial_class"], st.get("templates"))
     if isinstance(t["fixation_s"], (list, tuple)):
         p["fixation_s"] = (float(t["fixation_s"][0]) + float(t["fixation_s"][1])) / 2
-    r = RATING_EST_S.get(p["rating"], 15.0)
+    return p
+
+
+def rating_s(p: dict, table: dict | None = None) -> float:
+    """评分阶段估时：按 table（默认 RATING_EST_S）查评分方式，有超时的取较小者。"""
+    r = (table or RATING_EST_S).get(p["rating"], 15.0)
     if p["rating_timeout_s"]:
         r = min(r, p["rating_timeout_s"])
-    return p["fixation_s"] + p["stimulus_s"] + r + p["recovery_s"]
+    return r
+
+
+def estimate_s(stim: dict, st: dict) -> float:
+    """单个试次的大致时长（随机注视取中值，评分按 RATING_EST_S，有超时的取较小者）。"""
+    p = estimate_plan(stim, st)
+    return p["fixation_s"] + p["stimulus_s"] + rating_s(p) + p["recovery_s"]

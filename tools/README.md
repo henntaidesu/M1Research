@@ -16,10 +16,10 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> 
 | `grant` | `pm grant` FACE_TRACKING、EYE_TRACKING。旧版 APK 没声明 EYE_TRACKING，这一项会失败，属正常 |
 | `tunnel` | `adb reverse tcp:9500 tcp:9500`，再从头显侧请求 `/health` 验证 |
 | `launch [-Usb \| -Wifi \| -Url <u>]` | `am start -S … --es backend_url …`，以 `pidof`（新 pid）判断是否启动成功，再等后端收到**新实例**的回报（`instance_id` 与启动前不同）；App 回报的 transport / backend_url 和要求的不一致时警告。`-Usb` 会先建隧道；`-Wifi` 使用本机与头显同网段的 IP，找不到时传 `default`；`-Url default` 清除覆盖 |
-| `watch [-Seconds n] [-LogFile f]` | 每 2 秒检查设备、隧道、App 进程和头显回报，隧道丢了立即重建。带时间戳的事件：设备 / 隧道 / App 进程 / 后端请求失败 / 头显回报中断、摘下戴上（user_present）、ft_perm、ft_src≠visual、fea_ok=false、FEA 连续约 6 秒 < 25 Hz、连接方式变化、电量 < 30% 且没在充电 |
+| `watch [-Seconds n] [-LogFile f]` | 每 2 秒检查设备、隧道、App 进程和头显回报，隧道丢了立即重建。带时间戳的事件：设备 / 隧道 / App 进程 / 后端请求失败 / 头显回报中断、摘下戴上（user_present）、App 失焦 / 回到前台（app_focus / app_paused，按最后已知值判断）、ft_perm、ft_src≠visual、fea_ok=false、FEA 连续约 6 秒 < 25 Hz、连接方式变化、电量 < 30% 且没在充电。状态行带 `App前台` / `App失焦` / `App挂起`（旧 APK 不显示） |
 | `logs [-Seconds n]` | logcat（先回放最近 2000 行），只显示 Unity 标签、本包进程（含已退出的实例）、系统里本包的启动 / 退出 / 崩溃行，以及 AndroidRuntime / CRASH 的 E/F 行和原生崩溃，断线后自动重连 |
-| `prox off\|on` | 停用 / 恢复距离传感器（`prox_close` / `automation_disable`）。不要用 `prox_open`，它模拟摘下头显，头显会休眠 |
-| `status [-Subject id]` | 打印 `/api/stimlib/playback/headset`、`/api/stimlib/preflight` 和设备电量 |
+| `prox off\|on` | 停用 / 恢复距离传感器（`prox_close` / `automation_disable`）。不要用 `prox_open`，它模拟摘下头显，头显会休眠。广播成功后把状态写进 `QuestProScene\Logs\prox_state.json`（见下） |
+| `status [-Subject id]` | 打印 `/api/stimlib/playback/headset`、`/api/stimlib/preflight`（含时长区间 `est_expected_minutes` / `est_upper_minutes`）和设备电量 |
 | `stop` | force-stop |
 | `up [-Seconds n] [-LogFile f] [-Force]` | 依次执行 doctor、grant（缺权限时）、tunnel、launch -Usb、watch。watch 日志默认写到 `QuestProScene\Logs\watch_yyyyMMdd.log`（已被 .gitignore 忽略），事后用来解释数据空档 |
 
@@ -28,8 +28,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> 
 ## 典型流程
 
 1. 首次使用或改了 Unity 代码时，先关掉 Unity 编辑器，再运行 `build`，然后 `install`。
-2. 每场开始前运行 `up`。窗口保持打开，watch 会守护隧道，事件同时记进当天的 watch 日志。
-3. 结束后运行 `stop`；如果调试时执行过 `prox off`，再运行 `prox on`。
+2. 受试者到之前：如果调试时执行过 `prox off`，先运行 `prox on`。
+3. 每场开始前运行 `up`。**正式采集一律用 `up`**，窗口整场保持打开：watch 会守护隧道，事件同时记进当天的 watch 日志（事后用来解释数据空档）。`launch -Usb` 没有守护循环，只用于调试。
+4. 结束后运行 `stop`。
+
+## prox 状态文件
+
+`prox off|on` 广播成功后写 `QuestProScene\Logs\prox_state.json`（目录已被 .gitignore 忽略），UTF-8 无 BOM：
+
+```json
+{"state":"off","serial":"<设备序列号>","ts_ms":1795369107015}
+```
+
+- 记录为 off 时，`doctor`、`status`、`watch`、`up` 都会打印警告「距离传感器已停用：正式采集前 prox on」，后端开始前检查的 `prox` 项给警告（接口约定 2.3、第 5 节）。
+- 只有通过本脚本执行的 prox 才会被记录。头显重启后距离传感器会自动恢复，这时文件可能已过时；运行一次 `prox on` 就会更新。
 
 ## 注意
 

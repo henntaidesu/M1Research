@@ -14,6 +14,10 @@
   - 同一段时间既有 headset_batch 行又有 api_fea 兜底行时，丢弃 ±1 s 内的 api_fea 行（两种时钟混写，D17）。
   - 可用表演段（posed_usable）：不短于 posed_min_ms、没被暂停打断（interrupted / paused_ms 列；旧数据按
     events.csv 的 pause / auto_pause → resume 区间）、不长于 posed_hold_s × 1.5 + 500 ms。
+  - 静息基线（clean_spans）：rest 阶段去掉暂停区间与 App 失焦区间（focus 事件 lost|paused → acquired：
+    受试者按 Meta 键进了系统菜单，这段 FEA 不是静息）。
+  - 刺激版本：stimulus.csv 的 sha 列（2026-11-23 追加）；旧会话按 meta.playlist 的同一 trial 补（stim_sha）。
+    同一 stimulus_id 在不同会话里 sha 不同 = 重新生成过，是不同的刺激内容（sha_warnings）。
 """
 import csv
 import glob
@@ -158,10 +162,11 @@ def list_sessions(root, include_pilot=False, subjects=None, fallback_fea=False):
     dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(root, "*", "*", "meta.json"))})
     if not dirs and fallback_fea:
         dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(root, "*", "*", "fea.csv"))})
+    want = {str(x).lower() for x in subjects} if subjects else None      # 不分大小写（NTFS 上 P01 / p01 是同一目录）
     out = []
     for d in dirs:
         info = session_info(d)
-        if subjects and info["subject"] not in subjects:
+        if want is not None and info["subject"].lower() not in want:
             continue
         info["skip"] = skip_reason(info, include_pilot)
         out.append(info)
@@ -186,6 +191,8 @@ def report_skipped(sessions, tag="", file=None):
 
 
 def _norm_subject(sid):
+    """归一键：小写、只留字母数字、数字去前导零。后端 use_stimlib/playback._norm_subject 是同一规则（开始前检查
+    subject_reuse 用它提示相近 ID），改一处同步另一处。"""
     s = re.sub(r"[^0-9a-z]", "", sid.lower())
     return re.sub(r"\d+", lambda m: str(int(m.group())), s)
 
@@ -514,7 +521,108 @@ def pause_intervals(events):
     return out
 
 
+def focus_intervals(events):
+    """events.csv 的 focus 事件 → App 失焦区间 [(开始 ms, 结束 ms)]（2026-11-23 起的会话才有）。
+
+    "lost since_ms=<n>" / "paused since_ms=<n>" 开始（起点取 since_ms，后端已换算到服务器时钟；读不出用 ts_ms），
+    到其后第一个 "acquired" 结束；没有 acquired 的延续到 +inf。按 ts_ms 稳定排序后配对，同 pause_intervals。
+    """
+    rows = []
+    for e in events:
+        if (e.get("event") or "") != "focus":
+            continue
+        t = to_float(e.get("ts_ms"))
+        if t is None:
+            continue
+        detail = (e.get("detail") or "").strip()
+        if detail.startswith(("lost", "paused")):
+            m = re.search(r"since_ms=(-?\d+)", detail)
+            rows.append((t, "start", float(m.group(1)) if m else t))
+        elif detail.startswith("acquired"):
+            rows.append((t, "end", t))
+    rows.sort(key=lambda x: x[0])
+    out, start = [], None
+    for _t, kind, v in rows:
+        if kind == "end":
+            if start is not None:
+                out.append((start, v))
+                start = None
+        elif start is None:
+            start = v
+    if start is not None:
+        out.append((start, float("inf")))
+    return out
+
+
+def excluded_intervals(events):
+    """不能当基线的时间段：暂停区间（pause_intervals）∪ App 失焦区间（focus_intervals），按开始排序。"""
+    return sorted(pause_intervals(events) + focus_intervals(events))
+
+
+def clean_spans(spans, excluded, min_ms=0):
+    """[(a, b)] 去掉 excluded 区间后剩下的子段（只留 ≥ min_ms 的）。"""
+    out = []
+    for a, b in spans:
+        cur = [(a, b)]
+        for s, e in excluded:
+            nxt = []
+            for x, y in cur:
+                if e <= x or s >= y:
+                    nxt.append((x, y))
+                    continue
+                if s > x:
+                    nxt.append((x, s))
+                if e < y:
+                    nxt.append((e, y))
+            cur = nxt
+        out += [(x, y) for x, y in cur if y - x >= min_ms]
+    return out
+
+
+def rest_spans(events, end_fallback=None):
+    """静息段（开头的静息基线 + 休息后的 after_break 静息）去掉暂停 / 失焦区间后的子段 [(a, b)]，按时间排序。
+    每段附在哪个 rest 阶段里：返回 [(a, b, 阶段开始 ms)]，阶段开始用于「取最近的前一个静息段」。"""
+    excl = excluded_intervals(events)
+    out = []
+    for a, b in phase_spans(events, "rest", end_fallback=end_fallback):
+        out += [(x, y, a) for x, y in clean_spans([(a, b)], excl)]
+    out.sort()
+    return out
+
+
 # ── stimulus.csv / selfreport.csv ───────────────────────────────────
+def playlist_sha_by_trial(meta):
+    """meta.playlist → {trial(str): sha}（旧会话 stimulus.csv 没有 sha 列时用）。"""
+    out = {}
+    for it in (meta or {}).get("playlist") or []:
+        if isinstance(it, dict) and it.get("sha"):
+            out[str(it.get("trial") or "")] = str(it["sha"])
+    out.pop("", None)
+    return out
+
+
+def stim_sha(row, playlist_sha=None):
+    """stimulus.csv 一行的刺激版本 sha：有 sha 列取它；没有（旧会话）按同一 trial 取 meta.playlist 的；都没有为空串。"""
+    v = (row.get("sha") or "").strip()
+    if v:
+        return v
+    return (playlist_sha or {}).get(str(row.get("trial") or ""), "")
+
+
+def sha_warnings(rows):
+    """rows = [(stimulus_id, sha, "<subject>/<session>")] → 同一 stimulus_id 出现多个 sha 时的警告（重新生成过）。"""
+    by_id = {}
+    for sid, sha, where in rows:
+        if sid and sha:
+            by_id.setdefault(sid, {}).setdefault(sha, set()).add(where)
+    out = []
+    for sid, shas in sorted(by_id.items()):
+        if len(shas) > 1:
+            parts = [f"{sha[:8]}（{len(w)} 场，如 {sorted(w)[0]}）" for sha, w in sorted(shas.items())]
+            out.append(f"刺激 {sid} 在不同会话里是不同版本（sha {' / '.join(parts)}）：重新生成过，统计 / 训练时别混在一起")
+    return out
+
+
 def is_new_stimulus_format(stim_rows):
     """stimulus.csv 同时有 quality 与 exposed 列 → 按约定 §2.5 的新规则判可用；否则沿用旧规则。"""
     return bool(stim_rows) and "quality" in stim_rows[0] and "exposed" in stim_rows[0]

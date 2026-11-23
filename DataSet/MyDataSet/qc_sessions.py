@@ -16,7 +16,11 @@
     usable      可用试次 / 试次数（quality == ok 且 attempt == 1 且已评分；旧数据沿用 quality != bad）
     posed       可用表演段 / posed.csv 总段数（capture_io.posed_usable）；int = 判为 posed_interrupted 的段数，
                 retry = 后端补做（posed_retry 事件）次数，short / long = 截断 / 异常长的段数
-    auto_pause  events.csv 里 auto_pause 事件数（另计 app_restart / transport / ack_late）
+    auto_pause  events.csv 里 auto_pause 事件数（括号里是开始暂停时的原因，↑ 后是暂停中的原因升级）
+                （另计 app_restart / transport / ack_late）；focus = App 失焦次数
+                （focus 事件 lost / paused：受试者按 Meta 键进系统菜单等），herr = 头显报错（headset_error）次数
+    sha         同一 stimulus_id 在纳入的会话里有多个版本（stimulus.csv 的 sha 列；旧会话按 meta.playlist 补）
+                → 警告：重新生成过的刺激，统计 / 训练时别混在一起
     missing     缺失的会话文件；review / kind / status / pilot 标记
 默认与其他读取脚本一样跳过 review exclude、kind=compare、pilot 会话（只在开头列出），--all 时全部列出并标注。
 
@@ -122,6 +126,7 @@ def session_qc(s, gap_s):
     new_fmt = cio.is_new_stimulus_format(stim)
     has_trial = bool(stim) and "trial" in stim[0]
     usable = sum(1 for r in stim if has_trial and cio.trial_usable(r, str(r.get("trial") or "") in reports, new_fmt)[0])
+    pl_sha = cio.playlist_sha_by_trial(meta)
     settings = meta.get("settings") or {}
     expect = ["meta.json", "fea.csv", "events.csv"]
     if meta.get("n_trials") or meta.get("playlist"):
@@ -144,9 +149,15 @@ def session_qc(s, gap_s):
         **posed_qc(sdir, meta, events),
         "n_auto_pause": cio.count_events(events, "auto_pause"),
         "auto_pause_reasons": dict(Counter(e.get("detail") or "?" for e in events if e.get("event") == "auto_pause")),
+        # 暂停中原因升级（auto_pause_reason 事件 "<旧>-><新>"，如 Meta 键后又摘了头显：app_unfocused->user_absent）
+        "auto_pause_upgrades": dict(Counter(e.get("detail") or "?" for e in events if e.get("event") == "auto_pause_reason")),
         "n_app_restart": cio.count_events(events, "app_restart"),
         "n_transport": cio.count_events(events, "transport"),
         "n_ack_late": cio.count_events(events, "ack_late"),
+        "n_focus_lost": sum(1 for e in events if e.get("event") == "focus"
+                            and (e.get("detail") or "").startswith(("lost", "paused"))),
+        "n_headset_error": cio.count_events(events, "headset_error"),
+        "stim_sha": [[r.get("image_id") or "", cio.stim_sha(r, pl_sha)] for r in stim if r.get("image_id")],
         "hz_meta": meta.get("fea_rate_measured", meta.get("fea_rate_hz")),
         "forced_checks": meta.get("forced_checks") or [],
         "warnings": list(s["errors"]) + cio.contract_warnings(s),
@@ -215,7 +226,10 @@ def print_table(rows, min_hz):
                  "-" if not ft else f"{ft['visual']}/{ft['audio']}/{ft['unknown']}",
                  _fmt_counts(r["onset_src"], ["headset", "server", "timeout"]), _short_q(r["quality"]),
                  f"{r['usable_trials']}/{r['n_trials']}", _posed_cell(r),
-                 str(r["n_auto_pause"]) + (f" ({_fmt_counts(r['auto_pause_reasons'])})" if r["n_auto_pause"] else ""),
+                 str(r["n_auto_pause"]) + (f" ({_fmt_counts(r['auto_pause_reasons'])})" if r["n_auto_pause"] else "")
+                 + (f" ↑{_fmt_counts(r['auto_pause_upgrades'])}" if r["auto_pause_upgrades"] else "")
+                 + (f" focus:{r['n_focus_lost']}" if r["n_focus_lost"] else "")
+                 + (f" herr:{r['n_headset_error']}" if r["n_headset_error"] else ""),
                  ",".join(r["missing"]) or ""]
         print("| " + " | ".join(cells) + " |")
 
@@ -257,10 +271,17 @@ def main():
             warns.append(f"{tag}：强制开始，未通过的检查 {r['forced_checks']}")
         if r["n_app_restart"]:
             warns.append(f"{tag}：头显 App 中途重启 {r['n_app_restart']} 次")
+        if r["n_focus_lost"]:
+            warns.append(f"{tag}：头显 App 失焦 {r['n_focus_lost']} 次（Meta 键 / 系统弹窗；重叠的试次已记 interrupted）")
+        if r["n_headset_error"]:
+            warns.append(f"{tag}：头显报错 {r['n_headset_error']} 次（events.csv 的 headset_error）")
         if r["posed_dropped"]:
             warns.append(f"{tag}：表演段 {r['n_posed'] - r['n_posed_usable']}/{r['n_posed']} 段不可用（"
                          + "，".join(f"{k}={v}" for k, v in sorted(r["posed_dropped"].items())) + "）"
                          + (f"，缺可用表演：{', '.join(r['posed_missing'])}" if r["posed_missing"] else ""))
+
+    warns += cio.sha_warnings([(sid, sha, f"{r['subject']}/{r['session']}")
+                               for r in rows if not r["skip"] for sid, sha in r["stim_sha"]])
 
     if to_stdout_json:
         print(json.dumps({"sessions": rows, "warnings": warns}, ensure_ascii=False, indent=1))

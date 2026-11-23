@@ -37,6 +37,12 @@ public class StimSpec
     public string params_json;    // 各 kind 自己的参数，JSON 字符串（""）
     public float duration_s;      // 0 = 由后端模板决定
 
+    // ── 约定 §3（2026-11-23）──
+    // still.jpg 的平均亮度 0..1：逐像素 (0.299R+0.587G+0.114B)/255（sRGB 编码值）的均值，
+    // 与 SkyboxImagePresenter.MeanLuma 同一定义；视频线用该对的 still.jpg（= 处理后视频第 0 帧）。
+    // ≤ 0（0 / -1 / 缺省）= 未知，注视灰屏退回图片解码（图片线）或 grayLevel。
+    public float luma;
+
     public const string KindImage = "skybox_image";
     public const string KindVideo = "skybox_video";
     public const string KindScene = "scene";

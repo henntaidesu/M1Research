@@ -93,19 +93,26 @@ def queue(workflow: dict) -> str:
     return pid
 
 
-def interrupt() -> None:
-    try:
-        _post_json("/interrupt", {})
-    except (OSError, ComfyError):
-        pass
+def cancel(prompt_id: str) -> None:
+    """只取消**自己的** prompt：还在排队就从队列删掉，正在跑就定向中断。
+
+    不用无参的 /interrupt——那会打断 ComfyUI 当前正在跑的任何任务（可能是别的客户端 / 网页面板的），
+    而且排队中的自己那一项不会被移除，之后照样跑几分钟没人取。
+    /interrupt 带 prompt_id 时 ComfyUI 只在当前运行的正是它时才中断（本仓库自带的 ComfyUI 已支持）。
+    先删队列再中断：两步之间刚好开始运行的也会被第二步打断。"""
+    for path, body in (("/queue", {"delete": [prompt_id]}), ("/interrupt", {"prompt_id": prompt_id})):
+        try:
+            _post_json(path, body)
+        except (OSError, ComfyError):
+            pass
 
 
 def wait(prompt_id: str, timeout_s: float, should_stop=lambda: False, poll_s: float = 2.0) -> dict:
-    """轮询 /history 直到出结果；返回该 prompt 的 outputs。should_stop() 为真时中断并抛错。"""
+    """轮询 /history 直到出结果；返回该 prompt 的 outputs。should_stop() 为真时取消这一个 prompt 并抛错。"""
     t0 = time.time()
     while True:
         if should_stop():
-            interrupt()
+            cancel(prompt_id)
             raise ComfyError("已取消")
         try:
             h = _get_json(f"/history/{prompt_id}")
@@ -121,6 +128,7 @@ def wait(prompt_id: str, timeout_s: float, should_stop=lambda: False, poll_s: fl
             if entry.get("outputs"):
                 return entry["outputs"]
         if time.time() - t0 > timeout_s:
+            cancel(prompt_id)           # 不留一个没人取的任务继续占 GPU
             raise ComfyError(f"等待 ComfyUI 结果超时（{timeout_s:.0f}s）")
         time.sleep(poll_s)
 

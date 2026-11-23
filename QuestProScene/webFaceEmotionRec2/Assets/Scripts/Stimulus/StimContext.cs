@@ -25,11 +25,12 @@ public class StimContext
     public System.Action<Texture> SetSkyFn;
     public System.Action FaceSubjectFn;
     public System.Action<float> SetGrayLevelFn;
-    public System.Action<string, float> SetLastLumaFn;          // (stimId, luma)；-1 = 视频 / 非图片
+    public System.Action<string, float> SetLastLumaFn;          // (stimId, luma)；-1 = 未知（场景 / 模仿、没给 luma 的视频）
     public System.Action<string, string, long> AckFn;           // (stimId, state, onsetHeadsetMs)
     public System.Action<string, string> FailFn;                // (stimId, why)
     public System.Action<string, string, string, long> EventFn; // (stimId, key, detail, headsetMs)
     public System.Action<GameObject, float, float> PlaceInFrontFn;
+    public System.Action VisibleFn;                              // 刺激画面真正出来了（视频第一帧）：收起注视点
 
     public bool IsCurrent => IsCurrentFn != null && IsCurrentFn(StimId);
     public string Lang => LangFn != null ? LangFn() : "zh";
@@ -43,6 +44,7 @@ public class StimContext
     public void SetGray(float level) { if (IsCurrent) { SetGrayLevelFn?.Invoke(level); SetSkyFn?.Invoke(Gray); } }
     public void FaceSubject() { if (IsCurrent) FaceSubjectFn?.Invoke(); }
     public void SetLastLuma(float v) { if (IsCurrent) SetLastLumaFn?.Invoke(StimId, v); }
+    public void Visible() { if (IsCurrent) VisibleFn?.Invoke(); }
 
     /// <summary>
     /// 回报播放状态（shown / playing / paused）。onsetHeadsetMs &gt; 0 时同时登记 onset

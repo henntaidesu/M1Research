@@ -13,10 +13,11 @@
     tunnel                          adb reverse tcp:9500 tcp:9500，并从头显侧验证
     launch [-Usb|-Wifi|-Url <u>]    am start -S … --es backend_url …；-Usb 先建隧道；用 pidof 确认进程已起
     watch [-Seconds n] [-LogFile f] 守护循环：每 2 秒检查设备与隧道（丢了就重建），打印头显回报的关键字段；
-                                    设备 / 隧道 / App 进程 / 后端 / 头显回报的变化，以及摘下、ft_perm、ft_src、fea_ok、
-                                    FEA < 25 Hz、低电量都记为带时间戳的事件
+                                    设备 / 隧道 / App 进程 / 后端 / 头显回报的变化，以及摘下、App 失焦（app_focus）、
+                                    ft_perm、ft_src、fea_ok、FEA < 25 Hz、低电量都记为带时间戳的事件
     logs [-Seconds n]               logcat 只看 Unity 和本包（含已退出实例的崩溃行）
-    prox off|on                     停用 / 恢复距离传感器
+    prox off|on                     停用 / 恢复距离传感器；成功后写 QuestProScene\Logs\prox_state.json
+                                    （off 时 doctor / status / watch / up 打印警告，后端开始前检查 prox 项给警告）
     status [-Subject id]            打印 /api/stimlib/playback/headset 和 /api/stimlib/preflight
     stop                            force-stop
     up [-Seconds n] [-LogFile f]    一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch；
@@ -62,6 +63,8 @@ $ProjectDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'webFaceEmotionRec2
 $BuildDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Builds')
 $DefaultApk = [IO.Path]::Combine($BuildDir, 'm1collect.apk')
 $DefaultLogDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Logs')   # up 的 watch 日志（.gitignore 的 QuestProScene/**/Logs/ 已忽略）
+# prox off|on 记下的状态（接口约定 §5）：{"state":"off"|"on","serial":…,"ts_ms":…}；后端开始前检查的 prox 项读它
+$ProxStateFile = [IO.Path]::Combine($DefaultLogDir, 'prox_state.json')
 $UnityHubEditor = [IO.Path]::Combine($env:ProgramFiles, 'Unity', 'Hub', 'Editor')
 
 $script:Adb = $null
@@ -710,6 +713,8 @@ function Invoke-Doctor {
     $pw = [string]$sec['power']
     if ($pw -match 'Awake') { Add-Check 'ok' '电源' '屏幕唤醒（Awake）' }
     else { Add-Check 'info' '电源' ('{0}：没戴时会休眠，且 Horizon OS 会拦下 App 启动（Guardian 提示）。戴上头显，或调试时先 prox off' -f $pw.Trim()) }
+    $pxw = Get-ProxWarnText
+    if ($pxw) { Add-Check 'warn' '距离传感器' $pxw }
     $df = ([string]$sec['df']).Trim()
     if ($df) { Add-Check 'info' '存储' $df }
 
@@ -1242,6 +1247,42 @@ function Invoke-Stop {
     return 1
 }
 
+function Save-ProxState {
+    # 记下 prox off|on（接口约定 §5），UTF-8 无 BOM：后端 Python 用 json 读，BOM 会让它解析失败
+    param([string]$State)
+    try {
+        if (-not (Test-Path $DefaultLogDir)) { [void](New-Item -ItemType Directory -Force -Path $DefaultLogDir) }
+        $obj = [ordered]@{ state = $State; serial = [string]$script:Serial; ts_ms = (Get-NowMs) }
+        $json = $obj | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($ProxStateFile, $json, (New-Object Text.UTF8Encoding $false))
+        return $true
+    } catch {
+        Show-Msg ('写不进 {0}：{1}' -f $ProxStateFile, $_.Exception.Message) 'warn'
+        return $false
+    }
+}
+
+function Get-ProxState {
+    # 读 prox_state.json；没有或解析不了时返回 $null
+    if (-not (Test-Path $ProxStateFile)) { return $null }
+    try { return ([IO.File]::ReadAllText($ProxStateFile) | ConvertFrom-Json) } catch { return $null }
+}
+
+function Get-ProxWarnText {
+    # 记录为 off 时返回一行警告（doctor / status / watch / up 打印），否则返回空串
+    $p = Get-ProxState
+    if ($null -eq $p -or [string](Get-Prop $p 'state') -ne 'off') { return '' }
+    $extra = @()
+    $ts = Get-Prop $p 'ts_ms'
+    if ($null -ne $ts) {
+        try { $extra += ('{0} 由 prox off 记录' -f [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$ts).LocalDateTime.ToString('MM-dd HH:mm')) } catch { }
+    }
+    $sn = [string](Get-Prop $p 'serial')
+    if ($sn) { $extra += ('设备 {0}' -f $sn) }
+    $extra += '头显重启后传感器会自动恢复，这条记录可能已过时'
+    return ('距离传感器已停用：正式采集前 prox on（{0}）' -f ($extra -join '，'))
+}
+
 function Invoke-Prox {
     $a = $Arg.ToLower()
     $action = ''
@@ -1259,6 +1300,8 @@ function Invoke-Prox {
     $r = Invoke-Shell -Cmd "am broadcast -a $action" -TimeoutMs 15000
     if ($r.Text -match 'Broadcast completed') {
         Show-Msg $desc 'ok'
+        # 只在广播成功后记状态：开始前检查的 prox 项（警告）和 doctor / status / watch 的提示读它
+        if (Save-ProxState $a) { Show-Msg ('状态已记到 {0}' -f $ProxStateFile) 'dim' }
         return 0
     }
     Show-Msg ('广播失败：{0}' -f $r.Text) 'error'
@@ -1270,7 +1313,7 @@ function Write-ObjectLines {
     param($Obj, [string]$Indent = '  ')
     foreach ($p in $Obj.PSObject.Properties) {
         $v = $p.Value
-        if ($p.Name -eq 'cached_ids' -and $v -is [array]) { $v = ('[{0} 个]' -f $v.Count) }
+        if (($p.Name -eq 'cached_ids' -or $p.Name -eq 'cached_keys') -and $v -is [array]) { $v = ('[{0} 个]' -f $v.Count) }
         Write-Host ('{0}{1} = {2}' -f $Indent, $p.Name, (Format-Val $v))
     }
 }
@@ -1311,7 +1354,7 @@ function Invoke-Status {
             }
             Show-Msg ('  {0} {1} {2}' -f $tag, (Format-Label ([string](Get-Prop $c 'key')) 14), (Get-Prop $c 'msg')) $color
         }
-        foreach ($k in @('subject_sessions', 'planned_trials', 'min_trials', 'est_minutes')) {
+        foreach ($k in @('subject_sessions', 'planned_trials', 'min_trials', 'est_minutes', 'est_expected_minutes', 'est_upper_minutes')) {
             $v = Get-Prop $pf.data $k
             if ($null -ne $v) { Write-Host ('  {0} = {1}' -f $k, (Format-Val $v)) }
         }
@@ -1319,6 +1362,8 @@ function Invoke-Status {
         Show-Msg ('  ' + (Get-HttpFailText $pf '/api/stimlib/preflight')) 'error'
         $code = 1
     }
+    $pxw = Get-ProxWarnText
+    if ($pxw) { Write-Host ''; Show-Msg $pxw 'warn' }
 
     # 设备侧电量（App 没回报 battery 时也能看到；没有设备就跳过）
     if ($script:Adb) {
@@ -1366,6 +1411,11 @@ function Format-HeadsetLine {
     $tr = Get-Prop $D 'transport'; if ($tr) { $parts += $tr }
     $up = Get-Prop $D 'user_present'
     if ($null -ne $up) { if ($up) { $parts += '戴着' } else { $parts += '未戴' } }
+    # App 焦点（约定 1.5）：app_paused 优先；旧版 App 不报这两个字段，省略
+    $af = Get-Prop $D 'app_focus'
+    $apz = Get-Prop $D 'app_paused'
+    if ($apz -eq $true) { $parts += 'App挂起' }
+    elseif ($null -ne $af) { if ($af) { $parts += 'App前台' } else { $parts += 'App失焦' } }
     $b = Get-Prop $D 'battery'
     if ($null -ne $b -and [double]$b -ge 0) {
         $bs = Get-Prop $D 'battery_state'
@@ -1411,13 +1461,15 @@ function Invoke-Watch {
             Show-Msg ('日志文件写不进（{0}），只在屏幕上显示。' -f $_.Exception.Message) 'warn'
         }
     }
+    $pxw = Get-ProxWarnText
+    if ($pxw) { Write-WatchEvent $pxw }
     $t0 = Get-Date
     $prevDev = $null
     $prevPid = $null
     $prevOnline = $null
     $prevBe = $null
     $beGraceUntil = [datetime]::MinValue
-    $flags = @{}          # Update-WatchFlag 记的上一次值：ft_perm / ft_src / fea_ok / fea_hz / user_present / transport / battery_low
+    $flags = @{}          # Update-WatchFlag 记的上一次值：ft_perm / ft_src / fea_ok / fea_hz / user_present / app_focus / transport / battery_low
     $feaLowN = 0          # fea_hz 连续低于门槛的次数
     $batText = ''
     $batLow = $null
@@ -1487,6 +1539,17 @@ function Invoke-Watch {
                 }
             } else {
                 $hsText = Get-HttpFailText $h '后端'
+            }
+
+            # App 焦点（约定 1.5 app_focus / app_paused）：后端保留最后已知值，App 挂起后停报也照样判断
+            # （挂起时最后一次回报带 app_paused=true）；旧版 App 没有这两个字段，跳过
+            if ($beOk) {
+                $af = Get-Prop $D 'app_focus'
+                $apz = Get-Prop $D 'app_paused'
+                if ($null -ne $af -or $null -ne $apz) {
+                    $focused = ($af -ne $false) -and ($apz -ne $true)
+                    Update-WatchFlag $flags 'app_focus' $focused (-not $focused) 'App 失去焦点（app_focus=false / app_paused=true）：按了 Meta 键或系统菜单 / 弹窗挡住了 App，FEA 停止；后端会以 app_unfocused 自动暂停，让受试者再按一次 Meta 键回到 App' 'App 回到前台（app_focus=true）'
+                }
             }
 
             # 头显回报的质量字段（约定 1.5 / 开始前检查 2.3）：只在 App 在线时判断，旧版 App 没有的字段跳过
@@ -1719,9 +1782,9 @@ Quest Pro 设备脚本（接口约定 2026-11-22 第 5 节）
   grant                            pm grant FACE_TRACKING、EYE_TRACKING
   tunnel                           adb reverse tcp:$TunnelPort tcp:$TunnelPort，并从头显侧验证
   launch [-Usb|-Wifi|-Url <u>]     am start -S 启动 App 并传 backend_url；-Usb 先建隧道
-  watch [-Seconds n] [-LogFile f]  守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / FEA 异常 / 低电量记为带时间戳的事件
+  watch [-Seconds n] [-LogFile f]  守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / App 失焦 / FEA 异常 / 低电量记为带时间戳的事件
   logs [-Seconds n]                logcat，只看 Unity 与本包（含崩溃；先回放最近 2000 行）
-  prox off|on                      停用 / 恢复距离传感器
+  prox off|on                      停用 / 恢复距离传感器，状态记到 QuestProScene\Logs\prox_state.json（正式采集前要 prox on）
   status [-Subject id]             打印头显状态和开始前检查（preflight）
   stop                             停止 App
   up [-Seconds n] [-LogFile f] [-Force]

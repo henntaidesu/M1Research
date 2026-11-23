@@ -23,25 +23,41 @@
 // 不认识的 kind 直接报错（status.error），5 秒后重试仍会报同样的错。
 //
 // 阶段（后端决定，这里只照做）：
-//   fixation / recovery   灰色全景 + 中央注视点；fixation 时若 upcoming 是 scene 就提前实例化（不激活）
-//   stimulus              交给呈现器
+//   fixation / recovery   灰色全景 + 中央注视点；fixation 时若 upcoming 是 scene / skybox_video 就提前准备
+//                         （scene 实例化不激活；视频下载 + VideoPlayer.Prepare 不播放），upcoming 变了就丢掉重来
+//   stimulus              交给呈现器。加载期间保持注视点「+」（与图片线一致）；要现下载的立刻、
+//                         否则超过 1.5 秒才换成「加载中…」。视频的注视点留到第一帧真正出来再收
 //   rating                灰色全景 + 自评面板（RatingPanel；stimulus.rating = full SAM / quick 网格 / none 不显示）
 //                         提交成功后，在阶段变化之前忽略同一刺激（同 run.index）的 rating 阶段（C5：迟到的旧轮询
 //                         回包会让面板闪回）
 //   posed / posed_relax   表演校准：提示「请做出 X 的表情并保持」/「放松」
-//   break                 休息提示
+//   break                 休息提示 + 倒计时（phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数），
+//                         最后 10 秒提示戴好头显、注视前方；休息中被暂停（休息结束时的在线检查没过）提示等实验员
 //   done                  灰色全景 + 结束语
+// 正式实验（mode=sequence）被暂停时，正前方偏上显示一行小字「已暂停，请稍候」（不遮刺激画面、不挡自评面板）。
 //
-// 亮度匹配：注视 / 自评 / 恢复的灰屏亮度 = 即将呈现（或刚呈现）图片的平均亮度，避免刺激出现时的
-// 明暗突变引起眨眼、眯眼（Eyes_Closed / Lid_Tightener 会把它当成表情记下来）。视频 / 场景暂用 grayLevel。
+// 亮度匹配：注视 / 自评 / 恢复的灰屏亮度 = 即将呈现（或刚呈现）刺激的平均亮度，避免刺激出现时的
+// 明暗突变引起眨眼、眯眼（Eyes_Closed / Lid_Tightener 会把它当成表情记下来）。
+//   图片：本地缓存的图片解码后算（按 id@sha 缓存，原地重新生成后不会沿用旧值）；还没缓存时用后端给的 luma；
+//   视频：后端给的 luma（该对 still.jpg = 处理后视频第 0 帧，约定 §3）；没给时退回 grayLevel；
+//   场景 / 模仿：grayLevel。
 // 朝向：刺激呈现时把全景正中（或场景 / 屏幕的正前方）转到受试者当前的头部朝向，保证主要内容在正前方。
 //
 // 缓存：AssetCache（persistentDataPath/stimcache/<id>_<sha>.<ext>），按后端 prefetch 列表空闲时预下载；
-// 当前要呈现的刺激优先（会中止别的刺激的预缓存）。
+// 当前要呈现的刺激优先（会中止别的刺激的预缓存）；预缓存失败的按 10 / 30 / 60 秒退避，先下后面的。
 // 每秒回报一次 POST /api/stimlib/playback/status（字段见 ReportOnce / 约定 §1.5）。后端要等到这里回报
 // playing/shown 才开始给刺激阶段计时；onset_headset_ms 是受试者第一次看到刺激那一帧的头显时间，
 // 后端用 clock_offset_ms 换算成服务器时钟作为 onset（比「收到回报的时刻」少掉一段网络延迟）。
-// 打点事件（场景惊吓、片段播完、视频卡顿）由 EventReporter 每 0.5 秒批量 POST /api/stimlib/events。
+//   cached_ids / cached_keys：每次现算，只列 prefetch ∪ {stimulus, upcoming} 里**当前 sha 的文件确实在磁盘上**的
+//     （cached_keys 为 "<id>@<sha>"）；dl_id / dl_progress：正在下载的刺激与进度（-1 = 无 / 未知）；
+//     prefetch_error：最近一次预缓存失败 "download <id>: <原因>"，该 id 之后下载成功即清空。
+//   app_focus = !app_paused && Application.isFocused && OVRPlugin.hasInputFocus（编辑器恒为 true）；
+//     focus_lost_ms = 最近一次失焦的头显时间（聚焦时 null）；app_paused 只在 OnApplicationPause(true) 时尽力补发的
+//     那一次回报里为 true。受试者按 Meta 键打开系统菜单时 App 仍在跑（focusaware）但面部追踪停了，
+//     后端据 app_focus 自动暂停（app_unfocused），而不是 4 秒后笼统地报 fea_stalled。
+//   app_focus / app_paused / user_present 一变就立刻补发一次回报（每 0.2 秒最多一次；OVRManager 的
+//     InputFocusLost/Acquired、HMDMounted/Unmounted 事件也会触发；没有 OVRManager 实例时靠 Update 轮询）。
+// 打点事件（场景惊吓、片段播完、视频卡顿 / 循环 / 出错）由 EventReporter 每 0.5 秒批量 POST /api/stimlib/events。
 //
 // FEA（约定 §1.4）：**每帧**（Update）采一行，ValidExpressions 为 false 的帧不记。每行是 84 个元素的 JSON 数组：
 //   0 headset_ms | 1..70 f0..f69 | 71 conf_lower | 72 conf_upper | 73 ft_src（1 视觉 / 2 音频 / 0 未知）
@@ -57,6 +73,7 @@
 //   - 超时 = 8 秒 + 每 100 行 1 秒（封顶 30 秒）；后端 failover 切换时在途批次直接中止，下一秒走新地址重发。
 // 后端切换（BackendConfig failover）：旧地址上的在途 FEA 批次、状态回报、刺激下载会被中止并改走新地址；
 // 应用从暂停 / 失焦恢复时重开 failover 计时（OnApplicationPause / OnApplicationFocus → BackendConfig.NotifyResumed）。
+// 暂停（OnApplicationPause(true)，摘下头显休眠等）时当场尽力发一次 app_paused = true 的状态回报。
 // 时钟：每次轮询记往返时间，服务器在响应里带 server_ms；取最近 20 次中往返最短那次估计
 // 偏移 = server_ms − (发出+收到)/2，随 FEA 一起上传，后端据此把每帧换算到服务器时钟，
 // 与刺激事件对齐（头显系统时钟与服务器不同步，直接比会差几百毫秒到几秒）。
@@ -106,6 +123,8 @@ public class StimulusPlayer : MonoBehaviour
         public int version; public string mode; public string phase; public StimSpec stimulus; public bool paused;
         public SeekInfo seek; public bool waiting_headset; public string lang; public StimSpec[] prefetch; public RunInfo run;
         public long server_ms; public Cue cue; public RatingOpts rating_opts; public StimSpec upcoming;
+        public float phase_duration_s;    // 本阶段设定时长（秒）；null / 0 = 无固定时长
+        public float phase_elapsed_s;     // 本阶段已进行（秒，不含暂停）
     }
 
     // ── FEA 采集 ──
@@ -151,6 +170,16 @@ public class StimulusPlayer : MonoBehaviour
     private string _lastPollError = "";
     private string _phaseSeen = "";
     private int _versionSeen = -1;
+    private float _stAt = -1f;                        // 收到当前 _st 时的 realtimeSinceStartup（休息倒计时在两次轮询之间往下数）
+
+    // ── App 焦点 / 暂停 / 佩戴（约定 §1.5 app_focus / focus_lost_ms / app_paused）──
+    private bool _appPaused;                          // OnApplicationPause(true) 到 (false) 之间
+    private long _focusLostMs;                        // 最近一次失焦的头显时间；0 = 聚焦中
+    private bool _lastFocus = true;
+    private bool _lastUserPresent = true;
+    private bool _reportReq;                          // 状态变了，等下一个 0.2 秒窗口补发一次回报
+    private float _lastImmediateAt = -10f;
+    private const float ImmediateReportGap = 0.2f;
 
     private static long NowMs() => StimNet.NowMs();
 
@@ -190,9 +219,10 @@ public class StimulusPlayer : MonoBehaviour
     private long _onsetMs;               // 当前刺激的 onset（头显时钟），0 = 还没有
     private float _onsetAt = -1f;        // 同一时刻的 realtimeSinceStartup
     private bool _completeSent;
-    private IStimulusPresenter _pre;     // 注视阶段按 upcoming 提前准备好的 scene
-    private StimContext _preCtx;
-    private string _preId = "";
+
+    // 注视阶段按 upcoming 提前准备的 scene / skybox_video（Prepare 在跑或已跑完，还没 Begin）
+    private class PrepJob { public string id, key; public IStimulusPresenter p; public StimContext ctx; public bool done; }
+    private PrepJob _preJob;
 
     // ── UI ──
     private GameObject _fixRoot;
@@ -201,6 +231,9 @@ public class StimulusPlayer : MonoBehaviour
     private GameObject _idleRoot;
     private Text _idleTitle, _idleBody;
     private float _idleNextRefresh;
+    private GameObject _pauseRoot;       // 正式实验被暂停时的小字提示
+    private Text _pauseText;
+    private float _breakNextRefresh;
 
     private void Awake()
     {
@@ -208,7 +241,14 @@ public class StimulusPlayer : MonoBehaviour
         if (AppMode.CollectionOnly) SuspendLegacy();
         BackendConfig.Changed += OnBackendChanged;
         OVRPermissionsRequester.PermissionGranted += OnPermissionGranted;
+        // 焦点 / 佩戴变化：只置标志，Update 里按 0.2 秒间隔补发回报（Update 也会轮询，没有 OVRManager 实例时同样生效）
+        OVRManager.InputFocusLost += OnXrStateChanged;
+        OVRManager.InputFocusAcquired += OnXrStateChanged;
+        OVRManager.HMDMounted += OnXrStateChanged;
+        OVRManager.HMDUnmounted += OnXrStateChanged;
     }
+
+    private void OnXrStateChanged() => _reportReq = true;
 
     private void SuspendLegacy()
     {
@@ -221,8 +261,10 @@ public class StimulusPlayer : MonoBehaviour
     private void Start()
     {
         _cache = new AssetCache(Path.Combine(Application.persistentDataPath, "stimcache"));
-        _cache.OnError = e => _hsError = e;
+        _cache.OnError = (id, e) => { if (id == _curId) _hsError = e; };   // 注视阶段提前准备的失败不写进 status.error
+        _cache.InUse = CacheFileInUse;
         _events = new EventReporter();
+        _lastUserPresent = UserPresent;
         _gray = new Texture2D(4, 2, TextureFormat.RGB24, false);
         SetGrayLevel(grayLevel);
 
@@ -623,14 +665,78 @@ public class StimulusPlayer : MonoBehaviour
 
     // 应用从暂停（摘下头显休眠等）/ 失焦恢复：重开 failover 计时窗口。
     // realtimeSinceStartup 在暂停期间照样走，不重开的话恢复后第一轮轮询还没回来就会被判成「5 秒没有成功」。
+    // 进入暂停时当场尽力发一次 app_paused = true 的回报：协程要等恢复才会再跑，
+    // 但 StartCoroutine 会同步执行到第一个 yield，请求在那之前已经 SendWebRequest 发出去了。
     private void OnApplicationPause(bool paused)
     {
-        if (!paused) BackendConfig.NotifyResumed("应用从暂停恢复");
+        if (paused)
+        {
+            _appPaused = true;
+            PollFocus();
+            _reportReq = false;
+            _lastImmediateAt = Time.realtimeSinceStartup;
+            try
+            {
+                StartCoroutine(StimNet.Post("/api/stimlib/playback/status", BuildReport(), null, 3, abortOnFailover: true));
+            }
+            catch (System.Exception e) { Debug.LogWarning("[StimPlayer] 暂停时补发状态回报失败：" + e.Message); }
+        }
+        else
+        {
+            _appPaused = false;
+            _reportReq = true;
+            BackendConfig.NotifyResumed("应用从暂停恢复");
+        }
     }
 
     private void OnApplicationFocus(bool focus)
     {
+        _reportReq = true;
         if (focus) BackendConfig.NotifyResumed("应用重新获得焦点");
+    }
+
+    /// <summary>App 有焦点：没暂停、窗口有焦点、XR 输入焦点在本 App（系统菜单 / 系统弹窗会拿走）。编辑器恒为 true。</summary>
+    private bool AppFocused => Application.isEditor || (!_appPaused && Application.isFocused && OVRPlugin.hasInputFocus);
+
+    // 轮询焦点（Update 每帧 + 回报前）：变化时记 focus_lost_ms、写日志、请求补发回报。返回当前是否有焦点
+    private bool PollFocus()
+    {
+        bool f = AppFocused;
+        if (f == _lastFocus) return f;
+        _lastFocus = f;
+        if (f)
+        {
+            long dur = _focusLostMs > 0 ? NowMs() - _focusLostMs : 0;
+            _focusLostMs = 0;
+            Debug.Log($"[StimPlayer] App 重新获得焦点（失焦 {dur} ms）");
+        }
+        else
+        {
+            if (_focusLostMs == 0) _focusLostMs = NowMs();
+            Debug.Log($"[StimPlayer] App 失去焦点（isFocused={Application.isFocused} inputFocus={OVRPlugin.hasInputFocus} "
+                      + $"paused={_appPaused}）：面部追踪停止，后端会按 app_unfocused 自动暂停");
+        }
+        _reportReq = true;
+        return f;
+    }
+
+    // 焦点 / 佩戴变化 → 立刻补发一次状态回报（每 0.2 秒最多一次）
+    private void UpdateFocusReport()
+    {
+        PollFocus();
+        bool up = UserPresent;
+        if (up != _lastUserPresent)
+        {
+            _lastUserPresent = up;
+            _reportReq = true;
+            Debug.Log("[StimPlayer] " + (up ? "头显已戴上" : "头显已摘下"));
+        }
+        if (_reportReq && Time.realtimeSinceStartup - _lastImmediateAt >= ImmediateReportGap)
+        {
+            _reportReq = false;
+            _lastImmediateAt = Time.realtimeSinceStartup;
+            StartCoroutine(ReportOnce());
+        }
     }
 
     private bool EnsureRig()
@@ -688,6 +794,7 @@ public class StimulusPlayer : MonoBehaviour
     private void Apply(PbState st)
     {
         _st = st;
+        _stAt = Time.realtimeSinceStartup;
         if (!string.IsNullOrEmpty(st.lang)) _lang = st.lang;
         if (st.phase != "rating") _ratedKey = "";        // 阶段变了：不再拦同一刺激的 rating
 
@@ -732,6 +839,7 @@ public class StimulusPlayer : MonoBehaviour
                 break;
             case "done":
                 StopMedia();
+                DropPrepared();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
@@ -756,8 +864,7 @@ public class StimulusPlayer : MonoBehaviour
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, L("休息一下\n可以闭眼放松，稍后继续", "少し休憩しましょう\n目を閉じてリラックスしてください",
-                                     "Take a short break\nYou can close your eyes"));
+                ShowFixation(true, BreakText());   // 倒计时在 Update 里每 0.2 秒刷新
                 break;
             case "rest":                        // 整场开头的静息基线
                 StopMedia();
@@ -843,18 +950,30 @@ public class StimulusPlayer : MonoBehaviour
         _gray.Apply();
     }
 
-    // 图片的平均亮度，按刺激 id 缓存；非图片（视频 / 场景 / 模仿）或未缓存时返回 grayLevel
+    private static string StimKey(StimSpec s) => (s.id ?? "") + "@" + (s.sha ?? "");
+
+    // 刺激的平均亮度（注视灰屏用）：
+    //   图片：本地缓存的图片解码后算，按 id@sha 缓存（原地重新生成、sha 变了就重算）；还没缓存时用后端给的 luma；
+    //   视频：后端给的 luma（still.jpg = 处理后视频第 0 帧，约定 §3）；
+    //   其它 / 都没有：grayLevel
     private float LumaFor(StimSpec s)
     {
-        if (!Has(s) || s.ResolvedKind != StimSpec.KindImage || !s.HasMedia) return grayLevel;
-        if (_luma.TryGetValue(s.id, out float v)) return v;
+        if (!Has(s)) return grayLevel;
+        float given = s.luma > 0f ? Mathf.Clamp01(s.luma) : -1f;
+        if (s.ResolvedKind != StimSpec.KindImage || !s.HasMedia) return given > 0f ? given : grayLevel;
+        string key = StimKey(s);
+        if (_luma.TryGetValue(key, out float v)) return v;
         string path = _cache.PathFor(s);
-        if (!File.Exists(path)) return grayLevel;
+        if (!File.Exists(path)) return given > 0f ? given : grayLevel;
         var tex = new Texture2D(2, 2, TextureFormat.RGB24, true);
-        tex.LoadImage(File.ReadAllBytes(path));
+        if (!tex.LoadImage(File.ReadAllBytes(path)))
+        {
+            Destroy(tex);
+            return given > 0f ? given : grayLevel;
+        }
         v = SkyboxImagePresenter.MeanLuma(tex);
         Destroy(tex);
-        _luma[s.id] = v;
+        _luma[key] = v;
         return v;
     }
 
@@ -889,10 +1008,18 @@ public class StimulusPlayer : MonoBehaviour
 
     private void DropPrepared()
     {
-        _pre?.End();
-        _pre = null;
-        _preCtx = null;
-        _preId = "";
+        if (_preJob == null) return;
+        _preJob.p?.End();
+        _preJob = null;
+    }
+
+    // 缓存文件正被当前 / 提前准备的呈现器用着（AssetCache 清理旧 sha 文件时跳过）
+    private bool CacheFileInUse(string path)
+    {
+        string name = Path.GetFileName(path ?? "");
+        if (string.IsNullOrEmpty(name)) return false;
+        if (_curCtx != null && Path.GetFileName(_curCtx.CachePath) == name) return true;
+        return _preJob != null && _preJob.ctx != null && Path.GetFileName(_preJob.ctx.CachePath) == name;
     }
 
     // ── 呈现器 ──────────────────────────────────────────────────────
@@ -919,24 +1046,35 @@ public class StimulusPlayer : MonoBehaviour
             SetSkyFn = SetSky,
             FaceSubjectFn = FaceSubject,
             SetGrayLevelFn = SetGrayLevel,
-            SetLastLumaFn = (id, v) => { _lastLuma = v; if (v >= 0f) _luma[id] = v; },
+            SetLastLumaFn = (id, v) => { _lastLuma = v; if (v >= 0f) _luma[StimKey(s)] = v; },
             AckFn = OnAck,
             FailFn = (id, why) => Fail(why),
             EventFn = (id, k, d, ms) => _events.Add(id, k, d, ms),
             PlaceInFrontFn = PlaceInFront,
+            VisibleFn = () => ShowFixation(false, ""),
         };
     }
 
-    // 注视阶段：下一个是 scene 就先实例化好（不激活），刺激阶段开始时不卡帧
+    // 注视阶段：下一个是 scene 就先实例化好（不激活），是 skybox_video 就先下载 + VideoPlayer.Prepare（不播放），
+    // 刺激阶段直接 Begin：不卡帧、不闪「加载中…」，onset 前的空档与图片线一样短。
+    // upcoming 变了（跳过 / 重排）或不需要提前准备：丢掉已准备的（同一时刻最多一个视频解码器：上一个视频在 rating 时已结束）。
+    // 提前准备时还不是当前刺激，出的错不上报（ctx.Fail 被 IsCurrent 挡掉）；刺激阶段接过来时没准备好就按当前刺激重来一次。
     private void PrepareUpcoming(StimSpec up)
     {
-        if (!Has(up) || up.ResolvedKind != StimSpec.KindScene) return;
-        if (_preId == up.id) return;
+        string kind = Has(up) ? up.ResolvedKind : "";
+        if (kind != StimSpec.KindScene && kind != StimSpec.KindVideo) { DropPrepared(); return; }
+        string key = StimKey(up);
+        if (_preJob != null && _preJob.key == key) return;
         DropPrepared();
-        _preId = up.id;
-        _preCtx = NewContext(up);
-        _pre = new ScenePrefabPresenter();
-        StartCoroutine(_pre.Prepare(up, _preCtx));
+        var job = new PrepJob { id = up.id, key = key, ctx = NewContext(up), p = CreatePresenter(kind) };
+        _preJob = job;
+        StartCoroutine(RunPrepare(job, up));
+    }
+
+    private static IEnumerator RunPrepare(PrepJob job, StimSpec s)
+    {
+        yield return job.p.Prepare(s, job.ctx);
+        job.done = true;
     }
 
     private void OnAck(string stimId, string state, long onsetHeadsetMs)
@@ -961,19 +1099,39 @@ public class StimulusPlayer : MonoBehaviour
         _hsState = "loading";
         _hsError = "";
         SetSky(_gray);
-        ShowFixation(true, L("加载中…", "読み込み中…", "Loading…"));
+        // 加载期间保持注视点「+」（与图片线一致，不在 onset 前闪一段文字）；要现下载的立刻提示，否则超过 1.5 秒才提示
+        bool needDownload = s.HasMedia && !_cache.IsCached(s);
+        ShowFixation(true, needDownload ? LoadingText : "+");
+        if (!needDownload) StartCoroutine(LoadingHint(seq));
 
-        IStimulusPresenter p;
-        StimContext ctx;
-        if (_pre != null && _preId == s.id && _pre.IsReady)
+        IStimulusPresenter p = null;
+        StimContext ctx = null;
+        var job = _preJob;
+        if (job != null && job.id == s.id && job.key == StimKey(s))
         {
-            p = _pre; ctx = _preCtx;                     // 注视阶段已经准备好的 scene
-            _pre = null; _preCtx = null; _preId = "";
+            _preJob = null;                              // 注视阶段已开始准备的 scene / video：接过来
+            p = job.p; ctx = job.ctx;
             _cur = p; _curCtx = ctx;
+            if (!job.done)
+            {
+                _loading = true;                         // 还在准备（下载 / Prepare）：等它，期间出错按当前刺激上报
+                while (!job.done && seq == _loadSeq && _cur == p) yield return null;
+                if (seq == _loadSeq) _loading = false;
+            }
+            if (seq != _loadSeq || _cur != p) { p.End(); yield break; }   // 等的时候已经切走了
+            if (!p.IsReady)
+            {
+                if (_hsState == "error") yield break;    // 接过来之后才失败：已按当前刺激报错，5 秒后重试
+                Debug.Log($"[StimPlayer] {s.id} 注视阶段的提前准备没成功，按当前刺激重新准备");
+                p.End();
+                p = null;                                // 提前准备时出的错没上报：重来一次，这次照常上报
+                _cur = null; _curCtx = null;
+            }
         }
-        else
+        else DropPrepared();
+
+        if (p == null)
         {
-            DropPrepared();
             p = CreatePresenter(_curKind);
             if (p == null)
             {
@@ -995,12 +1153,27 @@ public class StimulusPlayer : MonoBehaviour
             yield break;
         }
 
-        ShowFixation(false, "");
+        // 视频：注视点留到第一帧真正出来（VideoCore.FirstFrame → ctx.Visible）再收，中间不留一段没有注视点的灰屏
+        if (_curKind != StimSpec.KindVideo) ShowFixation(false, "");
         _seekVer = _st != null && _st.seek != null ? _st.seek.ver : -1;
         p.SetPaused(_st != null && _st.paused);         // Begin 之前告诉它要不要先暂停
         p.Begin();
         _curBegun = true;
         Debug.Log($"[StimPlayer] 呈现 {s.id}（{_curKind}）");
+    }
+
+    private string LoadingText => L("加载中…", "読み込み中…", "Loading…");
+
+    // 本地已有文件的刺激：加载超过 1.5 秒还没开始呈现才把「+」换成「加载中…」
+    private IEnumerator LoadingHint(int seq)
+    {
+        float t0 = Time.realtimeSinceStartup;
+        while (Time.realtimeSinceStartup - t0 < 1.5f)
+        {
+            if (seq != _loadSeq || _curBegun || _hsState != "loading") yield break;
+            yield return null;
+        }
+        if (seq == _loadSeq && !_curBegun && _hsState == "loading") ShowFixation(true, LoadingText);
     }
 
     private void LateUpdate()
@@ -1066,20 +1239,66 @@ public class StimulusPlayer : MonoBehaviour
 
     private IEnumerator ReportOnce()
     {
+        // 状态是快照，被 failover 中止了下一秒就会发新的
+        yield return StimNet.Post("/api/stimlib/playback/status", BuildReport(), null, abortOnFailover: true);
+    }
+
+    // cached_ids / cached_keys（约定 §1）：每次现算。prefetch ∪ {stimulus, upcoming} 里有媒体文件的刺激，
+    // 当前 sha 的文件确实在磁盘上（存在且长度 > 0）才列；cached_keys 为 "<id>@<sha>"（sha 为空时 "<id>@"）。
+    // 还没收到过后端状态时两者都是 []。
+    private void CollectCached(List<string> ids, List<string> keys)
+    {
+        var st = _st;
+        if (st == null || _cache == null) return;
+        var seen = new HashSet<string>();
+        if (st.prefetch != null) foreach (var s in st.prefetch) AddCached(s, seen, ids, keys);
+        AddCached(st.stimulus, seen, ids, keys);
+        AddCached(st.upcoming, seen, ids, keys);
+    }
+
+    private void AddCached(StimSpec s, HashSet<string> seen, List<string> ids, List<string> keys)
+    {
+        if (!Has(s) || !s.HasMedia) return;
+        string key = StimKey(s);
+        if (!seen.Add(key) || !_cache.IsCached(s)) return;
+        keys.Add(key);
+        if (!ids.Contains(s.id)) ids.Add(s.id);
+    }
+
+    private static void AppendStrArray(StringBuilder sb, List<string> items)
+    {
+        sb.Append('[');
+        for (int i = 0; i < items.Count; i++)
+        {
+            if (i > 0) sb.Append(',');
+            sb.Append('"').Append(StimNet.Esc(items[i])).Append('"');
+        }
+        sb.Append(']');
+    }
+
+    private string BuildReport()
+    {
+        bool focused = PollFocus();
         float pos = _cur != null ? _cur.Position : 0f;
-        var sb = new StringBuilder(512);
+        var sb = new StringBuilder(768);
         sb.Append("{\"stimulus_id\":\"").Append(StimNet.Esc(_curId)).Append("\",\"state\":\"").Append(StimNet.Esc(_hsState))
           .Append("\",\"kind\":\"").Append(StimNet.Esc(_curKind))
           .Append("\",\"position_s\":").Append(Fin(pos).ToString(Inv))
           .Append(",\"onset_headset_ms\":").Append(_onsetMs > 0 ? _onsetMs.ToString(Inv) : "null")
           .Append(",\"error\":\"").Append(StimNet.Esc(_hsError))
           .Append("\",\"fea_ok\":").Append(B(Time.realtimeSinceStartup - _feaLastValidAt < 2f))
-          .Append(",\"clock_offset_ms\":").Append(_clockKnown ? _clockOffset.ToString(Inv) : "null")
-          .Append(",\"cached_ids\":[");
-        bool first = true;
-        if (_cache != null)
-            foreach (var id in _cache.CachedIds) { if (!first) sb.Append(','); sb.Append('"').Append(StimNet.Esc(id)).Append('"'); first = false; }
-        sb.Append(']');
+          .Append(",\"clock_offset_ms\":").Append(_clockKnown ? _clockOffset.ToString(Inv) : "null");
+        var ids = new List<string>();
+        var keys = new List<string>();
+        CollectCached(ids, keys);
+        sb.Append(",\"cached_ids\":");
+        AppendStrArray(sb, ids);
+        sb.Append(",\"cached_keys\":");
+        AppendStrArray(sb, keys);
+        float prog = _cache != null ? _cache.Progress : -1f;
+        sb.Append(",\"dl_id\":\"").Append(StimNet.Esc(_cache != null ? _cache.CurrentId : "")).Append('"')
+          .Append(",\"dl_progress\":").Append((prog >= 0f ? prog : -1f).ToString("0.###", Inv))
+          .Append(",\"prefetch_error\":\"").Append(StimNet.Esc(_cache != null ? _cache.PrefetchError : "")).Append('"');
         // ── 约定 §1.5 新增字段 ──
         float batt = SystemInfo.batteryLevel;
         sb.Append(",\"app_version\":\"").Append(StimNet.Esc(Application.version)).Append('"')
@@ -1096,14 +1315,17 @@ public class StimulusPlayer : MonoBehaviour
           .Append(",\"battery\":").Append((batt >= 0f && !float.IsNaN(batt) ? batt : -1f).ToString("0.##", Inv))
           .Append(",\"battery_state\":\"").Append(SystemInfo.batteryStatus.ToString()).Append('"')
           .Append(",\"user_present\":").Append(B(UserPresent))
+          // C1：App 焦点（受试者按 Meta 键 / 系统弹窗 → false，后端按 app_unfocused 自动暂停）
+          .Append(",\"app_focus\":").Append(B(focused))
+          .Append(",\"focus_lost_ms\":").Append(_focusLostMs > 0 ? _focusLostMs.ToString(Inv) : "null")
+          .Append(",\"app_paused\":").Append(B(_appPaused))
           .Append(",\"phase_seen\":\"").Append(StimNet.Esc(_phaseSeen)).Append('"')
           .Append(",\"version_seen\":").Append(_versionSeen)
           // 约定之外的附加字段（只增不改）：手柄是否连着（C14）、设备型号（X10）
           .Append(",\"controller\":").Append(B(RatingPanel.ControllerConnected))
           .Append(",\"device\":\"").Append(StimNet.Esc(SystemInfo.deviceModel)).Append('"');
         sb.Append('}');
-        // 状态是快照，被 failover 中止了下一秒就会发新的
-        yield return StimNet.Post("/api/stimlib/playback/status", sb.ToString(), null, abortOnFailover: true);
+        return sb.ToString();
     }
 
     private string L(string zh, string ja, string en) => StimText.L(_lang, zh, ja, en);
@@ -1125,6 +1347,91 @@ public class StimulusPlayer : MonoBehaviour
         _rating.OnSubmitted = OnRatingSubmitted;
 
         BuildIdleCard();
+        BuildPauseNote();
+    }
+
+    // 暂停提示：正前方 1.8 m、偏上 0.42 m 的一行小字（0.8 m 宽），在注视点（±0.15 m）和自评面板（上沿约 +0.33 m @ 2 m）
+    // 之上，不挡刺激画面中央，也不挡面板的射线（文字不接收射线）
+    private void BuildPauseNote()
+    {
+        _pauseRoot = new GameObject("StimPlayerPausedNote");
+        var c = _pauseRoot.AddComponent<Canvas>();
+        c.renderMode = RenderMode.WorldSpace;
+        c.worldCamera = _eyeCamera;
+        var r = _pauseRoot.GetComponent<RectTransform>();
+        r.sizeDelta = new Vector2(1000, 150);
+        _pauseRoot.transform.localScale = Vector3.one * (0.8f / 1000f);
+
+        var bg = new GameObject("Bg");
+        bg.transform.SetParent(r, false);
+        var bgr = bg.AddComponent<RectTransform>();
+        bgr.anchorMin = Vector2.zero; bgr.anchorMax = Vector2.one; bgr.offsetMin = bgr.offsetMax = Vector2.zero;
+        var bgi = bg.AddComponent<Image>();
+        ModernUI.Round(bgi, 30f);
+        bgi.color = new Color(0.06f, 0.07f, 0.09f, 0.8f);
+        bgi.raycastTarget = false;
+
+        _pauseText = StimUi.MakeText(r, "", 58, Vector2.zero, new Vector2(960, 140), Color.white);
+        _pauseRoot.SetActive(false);
+    }
+
+    // 正式实验（sequence）被暂停时显示「已暂停，请稍候」；休息（自己有提示）/ 结束 / 空闲时不显示。不隐藏刺激画面
+    private void UpdatePauseNote()
+    {
+        if (_pauseRoot == null || _rig == null) return;
+        var st = _st;
+        bool show = _active && st != null && st.paused && st.mode == "sequence"
+                    && st.phase != "break" && st.phase != "done" && st.phase != "idle";
+        if (!show)
+        {
+            if (_pauseRoot.activeSelf) _pauseRoot.SetActive(false);
+            return;
+        }
+        if (!_pauseRoot.activeSelf)
+        {
+            _pauseText.text = L("已暂停，请稍候", "一時停止中です。お待ちください", "Paused, please wait");
+            PlaceInFront(_pauseRoot, 1.8f, 0.42f);
+            _pauseRoot.SetActive(true);
+            return;
+        }
+        // 转头太多就重新摆到正前方
+        Transform eye = _rig.centerEyeAnchor;
+        if (eye != null)
+        {
+            Vector3 fwd = eye.forward; fwd.y = 0f;
+            if (fwd.sqrMagnitude > 1e-4f && Vector3.Angle(fwd.normalized, _pauseRoot.transform.forward) > 45f)
+                PlaceInFront(_pauseRoot, 1.8f, 0.42f);
+        }
+    }
+
+    // 休息阶段的提示：倒计时（phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数）、
+    // 最后 10 秒提示戴好头显；休息中被暂停（休息结束时的在线检查没过 / 实验员暂停）提示等实验员继续
+    private string BreakText()
+    {
+        var st = _st;
+        if (st != null && st.paused)
+            return L("请戴好头显，等待实验员继续", "ヘッドセットを装着して、実験者の再開をお待ちください",
+                     "Please put the headset on and wait for the experimenter");
+        if (st == null || st.phase_duration_s <= 0f)
+            return L("休息一下\n可以闭眼放松，稍后继续", "少し休憩しましょう\n目を閉じてリラックスしてください",
+                     "Take a short break\nYou can close your eyes");
+        float since = _stAt >= 0f ? Time.realtimeSinceStartup - _stAt : 0f;
+        float rem = st.phase_duration_s - st.phase_elapsed_s - since;
+        if (rem <= 10f)
+            return L("即将继续，请戴好头显、注视前方", "まもなく再開します。ヘッドセットを装着して正面を見てください",
+                     "Resuming soon. Put the headset on and look straight ahead");
+        int sec = Mathf.CeilToInt(rem);
+        string mmss = (sec / 60).ToString(Inv) + ":" + (sec % 60).ToString("00", Inv);
+        return L($"休息一下  剩余 {mmss}\n可以闭眼放松", $"休憩中  残り {mmss}\n目を閉じてリラックスしてください",
+                 $"Take a short break  {mmss} left\nYou can close your eyes");
+    }
+
+    private void UpdateBreakText()
+    {
+        if (!_active || _st == null || _st.phase != "break" || _fixRoot == null || !_fixRoot.activeSelf) return;
+        if (Time.realtimeSinceStartup < _breakNextRefresh) return;
+        _breakNextRefresh = Time.realtimeSinceStartup + 0.2f;
+        ShowFixation(true, BreakText());
     }
 
     // 空闲状态卡（约定 §1.6）：mode=idle 或连不上后端时显示在正前方，实验开始后隐藏
@@ -1258,13 +1565,20 @@ public class StimulusPlayer : MonoBehaviour
             EnsureRig();
         }
         UpdateIdleCard();
+        UpdateFocusReport();
+        UpdateBreakText();
+        UpdatePauseNote();
     }
 
     private void OnDestroy()
     {
         BackendConfig.Changed -= OnBackendChanged;
         OVRPermissionsRequester.PermissionGranted -= OnPermissionGranted;
+        OVRManager.InputFocusLost -= OnXrStateChanged;
+        OVRManager.InputFocusAcquired -= OnXrStateChanged;
+        OVRManager.HMDMounted -= OnXrStateChanged;
+        OVRManager.HMDUnmounted -= OnXrStateChanged;
         _cur?.End();
-        _pre?.End();
+        _preJob?.p?.End();
     }
 }

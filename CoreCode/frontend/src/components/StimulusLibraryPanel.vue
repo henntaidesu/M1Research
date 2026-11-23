@@ -39,7 +39,10 @@
                     <div class="muted small">{{ condLabel(s.condition) }}</div></td>
                   <td class="prompt-cell">{{ s.prompt }}</td>
                   <td>
-                    <img v-if="s.selected" :src="s.selected.urls.thumb" class="mini-thumb" @click="panoSrc = s.selected.urls.still" />
+                    <template v-if="s.selected">
+                      <img :src="selUrl(s, 'thumb')" class="mini-thumb" @click="panoSrc = selUrl(s, 'still')" />
+                      <div v-if="s.selected.has_video || s.selected.urls.video" class="muted small">▶ {{ T.hasVideo }}</div>
+                    </template>
                     <span v-else class="muted small">{{ T.noneSelected }}（{{ s.n_candidates }} {{ T.candidates }}）</span>
                   </td>
                   <td class="nowrap">
@@ -143,28 +146,70 @@
             </div>
           </details>
           <div class="row">
-            <button class="btn-primary" :disabled="gen.running || !gp.scene_ids.length" @click="startGen">{{ T.start }}</button>
+            <button class="btn-primary" :disabled="gen.running || !gp.scene_ids.length || genBlocked" @click="startGen">{{ T.start }}</button>
             <button class="btn-ghost" :disabled="!gen.running" @click="stopGen">{{ T.stop }}</button>
             <span class="muted">{{ T.total }} {{ gp.scene_ids.length * gp.per_scene }} · {{ T.estimate }} {{ fmtSec(gp.scene_ids.length * gp.per_scene * (gp.video.enabled ? 240 : 75)) }}</span>
           </div>
+          <p v-if="genBlocked" class="warn small">⚠ {{ T.genDuringRun }}</p>
           <p v-if="genErr" class="status-msg msg-error">{{ genErr }}</p>
-        </section>
-        <section v-if="gen.total" class="sec">
-          <div class="row">
-            <span>{{ T.done }} {{ gen.done }}/{{ gen.total }}</span>
-            <span v-if="gen.failed" class="bad">{{ T.failed }} {{ gen.failed }}</span>
-            <span v-if="gen.avg_pair_s" class="muted">{{ T.perItem }} {{ fmtSec(gen.avg_pair_s) }}</span>
-            <span v-if="gen.running && gen.eta_s" class="muted">{{ T.eta }} {{ fmtSec(gen.eta_s) }}</span>
-          </div>
-          <div class="progress-bar"><div class="progress-fill" :style="{ width: genPct + '%' }"></div></div>
-          <p v-if="gen.current" class="muted">#{{ gen.current.index }} {{ gen.current.scene }} · {{ T.stepNames[gen.current.step] || gen.current.step }}</p>
-          <div class="log"><div v-for="l in [...gen.log].reverse()" :key="l.ts + l.msg">{{ fmtTime(l.ts) }} {{ l.msg }}</div></div>
         </section>
       </template>
 
-      <!-- ═════════ ③ 选图 ═════════ -->
+      <!-- ═════════ ③ 选图：为已选图生成视频 ═════════ -->
       <template v-if="tab === 'pick'">
         <p class="hint">{{ T.pickIntro }}</p>
+        <section class="sec">
+          <div class="sec-title">{{ T.vidTitle }}</div>
+          <p class="hint">{{ T.vidIntro }}</p>
+          <div class="row">
+            <button class="btn-primary" :disabled="!vidApi || vidBusy || gen.running || !vidBatch.n || genBlocked"
+                    :title="vidApi ? (genBlocked ? T.genDuringRun : '') : T.vidNeedBackend" @click="genVideoSelected">{{ T.vidAllSelected }}</button>
+            <button class="btn-ghost" :disabled="!gen.running" @click="stopGen">{{ T.stop }}</button>
+            <label class="check"><input v-model="vidOnlyMissing" type="checkbox" /> {{ T.vidOnlyMissing }}</label>
+            <span v-if="vidBatch.n" class="muted">{{ T.vidBatchInfo.replace('{n}', vidBatch.n).replace('{old}', vidBatch.existing) }}
+              · {{ T.estimate }} {{ fmtSec(vidBatch.n * vidPerItem) }}</span>
+            <span v-else class="muted small">{{ vidBatch.selected ? T.vidNoneMissing : T.vidNoneSelected }}</span>
+          </div>
+          <p v-if="!vidApi" class="status-msg msg-error">{{ T.vidNeedBackend }}</p>
+          <p v-else-if="genBlocked" class="warn small">⚠ {{ T.genDuringRun }}</p>
+          <p v-else-if="gen.running" class="muted small">{{ T.vidBusyHint }}</p>
+          <p class="hint">{{ T.vrIntro }}</p>
+          <details class="fold">
+            <summary>{{ T.vidParams }}</summary>
+            <p class="hint">{{ T.vidParamsHint }}</p>
+            <div class="grid4">
+              <label class="field"><span class="field-label">{{ T.duration }}</span>
+                <input v-model="vo.duration_s" type="number" min="2" max="180" class="ctrl-num" :placeholder="T.backendDefault" /></label>
+              <label class="field"><span class="field-label">{{ T.videoSteps }}</span>
+                <input v-model="vo.steps" type="number" min="4" max="60" class="ctrl-num" :placeholder="T.backendDefault" /></label>
+              <label class="field"><span class="field-label">{{ T.frames }}</span>
+                <input v-model="vo.frames" type="number" min="17" max="241" step="4" class="ctrl-num" :placeholder="T.backendDefault" /></label>
+            </div>
+          </details>
+          <p v-if="vidErr" class="status-msg msg-error">{{ vidErr }}</p>
+        </section>
+      </template>
+
+      <!-- ═════════ ②③ 共用：生成进度（出图批次 / 视频批次）═════════ -->
+      <section v-if="(tab === 'gen' || tab === 'pick') && gen.total" class="sec">
+        <div class="row">
+          <span class="tag">{{ genMode === 'video' ? T.vidModeTag : T.panoModeTag }}</span>
+          <span>{{ T.done }} {{ gen.done }}/{{ gen.total }}</span>
+          <span v-if="gen.failed" class="bad">{{ T.failed }} {{ gen.failed }}</span>
+          <span v-if="gen.skipped" class="warn">{{ T.skippedN }} {{ gen.skipped }}</span>
+          <span v-if="gen.avg_pair_s" class="muted">{{ genMode === 'video' ? T.perVideo : T.perItem }} {{ fmtSec(gen.avg_pair_s) }}</span>
+          <span v-if="gen.running && gen.eta_s" class="muted">{{ T.eta }} {{ fmtSec(gen.eta_s) }}</span>
+          <span v-if="!gen.running" class="muted small">{{ T.genIdle }}</span>
+        </div>
+        <div class="progress-bar"><div class="progress-fill" :style="{ width: genPct + '%' }"></div></div>
+        <p v-if="gen.current" class="muted">#{{ gen.current.index }} {{ genCurName }}
+          <span v-if="gen.current.pair_id" class="mono">{{ gen.current.pair_id }}</span>
+          · <b>{{ T.stepNames[gen.current.step] || gen.current.step }}</b></p>
+        <div class="log"><div v-for="l in [...gen.log].reverse()" :key="l.ts + l.msg">{{ fmtTime(l.ts) }} {{ l.msg }}</div></div>
+      </section>
+
+      <!-- ═════════ ③ 选图 ═════════ -->
+      <template v-if="tab === 'pick'">
         <div class="row">
           <label class="check"><input v-model="pickOnlyOpen" type="checkbox" /> {{ T.onlyUnselected }}</label>
           <button class="icon-btn" @click="refreshAll">↻</button>
@@ -179,14 +224,41 @@
           <div class="lib-grid">
             <div v-for="m in itemsByScene[s.id] || []" :key="m.pair_id" class="card"
                  :class="{ chosen: s.selected_pair === m.pair_id, rejected: m.qc === 'reject' }">
-              <img v-if="m.urls.thumb" :src="m.urls.thumb" class="thumb" @click="panoSrc = m.urls.still" />
+              <div class="thumb-wrap">
+                <!-- 正在给这一对重新生成视频时不播旧视频：开着的连接会挡住新文件替换（Windows） -->
+                <video v-if="inlineVid === m.pair_id && hasVideo(m) && !isGenCur(m)" :src="pairUrl(m, 'video')" :poster="pairUrl(m, 'thumb')"
+                       class="thumb" autoplay loop muted playsinline @click="videoSrc = pairUrl(m, 'video')"></video>
+                <img v-else-if="m.urls.thumb" :src="pairUrl(m, 'thumb')" class="thumb" @click="panoSrc = pairUrl(m, 'still')" />
+                <button v-if="hasVideo(m) && !isGenCur(m)" class="thumb-play" :title="T.vidPreview"
+                        @click="inlineVid = inlineVid === m.pair_id ? null : m.pair_id">{{ inlineVid === m.pair_id ? '■' : '▶' }}</button>
+              </div>
               <div class="card-body">
                 <div class="row tight">
                   <button class="mini accent" :disabled="m.qc === 'reject'" @click="choose(s, m)">
                     {{ s.selected_pair === m.pair_id ? '✓ ' + T.chosen : T.choose }}</button>
-                  <button class="mini" @click="panoSrc = m.urls.still">360°</button>
-                  <button v-if="m.urls.video" class="mini" @click="videoSrc = m.urls.video">{{ T.video }}</button>
+                  <button class="mini" @click="panoSrc = pairUrl(m, 'still')">360°</button>
+                  <button v-if="hasVideo(m)" class="mini" :disabled="isGenCur(m)" @click="videoSrc = pairUrl(m, 'video')">{{ T.video }}</button>
                   <button class="mini" @click="show(m.pair_id + ':image')">{{ T.toHeadset }}</button>
+                </div>
+                <div class="row tight">
+                  <span v-if="isGenCur(m)" class="tag warn">{{ T.vidGenerating }} · {{ T.stepNames[gen.current.step] || gen.current.step }}</span>
+                  <span v-else-if="hasVideo(m)" class="tag" :title="videoTitle(m)">▶ {{ T.hasVideo }}</span>
+                  <span v-else class="muted small">{{ T.noVideo }}</span>
+                  <template v-if="hasVideo(m) && !isGenCur(m)">
+                    <span v-for="(b, bi) in vidBadges(m)" :key="bi" class="tag" :class="b.cls" :title="b.title || ''">{{ b.text }}</span>
+                  </template>
+                  <button class="mini" :class="{ accent: !hasVideo(m) }"
+                          :disabled="!vidApi || vidBusy || gen.running || m.qc === 'reject' || !m.urls.pano || genBlocked"
+                          :title="!vidApi ? T.vidNeedBackend : genBlocked ? T.genDuringRun : gen.running ? T.vidBusyHint : m.qc === 'reject' ? T.vidRejectHint : ''"
+                          @click="genVideoOne(s, m)">{{ hasVideo(m) ? T.vidRedo : T.vidMake }}</button>
+                </div>
+                <!-- 视频线逐个复核（video_review，只对当前 sha.video 有效）：「视频剔除」只影响视频线，「剔除」整对两条线都不能用 -->
+                <div v-if="hasVideo(m) && !isGenCur(m)" class="row tight">
+                  <button class="mini" :class="{ 'q-ok on': reviewOf(m) === 'ok' }" :disabled="vrBusy === m.pair_id || m.qc === 'reject'"
+                          :title="T.vrOkHint" @click="videoReview(m, reviewOf(m) === 'ok' ? '' : 'ok')">{{ T.vrOk }}</button>
+                  <button class="mini" :class="{ 'q-reject on': reviewOf(m) === 'reject' }" :disabled="vrBusy === m.pair_id || m.qc === 'reject'"
+                          :title="T.vrRejectHint" @click="videoReview(m, reviewOf(m) === 'reject' ? '' : 'reject')">{{ T.vrReject }}</button>
+                  <span v-if="m.video_review?.note && reviewOf(m) !== 'stale'" class="muted small" :title="m.video_review.note">「{{ m.video_review.note }}」</span>
                 </div>
                 <div class="row tight">
                   <button class="mini" :class="{ 'q-reject on': m.qc === 'reject' }"
@@ -270,11 +342,14 @@
               <input v-model.number="pf.break_every" type="number" min="0" class="ctrl-num" /></label>
             <label class="field"><span class="field-label">{{ T.breakS }}</span>
               <input v-model.number="pf.break_s" type="number" min="0" class="ctrl-num" /></label>
+            <label class="field"><span class="field-label" :title="T.restAfterBreakHint">{{ T.restAfterBreak }}</span>
+              <input v-model.number="pf.rest_after_break_s" type="number" min="0" max="600" class="ctrl-num" :title="T.restAfterBreakHint" /></label>
             <label class="field"><span class="field-label">{{ T.longRecovery }}</span>
               <input v-model.number="pf.long_recovery_arousal" type="number" min="0" max="9" class="ctrl-num" /></label>
             <label class="field"><span class="field-label">{{ T.minCov }}</span>
               <input v-model.number="pf.min_fea_coverage" type="number" min="0" max="1" step="0.05" class="ctrl-num" /></label>
           </div>
+          <p v-if="pf.line === 'video' && !Number(pf.break_every)" class="warn small">⚠ {{ T.breakRecommend }}</p>
           <div class="row">
             <label><input v-model="pf.require_label7" type="checkbox" /> {{ T.requireLabel7 }}</label>
             <label><input v-model="pf.ask_intensity" type="checkbox" /> {{ T.askIntensity }}</label>
@@ -284,22 +359,55 @@
             <span class="step">{{ T.phases.rest }} {{ pf.rest_s }}s</span> →
             <template v-if="pf.posed_reps"><span class="step">{{ T.phases.posed }} {{ pf.posed_reps }}×7</span> →</template>
             <span class="step loop">[ {{ T.phases.fixation }} {{ pf.fixation_s }}s → {{ T.phases.stimulus }} {{ pf.stimulus_s }}s →
-              {{ T.phases.rating }} → {{ T.phases.recovery }} {{ pf.recovery_s }}s ] × {{ pf.scene_ids.length + pf.extra_ids.length }}</span> →
+              {{ T.phases.rating }} → {{ T.phases.recovery }} {{ pf.recovery_s }}s ] × {{ pf.scene_ids.length + pf.extra_ids.length }}</span>
+            <template v-if="Number(pf.break_every)">（{{ T.breakEveryShort.replace('{n}', pf.break_every).replace('{s}', pf.break_s)
+              }}<template v-if="Number(pf.rest_after_break_s)"> + {{ T.phases.rest }} {{ pf.rest_after_break_s }}s</template>）</template> →
             <span class="step">{{ T.phases.done }}</span>
           </div>
           <div class="row">
             <button class="btn-primary" @click="saveProto">{{ T.save }}</button>
             <span v-if="protoSaved" class="good">✓ {{ T.saved }}</span>
+            <span v-if="protoUnsaved" class="warn small">⚠ {{ T.protoUnsaved }}</span>
           </div>
           <p v-if="protoErr" class="status-msg msg-error">{{ protoErr }}</p>
         </section>
+        <!-- 视频线：各场景已选那一对的视频状态（漂移质检 / 配对 / 时长 / 逐个复核），与后端 resolve 的视频门槛同一口径 -->
+        <section v-if="pf.line === 'video'" class="sec">
+          <div class="sec-title">{{ T.vidSelTitle }}</div>
+          <p class="hint">{{ T.vidSelHint }}</p>
+          <table class="tbl">
+            <thead><tr><th>{{ T.scene }}</th><th>{{ T.condition }}</th><th>{{ T.vidSelPair }}</th><th>{{ T.vidSelState }}</th></tr></thead>
+            <tbody>
+              <tr v-for="r in vidSelRows" :key="r.s.id">
+                <td class="nowrap">{{ T.scenePrefix }}{{ r.s.no }} {{ r.s.name }}</td>
+                <td>{{ r.s.condition }}</td>
+                <td class="mono">{{ r.m?.pair_id || r.s.selected_pair || '–' }}</td>
+                <td><div class="row tight">
+                  <span v-if="!r.s.selected_pair" class="tag bad-tag">{{ T.noneSelected }}</span>
+                  <span v-else-if="r.m?.qc === 'reject'" class="tag bad-tag">{{ T.pairRejected }}</span>
+                  <span v-else-if="!hasVideo(r.m)" class="tag bad-tag">{{ T.noVideo }}</span>
+                  <span v-if="r.m && isGenCur(r.m)" class="tag warn">{{ T.vidGenerating }}</span>
+                  <template v-else-if="r.m && hasVideo(r.m)">
+                    <span v-for="(b, bi) in vidBadges(r.m)" :key="bi" class="tag" :class="b.cls" :title="b.title || ''">{{ b.text }}</span>
+                  </template>
+                </div></td>
+              </tr>
+            </tbody>
+          </table>
+        </section>
         <section class="sec">
-          <div class="sec-title">{{ T.check }}</div>
+          <div class="row">
+            <div class="sec-title">{{ T.check }}</div>
+            <span class="tag big-tag" :class="protoLine === 'video' ? 'line-video' : ''">{{ lineLabel(protoLine) }}</span>
+            <span class="muted small">{{ T.checkSaved }}</span>
+            <button class="icon-btn" @click="loadProto">↻</button>
+          </div>
           <template v-if="proto.problems?.length">
             <p v-for="(p, i) in proto.problems" :key="i" class="bad">✗ {{ p }}</p>
           </template>
-          <p v-else class="good">✓ {{ T.ready }}：{{ proto.n_trials }} {{ T.trials }} · {{ T.estimate }} {{ fmtSec(proto.estimate_s || 0) }}</p>
+          <p v-else class="good">✓ {{ T.ready }}：{{ proto.n_trials }} {{ T.trials }} · <span :title="estPartsTitle">{{ protoEstText }}</span></p>
           <p v-for="(w, i) in proto.warnings || []" :key="'w' + i" class="warn">⚠ {{ w }}</p>
+          <p class="muted small">{{ T.estSetupNote }}</p>
         </section>
       </template>
 
@@ -311,7 +419,7 @@
             <div class="sec-title">{{ T.checklist }}</div>
             <span v-if="pre.legacy" class="muted small">{{ T.pfLegacy }}</span>
             <span v-else-if="pre.err" class="bad small">{{ pre.err }}</span>
-            <button class="icon-btn" :disabled="pb.mode === 'sequence'" @click="loadPreflight">↻</button>
+            <button class="icon-btn" :disabled="pb.mode === 'sequence'" @click="loadPreflight(); loadProto()">↻</button>
           </div>
           <div class="kv-row">
             <span><b>{{ T.hsApp }}</b> {{ hs.app_version || '–' }}<span v-if="hs.instance_id" class="mono"> #{{ hs.instance_id }}</span></span>
@@ -319,6 +427,7 @@
             <span><b>{{ T.hsTransport }}</b> {{ transportText }}</span>
             <span><b>{{ T.hsBattery }}</b> <span :class="batteryLow ? 'bad' : ''">{{ batteryText }}</span></span>
             <span><b>{{ T.hsWorn }}</b> <span :class="wornClass">{{ wornText }}</span></span>
+            <span><b>{{ T.hsFocus }}</b> <span :class="focusClass" :title="T.hsFocusHint">{{ focusText }}</span></span>
             <span><b>{{ T.hsFtSrc }}</b> <span :class="hs.ft_src && hs.ft_src !== 'visual' ? 'bad' : ''">{{ hs.ft_src ? (T.ftSrc[hs.ft_src] || hs.ft_src) : '–' }}</span></span>
             <span><b>{{ T.hsPerm }}</b> {{ T.permFace }} {{ boolMark(hs.ft_perm) }} · {{ T.permEye }} {{ boolMark(hs.et_perm) }}</span>
             <span><b>{{ T.hsDisplay }}</b> {{ hs.display_hz ? `${hs.display_hz} Hz` : '–' }}</span>
@@ -336,16 +445,27 @@
               <span v-if="c.scoped" class="muted small">（{{ T.pfScopedNote }}）</span>
             </li>
           </ul>
+          <div v-if="pb.mode !== 'sequence' && startMode === 'protocol'" class="row">
+            <span class="tag big-tag" :class="protoLine === 'video' ? 'line-video' : ''">{{ lineLabel(protoLine) }}</span>
+            <span class="muted small">{{ T.runPlanSummary.replace('{n}', protoSceneCount).replace('{order}', orderLabel(protoRaw?.order)) }}</span>
+          </div>
           <p v-if="pb.mode !== 'sequence' && startMode === 'protocol' && (pre.planned_trials != null || pre.est_minutes != null)" class="muted small">
             <template v-if="pre.planned_trials != null">{{ T.pfPlanned.replace('{n}', pre.planned_trials).replace('{min}', pre.min_trials ?? '–') }}</template>
-            <template v-if="pre.est_minutes != null"> · {{ T.pfEst.replace('{m}', fmt(pre.est_minutes, 1)) }}</template>
+            <template v-if="preEstText"> · {{ preEstText }}</template>
+            <span class="muted small">（{{ T.estSetupNote }}）</span>
           </p>
+          <template v-if="pb.mode !== 'sequence' && startMode === 'protocol'">
+            <p v-for="(w, i) in runWarnings" :key="'rw' + i" class="warn small">⚠ {{ w }}</p>
+          </template>
           <div class="row">
             <button class="mini" :disabled="busy || pb.mode === 'sequence'" @click="prefetchForStart">
               {{ startMode === 'resume' ? T.prefetchResume : T.prefetch }}</button>
             <span class="muted small">{{ T.ckCache }} {{ hs.cached_count || 0 }}/{{ hs.prefetch_count || 0 }}</span>
+            <span v-if="hs.dl_id" class="muted small">↓ <span class="mono">{{ hs.dl_id }}</span> {{ dlPctText }}</span>
             <label class="check"><input v-model="hsViewOn" type="checkbox" /> {{ T.hsViewToggle }}</label>
           </div>
+          <p v-if="hs.prefetch_error" class="bad small">{{ T.prefetchErr }}{{ hs.prefetch_error }}</p>
+          <p v-if="pb.mode !== 'sequence' && gen.running" class="warn small">⚠ {{ T.genRunningPrefetch }}</p>
           <div v-if="hsViewOn" class="hs-view">
             <video ref="hsVideo" autoplay muted playsinline class="video"></video>
             <span v-if="hsViewState !== 'live'" class="muted small">{{ T.hsViewStates[hsViewState] || hsViewState }}</span>
@@ -356,6 +476,7 @@
         <section class="sec">
           <div v-if="resumeTarget" class="banner info">
             <span>{{ T.resumeBanner }} <b class="mono">{{ resumeTarget.subject_id }} / {{ resumeTarget.session_id }}</b></span>
+            <span v-if="resumeTarget.line" class="tag" :class="resumeTarget.line === 'video' ? 'line-video' : ''">{{ lineLabel(resumeTarget.line) }}</span>
             <button class="mini" :disabled="busy" @click="resumeTarget = null">{{ T.cancel }}</button>
           </div>
           <div class="grid4">
@@ -415,7 +536,7 @@
           <div class="row">
             <button class="btn-primary big" :disabled="startDisabled" @click="startRun">
               {{ resumeTarget ? T.resumeStart : T.startRun }}</button>
-            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="cmd(pb.paused ? 'resume' : 'pause')">
+            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="pb.paused ? doResume() : cmd('pause')">
               {{ pb.paused ? T.resume : T.pause }}</button>
             <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="run(api.seqSkip)">{{ T.skip }}</button>
             <button class="btn-ghost danger" :disabled="busy || pb.mode === 'idle'" @click="stopRun">{{ T.stopRun }}</button>
@@ -431,17 +552,24 @@
           <div v-if="pb.auto_pause_reason && pb.mode === 'sequence'" class="banner alert">
             <span><b>⚠ {{ T.autoPauseTitle }}</b>：{{ T.autoPauseReasons[pb.auto_pause_reason] || pb.auto_pause_reason }}</span>
             <span class="small">{{ T.autoPauseHint }}</span>
-            <button class="btn-primary" :disabled="busy" @click="cmd('resume')">{{ T.resume }}</button>
+            <button class="btn-primary" :disabled="busy" @click="doResume()">{{ T.resume }}</button>
+            <template v-if="resumeRefused">
+              <span class="small">✗ {{ T.resumeRefused }}{{ resumeRefused.msg }}</span>
+              <button class="btn-ghost danger" :disabled="busy" @click="forceResume">{{ T.forceResume }}</button>
+            </template>
           </div>
           <div v-if="pb.write_warning" class="banner warnb">⚠ {{ T.writeWarning }}：{{ pb.write_warning }}</div>
           <div v-if="lastRunRow && pb.mode !== 'sequence'" class="banner info">
             <span>{{ T.lastRunDone }} <b class="mono">{{ lastRunRow.subject_id }} / {{ lastRunRow.session_id }}</b></span>
             <span v-if="lastRunRow.qc">{{ T.usable }} <b>{{ lastRunRow.qc.usable_trials }}</b>/{{ lastRunRow.qc.n_trials }}
-              · {{ qualityDist(lastRunRow) }}<template v-if="lastRunRow.qc.n_auto_pause"> · ⏸×{{ lastRunRow.qc.n_auto_pause }}</template></span>
+              · {{ qualityDist(lastRunRow) }}<template v-if="lastRunRow.qc.n_auto_pause"> · ⏸×{{ lastRunRow.qc.n_auto_pause }}</template>
+              <template v-if="lastRunRow.qc.n_focus_lost"> · {{ T.focusLostShort }}×{{ lastRunRow.qc.n_focus_lost }}</template>
+              <template v-if="lastRunRow.qc.n_posed"> · <span :class="posedClass(lastRunRow.qc)">{{ posedText(lastRunRow.qc) }}</span></template></span>
             <button class="mini" @click="openSession(lastRunRow, true)">{{ T.lastRunReview }}</button>
           </div>
           <div class="row">
             <span class="tag big-tag">{{ T.phases[pb.phase] || pb.phase }}</span>
+            <span class="tag" :class="runLine === 'video' ? 'line-video' : ''">{{ runLineText }}</span>
             <span v-if="pb.stimulus">{{ curScene }}</span>
             <span class="muted">{{ pb.run.subject_id }} · {{ T.trial }} {{ pb.run.index }}/{{ pb.run.total }}</span>
             <span v-if="pb.run.pilot" class="tag warn">pilot</span>
@@ -449,9 +577,10 @@
             <span v-if="pb.recording" class="tag rec">● REC</span>
           </div>
           <div class="kv-row">
-            <span><b>{{ T.elapsed }}</b> {{ fmtClock(runElapsed) }} / {{ fmtClock(runEst) }}</span>
+            <span :title="runEstTitle"><b>{{ T.elapsed }}</b> {{ fmtClock(runElapsed) }} / {{ fmtClock(runEst) }}</span>
             <span><b>FEA</b> <span :class="feaOk ? 'good' : 'bad'">{{ feaText }}</span><span v-if="feaDetail" class="muted small">（{{ feaDetail }}）</span></span>
             <span><b>{{ T.hsWorn }}</b> <span :class="wornClass">{{ wornText }}</span></span>
+            <span><b>{{ T.hsFocus }}</b> <span :class="focusClass" :title="T.hsFocusHint">{{ focusText }}</span></span>
             <span><b>{{ T.hsTransport }}</b> {{ transportText }}</span>
             <span><b>{{ T.hsBattery }}</b> <span :class="batteryLow ? 'bad' : ''">{{ batteryText }}</span></span>
             <span><b>{{ T.backlog }}</b> <span :class="hs.backlog > 300 ? 'warn' : ''">{{ hs.backlog ?? '–' }}</span></span>
@@ -536,9 +665,11 @@
                   </div></td>
                 <td :class="sessStatusClass(s)">{{ T.sessStatus[sessStatusKey(s)] || sessStatusKey(s) }}</td>
                 <td class="nowrap"><template v-if="s.qc"><b>{{ s.qc.usable_trials ?? '–' }}</b>/{{ s.qc.n_trials ?? s.n_trials }}
-                  <div class="muted small">{{ T.rated }} {{ s.qc.n_rated ?? s.n_rated }}</div></template>
+                  <div class="muted small">{{ T.rated }} {{ s.qc.n_rated ?? s.n_rated }}</div>
+                  <div v-if="s.qc.n_posed" class="small" :class="posedClass(s.qc)" :title="T.posedHint">{{ posedText(s.qc) }}</div></template>
                   <template v-else>–<div class="muted small">{{ T.rated }} {{ s.n_rated }}/{{ s.n_trials }}</div></template></td>
-                <td class="small">{{ qualityDist(s) || '–' }}<span v-if="s.qc?.n_auto_pause" class="warn small"> · ⏸×{{ s.qc.n_auto_pause }}</span></td>
+                <td class="small">{{ qualityDist(s) || '–' }}<span v-if="s.qc?.n_auto_pause" class="warn small"> · ⏸×{{ s.qc.n_auto_pause }}</span>
+                  <span v-if="s.qc?.n_focus_lost" class="warn small" :title="T.focusLostHint"> · {{ T.focusLostShort }}×{{ s.qc.n_focus_lost }}</span></td>
                 <td class="small nowrap">{{ sessRate(s) != null ? `${fmt(sessRate(s), 1)} Hz` : '–' }}
                   <div class="muted small">{{ s.fea_rows ?? 0 }} {{ T.rows }}</div></td>
                 <td class="mono" :class="protoFp(s) && protoFp(s) !== latestFp ? 'warn' : ''">{{ protoFp(s) || '–' }}</td>
@@ -607,6 +738,27 @@
                 </tr>
               </tbody>
             </table>
+
+            <!-- 表演段（posed.csv；后端逐行附 usable / drop_reason，规则同 capture_io.posed_usable） -->
+            <details v-if="detailPosed.length" class="fold" :open="detailPosed.some((p) => posedOk(p) === false)">
+              <summary>{{ T.posedTable }}<template v-if="detailQc?.n_posed"> · {{ posedVal(detailQc) }}</template></summary>
+              <table class="tbl">
+                <thead><tr><th>#</th><th>{{ T.emotion }}</th><th>rep</th><th>{{ T.posedDur }}</th><th>{{ T.coverage }}</th>
+                  <th>{{ T.posedPause }}</th><th>{{ T.usableCol }}</th><th>{{ T.dropReason }}</th></tr></thead>
+                <tbody>
+                  <tr v-for="(p, i) in detailPosed" :key="i" :class="{ excluded: posedOk(p) === false }">
+                    <td>{{ i + 1 }}</td>
+                    <td>{{ T.emo7[p.emotion] || p.emotion }}</td>
+                    <td>{{ p.rep }}</td>
+                    <td>{{ posedDur(p) }}</td>
+                    <td>{{ pct(numOrNull(p.fea_cov)) }}</td>
+                    <td :class="posedPauseText(p) ? 'warn' : ''">{{ posedPauseText(p) }}</td>
+                    <td :class="posedOk(p) == null ? 'muted' : posedOk(p) ? 'good' : 'bad'">{{ posedOk(p) == null ? '–' : posedOk(p) ? '✓' : '✗' }}</td>
+                    <td class="small">{{ p.drop_reason ? (T.posedDrop[p.drop_reason] || p.drop_reason) : '' }}</td>
+                  </tr>
+                </tbody>
+              </table>
+            </details>
           </div>
         </section>
 
@@ -678,7 +830,9 @@
             <button class="mini" :disabled="busy || pb.mode === 'sequence' || !cmpIds.length" @click="prefetchForStart">
               {{ T.prefetchCmp.replace('{n}', cmpIds.length) }}</button>
             <span class="muted small">{{ T.ckCache }} {{ cmpCachedN }}/{{ cmpIds.length }}</span>
+            <span v-if="hs.dl_id" class="muted small">↓ <span class="mono">{{ hs.dl_id }}</span> {{ dlPctText }}</span>
           </div>
+          <p v-if="hs.prefetch_error" class="bad small">{{ T.prefetchErr }}{{ hs.prefetch_error }}</p>
           <template v-if="pb.mode !== 'sequence'">
             <p v-for="c in pfChecks.filter((x) => !x.ok)" :key="c.key" :class="pfClass(c)" class="small">
               {{ pfMark(c) }} {{ pfLabel(c) }}<span v-if="c.msg" class="muted small"> {{ c.msg }}</span></p>
@@ -771,13 +925,14 @@ watch(tab, (t) => {
   if (t === 'proto' || t === 'run') loadProto()
   if (t === 'pick' || t === 'scenes') refreshAll()
   if (t === 'run') { loadSessions(); loadScenes() }   // 选图可能在 ③ 改过：开始前要和最近一场比较
-  if (t === 'cmp') loadItems()                         // 对比列表由图片库各对算出（预缓存 / 缓存检查用）
+  if (t === 'cmp' || t === 'proto') loadItems()        // 对比列表 / ④ 视频线状态表由图片库各对算出
   if (t === 'run' || t === 'cmp') loadPreflight()
   if (t !== 'run') hsViewOn.value = false        // 离开 ⑤ 就停掉头显视角（否则头显一直在编码）
   if (t === 'cmp') resumeTarget.value = null      // 对比评定不是续跑
 })
 
-const options = reactive({ conditions: [] })
+// videoMode：后端 gen_defaults.video 里有 loop_mode = 支持 POST /generate {mode: 'video'}（见 vidApi）
+const options = reactive({ conditions: [], videoMode: false })
 const condLabel = (key) => options.conditions.find((c) => c.key === key)?.[lang.value] ?? key
 
 const fmt = (v, d = 3) => (v == null ? '–' : Number(v).toFixed(d))
@@ -841,9 +996,18 @@ async function addTemplate() {
 // ── ② 生成 ──
 const gp = reactive({ scene_ids: [], per_scene: 3, seed: -1, pano: { steps: 20 },
   video: { enabled: false, steps: 20, frames: 121 }, output: { width: 2048, duration_s: 30 } })
-const gen = reactive({ running: false, total: 0, done: 0, failed: 0, current: null, log: [], avg_pair_s: null, eta_s: null })
+// mode: null 直到后端状态里带回 mode —— 旧后端的 /generate/status 没有 mode 键（见 vidApi）
+const gen = reactive({ running: false, mode: null, total: 0, done: 0, failed: 0, current: null, log: [], avg_pair_s: null, eta_s: null })
 const genErr = ref('')
-const genPct = computed(() => (gen.total ? Math.round(((gen.done + gen.failed) / gen.total) * 100) : 0))
+const genPct = computed(() => (gen.total
+  ? Math.min(100, Math.round(((gen.done + gen.failed + (Number(gen.skipped) || 0)) / gen.total) * 100)) : 0))
+// 本次（或上一次）任务的类型：'video' = 为已有图片对生成视频；其他（缺省 'pair'）= 出新全景
+const genMode = computed(() => gen.params?.mode || gen.mode || 'pair')
+const genCurName = computed(() => {
+  const c = gen.current
+  if (!c) return ''
+  return c.scene || (c.scene_id ? sceneName(c.scene_id) : '')
+})
 async function loadGen() {
   try {
     const s = await api.genStatus()
@@ -886,10 +1050,165 @@ async function removePair(m) {
 const panoSrc = ref(null)
 const videoSrc = ref(null)
 
+// ── ③ 为已有图片对生成视频（POST /generate {mode: 'video'}，同一个生成线程，进度看 gen）──
+// 重新生成后 still/thumb/video 文件名不变、内容变了：URL 带上内容哈希，避免浏览器拿旧缓存
+const itemById = computed(() => Object.fromEntries(items.value.map((m) => [m.pair_id, m])))
+const withV = (url, v) => (url && v ? `${url}${url.includes('?') ? '&' : '?'}v=${String(v).slice(0, 12)}` : url || '')
+const SHA_OF = { thumb: 'still', still: 'still', video: 'video' }        // thumb 总是随 still 一起重写
+const pairUrl = (m, k) => withV(m?.urls?.[k], m?.sha?.[SHA_OF[k]])
+function selUrl(s, k) {
+  const m = itemById.value[s.selected?.pair_id]
+  return m ? pairUrl(m, k) : s.selected?.urls?.[k] || ''
+}
+const hasVideo = (m) => !!m?.urls?.video
+const isGenCur = (m) => gen.running && gen.current?.pair_id === m.pair_id
+const inlineVid = ref(null)           // 卡片上内联预览的那一对（同时只播一个）
+const VIDEO_EST_S = 360               // 没有视频批次的实测均值时，每个视频按约 6 分钟估
+// 每个视频的估计耗时：上一次 / 当前就是视频批次且有实测均值时用它
+const vidPerItem = computed(() => (genMode.value === 'video' && Number(gen.avg_pair_s) > 0 ? Number(gen.avg_pair_s) : VIDEO_EST_S))
+const vidBusy = ref(false)
+const vidErr = ref('')
+const vidOnlyMissing = ref(false)
+// 可选参数覆盖：留空 = 后端默认（后端的视频管线参数是调过的，不要默认覆盖）
+const vo = reactive({ duration_s: '', steps: '', frames: '' })
+function videoOverrides() {
+  const n = (v) => numOrNull(v)
+  const video = {}
+  const output = {}
+  if (n(vo.steps) != null) video.steps = n(vo.steps)
+  if (n(vo.frames) != null) video.frames = n(vo.frames)
+  if (n(vo.duration_s) != null) output.duration_s = n(vo.duration_s)
+  return { ...(Object.keys(video).length ? { video } : {}), ...(Object.keys(output).length ? { output } : {}) }
+}
+function videoTitle(m) {
+  const vi = m.video_info || {}
+  const vp = m.video_params || {}
+  const parts = []
+  if (vp.pipeline) parts.push(`pipeline ${vp.pipeline}`)
+  if (vp.seed != null) parts.push(`seed ${vp.seed}`)
+  if (vi.width && vi.height) parts.push(`${vi.width}×${vi.height}`)
+  if (vi.fps) parts.push(`${vi.fps} fps`)
+  if (vi.duration_s) parts.push(`${vi.duration_s}s`)
+  if (vp.created_ms || vp.generated_ms) parts.push(fmtTime(vp.created_ms || vp.generated_ms))
+  return parts.join(' · ')
+}
+// ── 视频线质检与逐个复核（接口约定 2.11）──
+// video_review 只在 review.sha == meta.sha.video 时有效：重新生成视频后旧的复核自动「已过期」
+function reviewOf(m) {
+  const r = m?.video_review
+  if (!r || !r.verdict) return ''
+  if (typeof m.video_review_valid === 'boolean') return m.video_review_valid ? r.verdict : 'stale'   // 后端判定优先
+  const cur = m?.sha?.video || ''
+  return cur && r.sha === cur ? r.verdict : 'stale'
+}
+// 一对视频的状态标签：结构漂移质检（video_qc）、图 / 视频配对（matched）、时长（video_info）、逐个复核。
+// 与后端 resolve() 的视频线门槛同一口径：没有 video_qc（旧管线）、matched 不是 true、漂移未过且没有有效的「视频可用」
+// 都会让视频线流程报 problems
+function vidBadges(m) {
+  const t = T.value
+  const out = []
+  if (!m || !hasVideo(m)) return out
+  const q = m.video_qc && typeof m.video_qc === 'object' ? m.video_qc : null
+  const pass = m.video_qc_pass ?? q?.pass
+  const mean = m.video_qc_mean ?? q?.qc_mean
+  if (pass == null && !q) {
+    out.push({ text: t.vqcNone, cls: 'warn', title: t.vqcNoneHint })
+  } else {
+    const n = Array.isArray(q?.attempts) ? q.attempts.length : null
+    const title = t.vqcHint.replace('{mean}', fmt(mean, 2)).replace('{max}', fmt(q?.qc_max, 2))
+      .replace('{t}', q?.threshold ?? '–').replace('{n}', n ?? '–')
+    if (pass) out.push({ text: t.vqcOk.replace('{v}', fmt(mean, 2)), cls: 'good-tag', title })
+    else out.push({ text: t.vqcFail.replace('{v}', fmt(mean, 1)).replace('{t}', q?.threshold ?? '–').replace('{n}', n ?? '–'), cls: 'warn', title })
+  }
+  if (m.matched !== true) out.push({ text: t.unmatched, cls: 'warn', title: t.unmatchedHint })
+  const vi = m.video_info || {}
+  const d = Number(vi.duration_s)
+  if (Number.isFinite(d) && d > 0) {
+    const short = d + 0.05 < Number(pf.stimulus_s || 0) && !vi.whole_periods
+    out.push({ text: `${fmt(d, 1)}s`, cls: short ? 'warn' : '', title: short ? t.vidShortHint : t.vidDurHint })
+  }
+  const rv = reviewOf(m)
+  if (rv === 'ok') out.push({ text: `✓ ${t.vrStateOk}`, cls: 'good-tag', title: m.video_review?.note || '' })
+  else if (rv === 'reject') out.push({ text: `✗ ${t.vrStateReject}`, cls: 'bad-tag', title: m.video_review?.note || '' })
+  else if (rv === 'stale') out.push({ text: t.vrStale, cls: 'warn', title: t.vrStaleHint })
+  else out.push({ text: t.vrNone, cls: 'muted-tag', title: t.vrNoneHint })
+  return out
+}
+const vrBusy = ref('')
+async function videoReview(m, verdict) {
+  const t = T.value
+  let note = ''
+  const pass = m.video_qc_pass ?? m.video_qc?.pass
+  if (verdict === 'reject' || (verdict === 'ok' && pass === false)) {
+    const ask = verdict === 'reject' ? t.vrRejectPrompt : t.vrOverridePrompt
+    const r = window.prompt(ask, '')
+    if (r === null) return
+    note = r.trim()
+  }
+  vrBusy.value = m.pair_id
+  try {
+    const upd = await api.setVideoReview(m.pair_id, verdict, note)
+    if (upd && upd.pair_id === m.pair_id) items.value = items.value.map((x) => (x.pair_id === upd.pair_id ? { ...x, ...upd } : x))
+    else await loadItems()
+    if (tab.value === 'proto') loadProto()
+  } catch (e) {
+    alert(e.status === 404 || e.status === 405 ? t.vrNeedBackend : e.message)
+  } finally { vrBusy.value = '' }
+}
+
+// 「为所有已选图生成视频」的目标：各场景的已选图（剔除的由后端跳过，这里不计入）
+const vidBatch = computed(() => {
+  const rows = scenes.value.filter((s) => s.selected_pair)
+    .map((s) => ({ s, m: itemById.value[s.selected_pair] || null }))
+  const has = (r) => hasVideo(r.m) || !!r.s.selected?.has_video
+  const ok = rows.filter((r) => r.m?.qc !== 'reject')
+  const target = vidOnlyMissing.value ? ok.filter((r) => !has(r)) : ok
+  return { target, n: target.length, existing: target.filter(has).length, rejected: rows.length - ok.length, selected: rows.length }
+})
+// 后端是否支持「为已有图生成视频」。旧后端不认识 mode / pair_ids / selected，会把请求当成普通出图：
+// 场景为空 = 全部场景 × 每场景 3 张新全景，且不出视频。两个标志任一存在才算新后端：
+// /generate/status 带 mode 键，或 /options 的 gen_defaults.video 带 loop_mode。
+const vidApi = computed(() => gen.mode != null || options.videoMode)
+async function startVideo(target) {
+  vidBusy.value = true
+  vidErr.value = ''
+  try {
+    // 发之前再现查一次（页面可能开着时后端换回了旧版本）；没有 mode 键就绝不发
+    const s = await api.genStatus()
+    if (!s || !('mode' in s)) throw new Error(T.value.vidNeedBackend)
+    if (s.running) throw new Error(T.value.vidBusyHint)
+    Object.assign(gen, await api.genVideo(target, videoOverrides()))
+    inlineVid.value = null
+    videoSrc.value = null           // 关掉播放器：开着的旧 video.mp4 会挡住替换（Windows）
+  } catch (e) { vidErr.value = e.message; throw e } finally { vidBusy.value = false }
+}
+async function genVideoOne(s, m) {
+  if (vidBusy.value || gen.running || !vidApi.value) return
+  const t = T.value
+  const name = `${t.scenePrefix}${s.no} ${s.name} · ${m.pair_id}`
+  let msg = (hasVideo(m) ? t.vidRedoConfirm : t.vidOneConfirm).replace('{name}', name).replace('{per}', fmtSec(vidPerItem.value))
+  if (s.selected_pair === m.pair_id) msg += '\n\n' + t.vidUsedWarn
+  if (!window.confirm(msg)) return
+  try { await startVideo({ pair_ids: [m.pair_id] }) } catch (e) { alert(e.message) }
+}
+async function genVideoSelected() {
+  if (vidBusy.value || gen.running || !vidApi.value) return
+  const b = vidBatch.value
+  if (!b.n) return
+  const t = T.value
+  let msg = t.vidAllConfirm.replace('{n}', b.n).replace('{old}', b.existing)
+    .replace('{per}', fmtSec(vidPerItem.value)).replace('{total}', fmtSec(b.n * vidPerItem.value))
+  if (b.rejected) msg += '\n' + t.vidRejectedNote.replace('{n}', b.rejected)
+  msg += '\n\n' + t.vidUsedWarn
+  if (!window.confirm(msg)) return
+  // 显式列出场景，确认框里的数目就是实际要跑的数目
+  try { await startVideo({ selected: true, scene_ids: b.target.map((r) => r.s.id) }) } catch { /* vidErr 已显示 */ }
+}
+
 // ── ④ 实验流程 ──
 const pf = reactive({ scene_ids: [], order: 'random', line: 'image', rest_s: 60, fixation_s: 5, stimulus_s: 30,
   rating_timeout_s: 0, recovery_s: 10, posed_reps: 2, posed_hold_s: 4, posed_relax_s: 3, break_every: 0, break_s: 120,
-  long_recovery_arousal: 7, recovery_long_s: 30, require_label7: true, ask_intensity: true, min_fea_coverage: 0.8,
+  rest_after_break_s: 0, long_recovery_arousal: 7, recovery_long_s: 30, require_label7: true, ask_intensity: true, min_fea_coverage: 0.8,
   requeue_bad: true, max_attempts: 2, extra_ids: [], templates: {} })
 const catalog = ref([])
 async function loadCatalog() {
@@ -902,12 +1221,58 @@ async function patchCat(c, body) {
     await loadProto()
   } catch (e) { protoErr.value = e.message }
 }
-const proto = reactive({ problems: [], warnings: [], n_trials: 0, estimate_s: 0 })
+const proto = reactive({ problems: [], warnings: [], n_trials: 0, estimate_s: 0, estimate: null })
 const protoRaw = ref(null)          // 后端当前保存的流程（protocol.get()，与 meta.protocol 同源；pf 里可能有未保存的改动）
 const protoErr = ref('')
 const protoSaved = ref(false)
-// warnings：protocol.resolve() 的非阻断提示（如计划试次数 < MIN_TRIALS）；旧后端没有该字段
-const protoInfo = (r) => ({ problems: r.problems || [], warnings: r.warnings || [], n_trials: r.n_trials, estimate_s: r.estimate_s })
+// warnings：protocol.resolve() 的非阻断提示（如计划试次数 < MIN_TRIALS、视频线复核 / 时长）；旧后端没有该字段。
+// estimate：protocol.estimate_range() = {nominal_s, expected_s, upper_s, parts{…}}；旧后端没有，只有名义值 estimate_s
+const protoInfo = (r) => ({ problems: r.problems || [], warnings: r.warnings || [], n_trials: r.n_trials, estimate_s: r.estimate_s,
+  estimate: r.estimate && typeof r.estimate === 'object' ? r.estimate : null })
+const LINE_KEYS = ['image', 'video']
+const lineLabel = (l) => (l === 'video' ? T.value.lineVideo : T.value.lineImage)
+const orderLabel = (o) => (o === 'fixed' ? T.value.orderFixed : T.value.orderRandom)
+// 开始时实际用的是后端保存的流程（protoRaw），不是 pf 里没保存的改动
+const protoLine = computed(() => (LINE_KEYS.includes(protoRaw.value?.line) ? protoRaw.value.line : 'image'))
+const protoSceneCount = computed(() => {
+  const ids = protoRaw.value?.scene_ids
+  return Array.isArray(ids) && ids.length ? ids.length : scenes.value.length
+})
+// ④ 有没有未保存的改动（只比后端保存里有的键；scene_ids 为空 = 全部场景）
+const protoUnsaved = computed(() => {
+  const raw = protoRaw.value
+  if (!raw || typeof raw !== 'object') return false
+  const allIds = scenes.value.map((s) => s.id)
+  const norm = (k, v) => (k === 'scene_ids' && Array.isArray(v) && !v.length ? allIds : v)
+  return Object.keys(raw).some((k) => k in pf && canon(norm(k, pf[k])) !== canon(norm(k, raw[k])))
+})
+// ④ 视频线：各场景已选那一对的视频状态
+const vidSelRows = computed(() => {
+  const ids = pf.scene_ids.length ? pf.scene_ids : scenes.value.map((s) => s.id)
+  return ids.map((id) => scenes.value.find((s) => s.id === id)).filter(Boolean)
+    .map((s) => ({ s, m: itemById.value[s.selected_pair] || null }))
+})
+// 时长区间（分钟）：'预计 {n}–{u} 分钟（通常约 {e}）'；旧后端只有名义值
+const minutes = (s) => (Number.isFinite(Number(s)) ? Math.round(Number(s) / 60) : null)
+function estRangeText(nominalS, expectedS, upperS) {
+  const t = T.value
+  const n = minutes(nominalS)
+  const e = minutes(expectedS)
+  const u = minutes(upperS)
+  if (n != null && u != null && e != null) return t.estRange.replace('{n}', n).replace('{u}', u).replace('{e}', e)
+  return n != null ? `${t.estimate} ${fmtSec(Number(nominalS))}` : ''
+}
+const protoEstText = computed(() => {
+  const e = proto.estimate
+  return e ? estRangeText(e.nominal_s, e.expected_s, e.upper_s) : `${T.value.estimate} ${fmtSec(proto.estimate_s || 0)}`
+})
+const estPartsTitle = computed(() => {
+  const parts = proto.estimate?.parts
+  if (!parts || typeof parts !== 'object') return ''
+  const names = T.value.estParts || {}
+  return Object.entries(parts).filter(([, v]) => Number(v) > 0)
+    .map(([k, v]) => `${names[k] || k}: ${fmtSec(Number(v))}`).join('\n')
+})
 async function loadProto() {
   try {
     const r = await api.getProtocol()
@@ -934,6 +1299,8 @@ const pb = reactive({ mode: 'idle', phase: 'idle', stimulus: null, paused: false
   phase_duration_s: null, phase_elapsed_s: 0, waiting_headset: false, recording: false,
   auto_pause_reason: '', write_warning: '' })
 const hs = reactive({ presence: null, fea_hz: 0, clock_offset_ms: null, cached_count: 0, prefetch_count: 0, error: '', age_s: null })
+// 实验进行中不能生成：后端 POST /generate 在 sequence 期间返回 409（生成会替换刺激文件），页面上先禁用
+const genBlocked = computed(() => pb.mode === 'sequence')
 const busy = ref(false)
 const runErr = ref('')
 const subjectId = ref('')
@@ -1013,6 +1380,18 @@ const batteryLow = computed(() => {
 })
 const wornText = computed(() => (hs.user_present === true ? T.value.worn : hs.user_present === false ? T.value.notWorn : '–'))
 const wornClass = computed(() => (hs.user_present === true ? 'good' : hs.user_present === false ? 'bad' : ''))
+// App 焦点（接口约定 1.5 app_focus / app_paused，后端保留最后已知值）：旧 APK 不报 = 未知「–」
+const focusText = computed(() => {
+  const t = T.value
+  if (hs.app_paused === true) return `✗ ${t.focusPaused}`
+  return hs.app_focus === true ? '✓' : hs.app_focus === false ? `✗ ${t.focusLost}` : '–'
+})
+const focusClass = computed(() => (hs.app_paused === true || hs.app_focus === false ? 'bad' : hs.app_focus === true ? 'good' : ''))
+// 头显正在下载的刺激（dl_id / dl_progress 0..1，-1 = 未知）
+const dlPctText = computed(() => {
+  const p = Number(hs.dl_progress)
+  return Number.isFinite(p) && p >= 0 ? `${Math.round(p * 100)}%` : '…'
+})
 
 // 已用时 / 预计总时长：新后端给 run.elapsed_s（不含暂停）/ run.est_total_s；旧后端退回到开始时刻和 ④ 的估计
 const runElapsed = computed(() => {
@@ -1021,12 +1400,27 @@ const runElapsed = computed(() => {
   if (r.elapsed_s != null) return r.elapsed_s
   return pb.mode === 'sequence' && r.started_ms && pb.server_ms ? (pb.server_ms - r.started_ms) / 1000 : null
 })
-const runEst = computed(() => pb.run?.est_total_s ?? (pb.run?.kind === 'protocol' ? proto.estimate_s || null : null))
+// 「预计」用通常时长 run.est_expected_s（含自评、重看、加载等实际开销）；旧后端只有名义值 est_total_s
+const runEst = computed(() => pb.run?.est_expected_s ?? pb.run?.est_total_s
+  ?? (pb.run?.kind === 'protocol' ? proto.estimate?.expected_s ?? (proto.estimate_s || null) : null))
+const runEstTitle = computed(() => {
+  const r = pb.run
+  if (!r || r.est_expected_s == null || r.est_total_s == null) return ''
+  return T.value.runEstTitle.replace('{e}', fmtClock(r.est_expected_s)).replace('{n}', fmtClock(r.est_total_s))
+})
+// 这场跑的是哪条线：正式流程看 run.settings.line，对比评定是图片 + 视频交替
+const runLine = computed(() => (pb.run?.kind === 'compare' ? 'compare' : pb.run?.settings?.line || ''))
+const runLineText = computed(() => {
+  const t = T.value
+  if (runLine.value === 'compare') return `${t.kindCompare} ${pb.run?.cb_group || ''}`.trim()
+  return runLine.value ? lineLabel(runLine.value) : '–'
+})
 const ratingSlow = computed(() => pb.phase === 'rating' && (Number(pb.phase_elapsed_s) || 0) > RATING_SLOW_S)
 
 // ── 开始前检查（GET /api/stimlib/preflight，每 2 秒）──
-const pre = reactive({ loaded: false, legacy: false, err: '', ok: null, checks: [], subject_sessions: [],
-  planned_trials: null, min_trials: null, est_minutes: null })
+const PRE_EMPTY = { planned_trials: null, min_trials: null, est_minutes: null, est_expected_minutes: null,
+  est_upper_minutes: null, warnings: null }
+const pre = reactive({ loaded: false, legacy: false, err: '', ok: null, checks: [], subject_sessions: [], ...PRE_EMPTY })
 const pfSubject = computed(() => (tab.value === 'run' && resumeTarget.value ? resumeTarget.value.subject_id : startSubject.value))
 let pfPromise = null
 let pfLegacyAt = 0
@@ -1035,12 +1429,13 @@ async function fetchPreflight() {
     const r = await api.preflight(pfSubject.value)
     Object.assign(pre, { loaded: true, legacy: false, err: '', ok: r.ok ?? null,
       checks: Array.isArray(r.checks) ? r.checks : [], subject_sessions: r.subject_sessions || [],
-      planned_trials: r.planned_trials ?? null, min_trials: r.min_trials ?? null, est_minutes: r.est_minutes ?? null })
+      planned_trials: r.planned_trials ?? null, min_trials: r.min_trials ?? null, est_minutes: r.est_minutes ?? null,
+      est_expected_minutes: r.est_expected_minutes ?? null, est_upper_minutes: r.est_upper_minutes ?? null,
+      warnings: Array.isArray(r.warnings) ? r.warnings : null })
   } catch (e) {
     if (e.status === 404 || e.status === 405) {           // 旧后端没有 /preflight：退回到页面本地检查
       pfLegacyAt = Date.now()
-      Object.assign(pre, { loaded: true, legacy: true, err: '', ok: null, checks: [], subject_sessions: [],
-        planned_trials: null, min_trials: null, est_minutes: null })
+      Object.assign(pre, { loaded: true, legacy: true, err: '', ok: null, checks: [], subject_sessions: [], ...PRE_EMPTY })
     } else {
       pre.err = e.message
     }
@@ -1054,6 +1449,19 @@ async function freshPreflight() {           // 点开始时要最新结果：等
   if (pfPromise) await pfPromise
   return loadPreflight()
 }
+// ⑤ 的时长：名义–上限（通常约 expected）；旧后端只有 est_minutes（名义）
+const preEstText = computed(() => {
+  const n = pre.est_minutes
+  if (n == null) return ''
+  if (pre.est_expected_minutes != null && pre.est_upper_minutes != null) {
+    return T.value.estRange.replace('{n}', Math.round(n)).replace('{u}', Math.round(pre.est_upper_minutes))
+      .replace('{e}', Math.round(pre.est_expected_minutes))
+  }
+  return T.value.pfEst.replace('{m}', fmt(n, 1))
+})
+// ⑤ 流程的非阻断提示（视频线复核 / 时长 / 管线版本混用、试次数、没开休息…）：/preflight 带 warnings 时用它，
+// 否则用 GET /protocol 的 resolve() warnings（④ / ⑤ 打开时加载）
+const runWarnings = computed(() => (Array.isArray(pre.warnings) ? pre.warnings : proto.warnings || []))
 function pollPreflight() {
   if (!(tab.value === 'run' || tab.value === 'cmp') || pb.mode === 'sequence' || document.hidden) return
   if (pre.legacy && Date.now() - pfLegacyAt < 15000) return     // 旧后端：少打几次 404
@@ -1074,36 +1482,40 @@ function legacyChecks() {
 }
 // ⑦ 对比评定的播放列表成员：与后端 build_compare_playlist 同样的筛选和 A/B 分配（洗牌只改顺序，不改成员）
 const strCmp = (a, b) => (a < b ? -1 : a > b ? 1 : 0)
-function compareIds(group) {
+// 返回刺激 {id, sha}（sha = 当前文件的哈希，与 playlist 的 sha 同源），供按 "<id>@<sha>" 核对缓存
+function compareStims(group) {
   const pairs = items.value.filter((m) => ['ok', 'image_only'].includes(m.status) && m.qc !== 'reject')
-  const out = []
+  const out = new Map()
+  const add = (s) => { if (s && !out.has(s.id)) out.set(s.id, { id: s.id, sha: s.sha || '' }) }
   for (const cond of options.conditions.map((c) => c.key)) {
     const cp = pairs.filter((m) => m.condition === cond).sort((a, b) => strCmp(String(a.pair_id), String(b.pair_id)))
     cp.forEach((m, j) => {
       const byLine = Object.fromEntries((m.stimuli || []).map((s) => [s.line, s]))
       if (group === 'A' || group === 'B') {
-        const s = byLine[(j % 2 === 0) === (group === 'A') ? 'image' : 'video'] || byLine.image
-        if (s) out.push(s.id)
+        add(byLine[(j % 2 === 0) === (group === 'A') ? 'image' : 'video'] || byLine.image)
       } else if (group === 'both') {
-        out.push(...Object.values(byLine).map((s) => s.id))
+        Object.values(byLine).forEach(add)
       } else if (byLine[group]) {
-        out.push(byLine[group].id)
+        add(byLine[group])
       }
     })
   }
-  return [...new Set(out)]
+  return [...out.values()]
 }
-const cmpIds = computed(() => compareIds(cmpGroup.value))
-const cmpCachedN = computed(() => {
-  const cached = new Set(hs.cached_ids || [])
-  return cmpIds.value.filter((i) => cached.has(i)).length
-})
+const cmpStims = computed(() => compareStims(cmpGroup.value))
+const cmpIds = computed(() => cmpStims.value.map((s) => s.id))
+// 头显报了 cached_keys（"<id>@<sha>"，只列当前 sha 的文件确实在盘上的）时按 id+sha 核对：重新生成过的刺激
+// 旧文件不算已缓存；旧 APK 只有 cached_ids 时退回按 id
+function isCached(s) {
+  if (Array.isArray(hs.cached_keys)) return hs.cached_keys.includes(`${s.id}@${s.sha || ''}`)
+  return (hs.cached_ids || []).includes(s.id)
+}
+const cmpCachedN = computed(() => cmpStims.value.filter(isCached).length)
 // 对比列表的缓存检查（与后端 cache 检查同一规则：从未请求过预缓存算失败；图片库刺激都带媒体）
 function compareCacheCheck() {
   const t = T.value
   const ids = cmpIds.value
-  const cached = new Set(hs.cached_ids || [])
-  const missing = ids.filter((i) => !cached.has(i))
+  const missing = cmpStims.value.filter((s) => !isCached(s)).map((s) => s.id)
   const requested = typeof hs.prefetch_requested === 'boolean' ? hs.prefetch_requested : Number(hs.prefetch_count) > 0
   let msg
   if (!ids.length) msg = t.cmpEmpty
@@ -1196,6 +1608,34 @@ async function run(fn) {
   } catch (e) { runErr.value = e.message } finally { busy.value = false }
 }
 const cmd = (c, extra = {}) => run(() => api.playbackCmd(c, extra))
+// 继续：后端在 app_unfocused / user_absent 且头显 3 秒内的回报仍显示该状况时拒绝（409）。拒绝的原因和文字
+// 记下来，横幅上给「强制继续」（二次确认后带 force:true，记为 resume 事件 detail「<原因> forced」）
+const resumeRefused = ref(null)     // {reason, msg}
+watch(() => [pb.mode, pb.auto_pause_reason], ([m, r]) => {
+  if (resumeRefused.value && (m !== 'sequence' || r !== resumeRefused.value.reason)) resumeRefused.value = null
+})
+async function doResume() {
+  if (busy.value) return
+  busy.value = true
+  runErr.value = ''
+  const reason = pb.auto_pause_reason || ''
+  try {
+    const s = await api.playbackCmd('resume')
+    resumeRefused.value = null
+    if (s && 'phase' in s) Object.assign(pb, s)
+  } catch (e) {
+    if (e.status === 409) resumeRefused.value = { reason, msg: e.message }
+    else runErr.value = e.message
+  } finally { busy.value = false }
+}
+async function forceResume() {
+  const r = resumeRefused.value
+  const t = T.value
+  const why = t.autoPauseReasons[r?.reason || pb.auto_pause_reason] || r?.reason || ''
+  if (!window.confirm(t.forceResumeConfirm.replace('{why}', why))) return
+  resumeRefused.value = null
+  await cmd('resume', { force: true })
+}
 async function startRun() {
   if (busy.value) return
   runErr.value = ''
@@ -1203,7 +1643,8 @@ async function startRun() {
   const sid = rt ? rt.subject_id : startSubject.value
   if (!sid) return
   const t = T.value
-  if (rt && !window.confirm(t.resumeConfirm.replace('{s}', `${rt.subject_id}/${rt.session_id}`))) return
+  const rtLine = rt?.line ? '\n' + t.resumeLineNote.replace('{line}', lineLabel(rt.line)) : ''
+  if (rt && !window.confirm(t.resumeConfirm.replace('{s}', `${rt.subject_id}/${rt.session_id}`) + rtLine)) return
   busy.value = true
   try {
     const ok = await confirmPreflight({ resume: !!rt })
@@ -1211,6 +1652,13 @@ async function startRun() {
     if (!rt && !subjInfo.consent_general && !pilot.value && !window.confirm(t.noConsentConfirm)) return
     const pc = rt ? null : protoChange.value          // 研究中途改了流程 / 换了图：开始前再确认一次（O18）
     if (pc && !window.confirm(t.protoChangedConfirm.replace('{s}', pc.ref).replace('{list}', pc.items.join('\n')))) return
+    // 最后确认这场跑哪条线（protocol.json 不存在时默认图片线，视频线会话不能悄悄跑成图片线）
+    if (!rt) {
+      let msg = t.startConfirm.replace('{line}', lineLabel(protoLine.value)).replace('{n}', protoSceneCount.value)
+        .replace('{order}', orderLabel(protoRaw.value?.order)).replace('{est}', preEstText.value || '–')
+      if (protoUnsaved.value) msg += '\n\n' + t.protoUnsavedConfirm
+      if (!window.confirm(msg)) return
+    }
     const seed = rt ? (rt.seed ?? -1) : (numOrNull(runSeed.value) ?? -1)
     const body = { kind: 'protocol', subject_id: sid, seed, consent_tier2: consentTier2.value,
       force: ok.force, pilot: pilot.value, subject_info: subjectInfoBody() }
@@ -1248,8 +1696,9 @@ async function prepareResume(s) {
     const pl = Array.isArray(d?.meta?.playlist) ? d.meta.playlist : []
     const ids = [...new Set(pl.filter((it) => !(it.status === 'rated' && it.quality === 'ok'))
       .map((it) => String(it.stimulus_id || '')).filter(Boolean))]
+    const line = LINE_KEYS.includes(d?.meta?.protocol?.line) ? d.meta.protocol.line : ''
     const rt = resumeTarget.value
-    if (rt && sessKey(rt) === sessKey(s)) resumeTarget.value = { ...rt, stim_ids: ids }
+    if (rt && sessKey(rt) === sessKey(s)) resumeTarget.value = { ...rt, stim_ids: ids, line }
   } catch { /* 拿不到详情时「预缓存」退回到按 ④ 流程 */ }
 }
 async function stopRun() {
@@ -1368,6 +1817,14 @@ function qualityDist(s) {
   return Q_KEYS.filter((k) => q[`n_${k}`]).map((k) => `${T.value.quality[k]} ${q[`n_${k}`]}`).join(' · ')
 }
 const qualityClass = (q) => (!q ? '' : q === 'ok' ? 'good' : q === 'skipped' || q === 'not_shown' ? 'warn' : 'bad')
+// 表演段 QC（qc.n_posed / n_posed_usable / n_posed_interrupted，规则同 capture_io.posed_usable）：「6/7（打断 1）」
+function posedVal(q) {
+  if (!q?.n_posed) return ''
+  const intr = Number(q.n_posed_interrupted) || 0
+  return `${q.n_posed_usable ?? '–'}/${q.n_posed}` + (intr ? `（${T.value.posedIntr} ${intr}）` : '')
+}
+const posedText = (q) => (q?.n_posed ? `${T.value.posedShort} ${posedVal(q)}` : '')
+const posedClass = (q) => (q?.n_posed_usable != null && Number(q.n_posed_usable) < Number(q.n_posed) ? 'warn' : 'muted')
 // 只显示实测帧率；旧 meta 的 fea_rate_hz 是头显声明的名义值（O1），不当作实测
 const sessRate = (s) => s?.qc?.fea_rate_measured ?? s?.fea_rate_measured ?? null
 
@@ -1496,6 +1953,22 @@ function exposedMark(it) {
 }
 // 可用试次统一规则（接口约定 2.5）：quality == ok 且 attempt == 1 且已评分
 const trialUsable = (it) => it.quality === 'ok' && Number(it.attempt) === 1 && (it.status === 'rated' || !!ratingFor(it))
+// 表演段（详情的 posed：posed.csv 每行 + usable 0/1 + drop_reason；旧后端没有 usable 时显示「–」）
+const detailPosed = computed(() => (Array.isArray(sessDetail.value?.posed) ? sessDetail.value.posed : []))
+const detailQc = computed(() => sessDetail.value?.qc || sessRow.value?.qc || null)
+const posedOk = (p) => (p.usable === '' || p.usable == null ? null : Number(p.usable) === 1)
+function posedDur(p) {
+  const on = numOrNull(p.onset_ms)
+  const off = numOrNull(p.offset_ms)
+  return on != null && off != null ? `${((off - on) / 1000).toFixed(1)}s` : '–'
+}
+function posedPauseText(p) {
+  const parts = []
+  if (Number(p.interrupted)) parts.push(T.value.posedIntr)
+  const ms = numOrNull(p.paused_ms)
+  if (ms) parts.push(`⏸ ${(ms / 1000).toFixed(1)}s`)
+  return parts.join(' · ')
+}
 const detailInfo = computed(() => {
   const m = sessDetail.value?.meta
   if (!m) return []
@@ -1522,6 +1995,7 @@ const detailInfo = computed(() => {
     { k: t.hsDisplay, v: hd.display_hz ? `${hd.display_hz} Hz` : '' },
     { k: t.hsFtSrc, v: hd.ft_src ? (t.ftSrc[hd.ft_src] || hd.ft_src) : '' },
     { k: t.feaRate, v: rate != null ? `${fmt(rate, 1)} Hz` : '' },
+    { k: t.posedLabel, v: posedVal(detailQc.value), cls: posedClass(detailQc.value) === 'warn' ? 'warn' : '' },
     { k: 'backend', v: m.backend_rev },
     { k: t.resumedTag, v: m.resumed_from },
     { k: t.forcedChecks, v: forced.join(', '), cls: 'bad' },
@@ -1590,7 +2064,11 @@ let genTimer = null
 let pbTimer = null
 let pfTimer = null
 onMounted(async () => {
-  try { options.conditions = (await api.getOptions()).conditions } catch { /* 忽略 */ }
+  try {
+    const o = await api.getOptions()
+    options.conditions = o.conditions
+    options.videoMode = !!o.gen_defaults?.video?.loop_mode
+  } catch { /* 忽略 */ }
   await refreshAll()
   gp.scene_ids = scenes.value.map((s) => s.id)
   await loadProto()
@@ -1714,7 +2192,14 @@ onUnmounted(() => {
 .card { border: 2px solid var(--color-border); border-radius: var(--radius); background: var(--color-surface); overflow: hidden; }
 .card.chosen { border-color: #2ecc71; }
 .card.rejected { opacity: 0.45; }
-.thumb { width: 100%; aspect-ratio: 2 / 1; object-fit: cover; display: block; cursor: zoom-in; }
+.thumb { width: 100%; aspect-ratio: 2 / 1; object-fit: cover; display: block; cursor: zoom-in; background: #000; }
+.thumb-wrap { position: relative; }
+.thumb-play {
+  position: absolute; right: 6px; bottom: 6px; width: 28px; height: 28px; border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.6); background: rgba(0, 0, 0, 0.55); color: #fff;
+  font-size: 0.72rem; line-height: 1; cursor: pointer;
+}
+.thumb-play:hover { background: rgba(37, 99, 235, 0.85); }
 .card-body { padding: 7px; display: flex; flex-direction: column; gap: 5px; }
 .tag { font-size: 0.7rem; padding: 1px 7px; border-radius: 4px; background: rgba(37, 99, 235, 0.18); color: #8fb0ff; }
 .tag.warn { background: rgba(240, 180, 60, 0.18); color: #f0b43c; }
@@ -1726,6 +2211,10 @@ onUnmounted(() => {
 }
 .mini.accent { border-color: #2563eb; color: #8fb0ff; }
 .mini.on.q-reject { background: rgba(255, 107, 107, 0.18); color: #ff6b6b; border-color: #ff6b6b; }
+.mini.on.q-ok { background: rgba(46, 204, 113, 0.16); color: #2ecc71; border-color: #2ecc71; }
+.tag.good-tag { background: rgba(46, 204, 113, 0.16); color: #2ecc71; }
+.tag.muted-tag { background: transparent; border: 1px dashed var(--color-border); color: var(--color-text-muted); }
+.tag.line-video { background: rgba(168, 85, 247, 0.2); color: #c79bff; }
 .verdict { font-size: 0.82rem; line-height: 1.6; }
 
 /* ⑤ 开始前检查 / 运行监控 */
