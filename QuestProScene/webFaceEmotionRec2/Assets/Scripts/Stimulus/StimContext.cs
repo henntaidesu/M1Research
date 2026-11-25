@@ -33,7 +33,7 @@ public class StimContext
     public System.Action VisibleFn;                              // 刺激画面真正出来了（视频第一帧）：收起注视点
 
     public bool IsCurrent => IsCurrentFn != null && IsCurrentFn(StimId);
-    public string Lang => LangFn != null ? LangFn() : "zh";
+    public string Lang => LangFn != null ? LangFn() : "ja";
     public string L(string zh, string ja, string en) => StimText.L(Lang, zh, ja, en);
     public string CachePath => Cache != null && Spec != null ? Cache.PathFor(Spec) : "";
 

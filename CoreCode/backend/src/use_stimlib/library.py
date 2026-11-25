@@ -10,6 +10,9 @@
 总表很容易和磁盘对不上，目录本身才是真源。
 
 刺激 id = "<pair_id>:image" / "<pair_id>:video"。
+
+冻结的刺激集（release，规格 J）：Stimulus/releases/<id>/<pair_id>/（文件副本）+ manifest.json / manifest.csv，
+由 DataSet/MyDataSet/freeze_stimuli.py 生成。release_pairs(id) 给出其中的 pair_id（生成线程据此拒绝替换）。
 """
 import csv
 import json
@@ -18,9 +21,11 @@ import threading
 import time
 
 from .. import config
+from ..safe_path import is_safe_id
 
 LINES = ("image", "video")
 _LOCK = threading.Lock()
+RELEASES_DIR = config.IMAGE_DIR / "releases"
 
 RATINGS_PATH = config.STIMLIB_DIR / "ratings.csv"
 RATING_FIELDS = ["ts_ms", "run_id", "subject_id", "cb_group", "trial", "stimulus_id", "pair_id", "line",
@@ -155,6 +160,52 @@ def append_rating(row: dict) -> str:
     from . import safe_io
     with _LOCK:
         return safe_io.append_row(RATINGS_PATH, RATING_FIELDS, [row.get(k, "") for k in RATING_FIELDS])
+
+
+def release_dir(release_id: str):
+    """Stimulus/releases/<id>（id 非法时 ValueError）。"""
+    if not is_safe_id(str(release_id or "")):
+        raise ValueError("刺激集版本 id 只能是字母、数字、_、-")
+    return RELEASES_DIR / str(release_id)
+
+
+def release_manifest(release_id: str) -> dict | None:
+    """releases/<id>/manifest.json（读不出 / 不存在为 None）。"""
+    try:
+        v = json.loads((release_dir(release_id) / "manifest.json").read_text(encoding="utf-8-sig"))
+    except (OSError, ValueError):
+        return None
+    return v if isinstance(v, dict) else {"items": v} if isinstance(v, list) else None
+
+
+def _manifest_rows(man: dict) -> list:
+    """manifest.json 的刺激行：{"items"|"stimuli"|"rows": [...]}（freeze_stimuli.py 写的格式），容错旧写法。"""
+    for k in ("items", "stimuli", "rows"):
+        v = man.get(k)
+        if isinstance(v, list):
+            return [r for r in v if isinstance(r, dict)]
+    return []
+
+
+def release_pairs(release_id: str) -> set:
+    """冻结刺激集里的 pair_id：manifest 行的 pair_id（或 stimulus_id 冒号前的部分）∪ releases/<id>/ 下的子目录名。
+    release_id 为空 / 不存在返回空集合。"""
+    if not release_id:
+        return set()
+    try:
+        d = release_dir(release_id)
+    except ValueError:
+        return set()
+    out = set()
+    for r in _manifest_rows(release_manifest(release_id) or {}):
+        pid = str(r.get("pair_id") or str(r.get("stimulus_id") or "").partition(":")[0]).strip()
+        if pid:
+            out.add(pid)
+    try:
+        out |= {p.name for p in d.iterdir() if p.is_dir()}
+    except OSError:
+        pass
+    return out
 
 
 def read_ratings() -> list:

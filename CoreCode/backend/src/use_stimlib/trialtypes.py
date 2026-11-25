@@ -4,6 +4,9 @@
                （时长全部取自实验流程的设置，即原来的图片线行为）
     event      注视随机 2–4 s（按 运行种子+试次 确定）→ 刺激 duration_s（默认 12）→ 快评（12 s 超时）→ 恢复 6 s
     mimicry    注视 2 s → 片段 duration_s（默认 8）→ 快评（10 s 超时）→ 恢复 3 s
+    practice   练习试次（protocol.practice_ids）：同 immersive，评分方式取刺激的 rating（resolve 设为 full）
+    closing    结束（情绪恢复）刺激（protocol.closing_ids）：注视 3 s → 刺激 closing_s（不看刺激自带的
+               duration_s）→ 不评分 → 无恢复（playback 跳过恢复阶段）
 
 protocol.json 的 "templates" 可以覆盖：{"event": {"stimulus_s": 10, "fixation_s": [3, 5]}, ...}；
 值为 None 的键表示「沿用实验流程设置」。评分方式以刺激自身的 rating 为准（full / quick / none），
@@ -17,7 +20,10 @@ TEMPLATES = {
     "immersive": {"fixation_s": None, "stimulus_s": None, "rating_timeout_s": None, "recovery_s": None},
     "event": {"fixation_s": [2.0, 4.0], "stimulus_s": 12.0, "rating_timeout_s": 12.0, "recovery_s": 6.0},
     "mimicry": {"fixation_s": 2.0, "stimulus_s": 8.0, "rating_timeout_s": 10.0, "recovery_s": 3.0},
+    "practice": {"fixation_s": None, "stimulus_s": None, "rating_timeout_s": None, "recovery_s": None},
+    "closing": {"fixation_s": 3.0, "stimulus_s": None, "rating_timeout_s": None, "recovery_s": 0.0},
 }
+CLOSING_S_DEFAULT = 60.0        # closing 的 stimulus_s 为 None 时取本场设置的 closing_s，再没有用它
 RATING_EST_S = {"full": 15.0, "quick": 4.0, "none": 0.0}     # 估算整场时长用（名义值，protocol.estimate_s）
 # protocol.estimate_range 用：真机 pilot 有经验的自测者完整 SAM 15–17 s，新受试者更慢
 RATING_EXPECTED_S = {"full": 20.0, "quick": 5.0, "none": 0.0}
@@ -66,10 +72,15 @@ def plan(stim: dict, st: dict, seed: int = 0, trial: int = 0) -> dict:
     t = template(cls, st.get("templates"))
     rng = random.Random(f"{seed}:{trial}:fix")
     fix = st["fixation_s"] if t["fixation_s"] is None else _fix(t["fixation_s"], rng)
-    dur = float(stim.get("duration_s") or 0)
-    if dur <= 0:
-        dur = st["stimulus_s"] if t["stimulus_s"] is None else float(t["stimulus_s"])
-    rating = stim.get("rating") or "full"
+    if cls == "closing":                    # 情绪恢复刺激：时长取 closing_s，不评分
+        dur = (float(st.get("closing_s") or CLOSING_S_DEFAULT) if t["stimulus_s"] is None
+               else float(t["stimulus_s"]))
+        rating = "none"
+    else:
+        dur = float(stim.get("duration_s") or 0)
+        if dur <= 0:
+            dur = st["stimulus_s"] if t["stimulus_s"] is None else float(t["stimulus_s"])
+        rating = stim.get("rating") or "full"
     rto = st["rating_timeout_s"] if t["rating_timeout_s"] is None else float(t["rating_timeout_s"])
     rec = st["recovery_s"] if t["recovery_s"] is None else float(t["recovery_s"])
     return {"trial_class": cls, "fixation_s": float(fix), "stimulus_s": float(dur), "rating": rating,

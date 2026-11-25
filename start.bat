@@ -5,6 +5,8 @@ set "SCRIPT_DIR=%~dp0"
 if "%SCRIPT_DIR:~-1%"=="\" set "SCRIPT_DIR=%SCRIPT_DIR:~0,-1%"
 set "BACKEND_DIR=%SCRIPT_DIR%\CoreCode\backend"
 set "WEBSITE_DIR=%SCRIPT_DIR%\CoreCode\frontend"
+REM 后端守护循环：单独窗口里跑 python main.py，退出 5 秒后自动重启（见 tools\README.md）
+set "LOOP_PS1=%SCRIPT_DIR%\tools\backend_loop.ps1"
 set "CONDA_ENV_NAME=webFaceEmotionRec"
 set "MINICONDA_DIR=%USERPROFILE%\miniconda3"
 set "NODE_VERSION=22.12.0"
@@ -96,19 +98,30 @@ if not exist "%WEBSITE_DIR%\node_modules\.bin\vite.cmd" (
 )
 
 REM ===================== 端口 =====================
+REM 上次的后端守护窗口还开着时，只结束 9501 上的 python 没用（守护循环 5 秒后又把它拉起来），先问要不要连窗口一起结束
+call :stop_backend_loop
+if errorlevel 1 exit /b 1
 REM 上次运行的后端/前端没退干净会占着端口，导致本次启动失败
 call :free_port 9501
 if errorlevel 1 exit /b 1
 call :free_port 9500
 if errorlevel 1 exit /b 1
 
-echo 正在启动后端服务（后台运行）...
-start /b "" cmd /c "cd /d "%BACKEND_DIR%" && call "%CONDA_BASE%\Scripts\activate.bat" "%CONDA_ENV_NAME%" && python main.py"
+REM 后端：单独窗口 + 自动重启循环（tools\backend_loop.ps1）。窗口标题由脚本设为 M1 BACKEND + 中日文的“实验中不要关闭”，
+REM 关掉这个窗口后端就停了；Ctrl+C 停止后端且不再重启。启停记录在 CoreCode\backend\logs\backend_loop.log
+echo 正在启动后端服务（单独窗口 M1 BACKEND，退出后 5 秒自动重启；实验中不要关闭该窗口）...
+start "M1 BACKEND" /d "%BACKEND_DIR%" powershell -NoProfile -ExecutionPolicy Bypass -NoExit -File "%LOOP_PS1%" -Python "%CONDA_PREFIX%\python.exe" -BackendDir "%BACKEND_DIR%"
 
-echo 正在启动前端服务（当前窗口运行，Ctrl+C 退出）...
-cd /d "%WEBSITE_DIR%"
-call npm run dev
+REM 前端：单独窗口（Vite 9500，头显和网页都经它访问后端）
+echo 正在启动前端服务（单独窗口 M1 FRONTEND）...
+start "M1 FRONTEND - Vite 9500" /d "%WEBSITE_DIR%" cmd /k npm run dev
 
+call :wait_ready
+echo.
+echo 网页：http://127.0.0.1:9500
+echo 后端、前端各在自己的窗口里运行，可以最小化，实验中不要关闭。本窗口可以关闭。
+echo 头显：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 up
+timeout /t 20
 endlocal
 exit /b 0
 
@@ -194,4 +207,52 @@ if errorlevel 2 (
 )
 taskkill /pid %PORT_PID% /t /f >nul
 timeout /t 1 /nobreak >nul
+exit /b 0
+
+:stop_backend_loop
+REM 找正在运行的 tools\backend_loop.ps1（按进程命令行认，不靠 PID 文件，不会误杀别的 PowerShell 窗口）
+set "LOOP_PIDS="
+for /f "usebackq delims=" %%s in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%LOOP_PS1%" -Find 2^>nul`) do set "LOOP_PIDS=!LOOP_PIDS! %%s"
+if not defined LOOP_PIDS exit /b 0
+echo 上次的后端守护窗口 M1 BACKEND 还在运行：PID%LOOP_PIDS%
+choice /c YN /t 15 /d N /m "是否结束它（连同其中的后端）后重新启动？（15 秒无操作视为 N）"
+if errorlevel 2 (
+    echo 已取消：后端仍在原来的 M1 BACKEND 窗口里运行。
+    exit /b 1
+)
+for %%p in (%LOOP_PIDS%) do taskkill /pid %%p /t /f >nul 2>nul
+timeout /t 2 /nobreak >nul
+exit /b 0
+
+:wait_ready
+REM 等后端和网页端口就绪（首次加载 CUDA 可能要几十秒）。只做提示：超时也不影响已经打开的两个窗口
+where curl >nul 2>nul
+if errorlevel 1 exit /b 0
+echo 等待后端就绪（最长约 2 分钟）...
+set "HW=0"
+:wait_backend_loop
+curl -s -f -o nul --noproxy "*" --max-time 2 http://127.0.0.1:9501/health >nul 2>nul
+if not errorlevel 1 goto :wait_backend_ok
+set /a HW+=1
+if !HW! geq 60 (
+    echo 后端约 2 分钟内没有就绪：看 M1 BACKEND 窗口里的报错（启停记录 CoreCode\backend\logs\backend_loop.log）
+    exit /b 1
+)
+timeout /t 2 /nobreak >nul
+goto :wait_backend_loop
+:wait_backend_ok
+echo 后端已就绪：http://127.0.0.1:9501/health
+set "HW=0"
+:wait_vite_loop
+curl -s -f -o nul --noproxy "*" --max-time 2 http://127.0.0.1:9500/health >nul 2>nul
+if not errorlevel 1 goto :wait_vite_ok
+set /a HW+=1
+if !HW! geq 15 (
+    echo 网页端口 9500 没有响应：看 M1 FRONTEND 窗口里的报错
+    exit /b 1
+)
+timeout /t 2 /nobreak >nul
+goto :wait_vite_loop
+:wait_vite_ok
+echo 网页端口已就绪：http://127.0.0.1:9500/health（Vite 反代到后端）
 exit /b 0

@@ -1,0 +1,57 @@
+{
+ "id": "panas",
+ "version": "Watson1988",
+ "title": {"ja": "ポジティブ・ネガティブ感情尺度（PANAS）", "zh": "正负性情绪量表（PANAS）", "en": "Positive and Negative Affect Schedule (PANAS)"},
+ "citation": "Watson, D., Clark, L. A., & Tellegen, A. (1988). Development and validation of brief measures of positive and negative affect: The PANAS scales. Journal of Personality and Social Psychology, 54(6), 1063-1070.",
+ "note": {
+  "ja": "原版（20 項目・5 件法、PA / NA 各 10 項目の合計）の定義です。日本語版（例：佐藤・安田 2001）は原版と項目数・評定段階が異なります。研究で使う正式版に合わせて、このファイル（instruments/panas.json）を差し替えてください。紙の正式版で実施し、ここでは転記するだけです。",
+  "zh": "这是原版定义（20 题、5 级，PA / NA 各 10 题求和）。日文版（如 佐藤・安田 2001）的条目数 / 量程与原版不同；研究者应按实际使用的正式版替换本定义文件（instruments/panas.json）。用纸质正式版施测，这里只做转录。",
+  "en": "Original version (20 items, 5-point, PA / NA = sum of 10 items each). Japanese versions (e.g. Sato & Yasuda 2001) differ in item count and response scale; replace this definition file (instruments/panas.json) with the version actually used. Administer on paper; this form only transcribes."
+ },
+ "translation_status": "draft",
+ "translation_note": {"ja": "暫定訳です。紙の正式版の文言を優先してください。", "zh": "暂定译文，以纸质正式版为准", "en": "Draft translation; the official paper version takes precedence."},
+ "instruction": {
+  "ja": "いま現在、それぞれの気持ちをどの程度感じているかを選んでください。",
+  "zh": "请选择你此刻感受到下列每种情绪的程度。",
+  "en": "Indicate to what extent you feel this way right now, that is, at the present moment."
+ },
+ "scale": {
+  "min": 1, "max": 5,
+  "labels": {
+   "ja": ["ほとんど・まったくない", "少しある", "ある程度ある", "かなりある", "非常にある"],
+   "zh": ["几乎没有", "比较少", "中等程度", "比较多", "极其多"],
+   "en": ["Very slightly or not at all", "A little", "Moderately", "Quite a bit", "Extremely"]
+  }
+ },
+ "items": [
+  {"code": "panas01", "en": "Interested", "ja": "興味をもった", "zh": "感兴趣的", "sub": ["PA"], "reverse": false},
+  {"code": "panas02", "en": "Distressed", "ja": "苦しい（悩んでいる）", "zh": "心烦的", "sub": ["NA"], "reverse": false},
+  {"code": "panas03", "en": "Excited", "ja": "わくわくした", "zh": "兴奋的", "sub": ["PA"], "reverse": false},
+  {"code": "panas04", "en": "Upset", "ja": "動揺した", "zh": "心神不宁的", "sub": ["NA"], "reverse": false},
+  {"code": "panas05", "en": "Strong", "ja": "力がみなぎる", "zh": "劲头足的", "sub": ["PA"], "reverse": false},
+  {"code": "panas06", "en": "Guilty", "ja": "罪悪感がある", "zh": "内疚的", "sub": ["NA"], "reverse": false},
+  {"code": "panas07", "en": "Scared", "ja": "おびえた", "zh": "恐惧的", "sub": ["NA"], "reverse": false},
+  {"code": "panas08", "en": "Hostile", "ja": "敵意がある", "zh": "敌意的", "sub": ["NA"], "reverse": false},
+  {"code": "panas09", "en": "Enthusiastic", "ja": "熱中した", "zh": "热情的", "sub": ["PA"], "reverse": false},
+  {"code": "panas10", "en": "Proud", "ja": "誇らしい", "zh": "自豪的", "sub": ["PA"], "reverse": false},
+  {"code": "panas11", "en": "Irritable", "ja": "いらいらした", "zh": "易怒的", "sub": ["NA"], "reverse": false},
+  {"code": "panas12", "en": "Alert", "ja": "頭がさえた", "zh": "警觉的", "sub": ["PA"], "reverse": false},
+  {"code": "panas13", "en": "Ashamed", "ja": "恥ずかしい", "zh": "羞愧的", "sub": ["NA"], "reverse": false},
+  {"code": "panas14", "en": "Inspired", "ja": "触発された", "zh": "备受鼓舞的", "sub": ["PA"], "reverse": false},
+  {"code": "panas15", "en": "Nervous", "ja": "緊張した", "zh": "紧张的", "sub": ["NA"], "reverse": false},
+  {"code": "panas16", "en": "Determined", "ja": "決意に満ちた", "zh": "意志坚定的", "sub": ["PA"], "reverse": false},
+  {"code": "panas17", "en": "Attentive", "ja": "注意深い", "zh": "专注的", "sub": ["PA"], "reverse": false},
+  {"code": "panas18", "en": "Jittery", "ja": "びくびくした", "zh": "坐立不安的", "sub": ["NA"], "reverse": false},
+  {"code": "panas19", "en": "Active", "ja": "活気がある", "zh": "有活力的", "sub": ["PA"], "reverse": false},
+  {"code": "panas20", "en": "Afraid", "ja": "怖い", "zh": "害怕的", "sub": ["NA"], "reverse": false}
+ ],
+ "subscales": {
+  "PA": {"en": "Positive affect", "ja": "ポジティブ感情", "zh": "正性情绪"},
+  "NA": {"en": "Negative affect", "ja": "ネガティブ感情", "zh": "负性情绪"}
+ },
+ "scoring": {
+  "type": "sum_by_sub",
+  "ranges": {"PA": [10, 50], "NA": [10, 50]},
+  "note": "PA / NA = 各 10 题之和（10–50）。"
+ }
+}

@@ -37,6 +37,10 @@ DataSet/MyDataSet/timeline_sliced/
 DataSet/MyDataSet/trial_dataset/
 DataSet/MyDataSet/DeviceBackup/
 
+# 后端运行时文件（本机令牌 runtime/local_token.txt）与日志（logs/backend.log）
+CoreCode/backend/runtime/
+CoreCode/backend/logs/
+
 # 训练 / 评测产出
 CoreCode/backend/checkpoints/
 CoreCode/backend/predict_checkpoints/

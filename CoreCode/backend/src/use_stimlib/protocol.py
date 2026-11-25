@@ -1,14 +1,22 @@
 """④ 实验流程：用哪些场景、什么顺序、各阶段多长。存于 Stimulus/protocol.json。
 
-一次实验（会话）的结构：
+一次实验（会话）的结构（v3，posed_position=end，新默认）：
+    指导语 instructions（头显内卡片，开放时长，头显打点 instructions_done 或操作员「跳过」结束）
     静息基线 rest_s（灰屏，整场一次，作个人校准）
-    表演校准 posed_reps 轮 × 7 类（提示「请做出 X 的表情」保持 posed_hold_s，放松 posed_relax_s）
+    练习试次 practice_ids（按普通试次模板跑、含自评；trial_class=practice，不进训练、不重排）
     对每个场景：注视 fixation_s → 刺激 stimulus_s → 自评 → 恢复 recovery_s
         自评唤醒度 ≥ long_recovery_arousal 时恢复期延长到 recovery_long_s
-        每 break_every 个试次插一次休息 break_s（操作员可点「跳过」提前结束；休息期间不判掉线，
+        每 break_every 个正式试次插一次休息 break_s（操作员可点「跳过」提前结束；休息期间不判掉线，
         受试者可以摘下头显，休息结束时再检查一次）；rest_after_break_s > 0 时休息后再做一段静息
         （phase=rest，事件 detail=after_break），重新戴上头显后面部追踪的基线会变，给数据脚本重新取基线
+        一次暂停 ≥ rebaseline_after_pause_s 或暂停期间出现过 user_absent：继续后在下一个注视之前插一段静息
+        （detail=after_pause，时长 rest_after_break_s，为 0 时 30 s）
+    结束静息 rest_end_s（phase=rest，事件 detail=end；给数据脚本估计基线漂移）
+    表演校准 posed_intro_s 说明卡 + posed_reps 轮 × 7 类（每段先 posed_ready posed_lead_s 显示提示词，
+        再 hold posed_hold_s、放松 posed_relax_s）；posed_position=start 时放在练习之前（旧流程的位置）
+    结束刺激 closing_ids（情绪恢复：注视 3 s → 刺激 closing_s，不评分、无恢复；trial_class=closing）
     结束
+v3 之前的流程快照（续跑旧会话）缺这些键时按 PRE_V3_FLOW 补，行为与旧流程相同。
 
 视频线的流程检查（resolve，接口约定 2.11）：选定的那一对没有视频 / 正在生成 / matched 不为 true /
 旧流水线（没有 video_qc）/ 结构漂移自动检测未通过且没有有效的人工「视频可用」/ 人工剔除 → problems；
@@ -27,21 +35,38 @@ expected / upper 两档（见该函数），整场预计超过 20 分钟又没�
     且 ethics_tier 为 0 时重看（attempt = 已曝光次数 + 1）；skipped 不重排；每个刺激最多重排 3 次。
     「可用试次」= quality 为 ok 且 attempt 为 1 且已评分。
 
-order：
+order（练习永远在最前、结束刺激永远在最后，都不参与排序）：
     fixed    按场景列表顺序（场景1 → 场景2 → …），extra_ids 接在后面
-    random   每名受试者按种子随机打乱（推荐：排除顺序效应），约束：
+    random   每名受试者按种子随机打乱，约束：
              同一条件不连续超过 2 次；同一 trial_class 不连续超过 3 次；
              同一 habituation_group（如 startle）的刺激尽量相隔 ≥ 3 个试次（做不到时取违例最少的顺序）
+    balanced （新默认，推荐）分块平衡：break_every > 0 时每 break_every 个正式试次一块，否则前后两半；
+             条件 c（HVHA, HVLA, LVHA, LVLA, NEU 的序号 ci）里第 j 个场景放进块
+             ((j + cb_index + ci) mod k) * B // k（k = 该条件的场景数，B = 块数），跨受试者用 cb_index 轮换；
+             extra_ids 插到离目标块长最远的块里；块内按种子打乱，约束同 random，另加
+             整场第一个 / 最后一个正式试次不是 LVHA / LVLA（违例最少，最多试 BALANCE_TRIES 次）。
+             resolve() 的 balance 给出分块情况（每块每条件的数量）。
 
 extra_ids：catalog 里的刺激 id（事件场景、模仿片段、带常模视频……），追加在场景刺激之后，
     混合范式先这样拼；不存在 / 已剔除 / 已停用的 id 会作为 problems 报出来。
 templates：按 trial_class 覆盖试次模板的时长（见 trialtypes.py）。
+headset_lang：头显（受试者）界面语言 ja / zh / en，缺省 ja（本研究在日本做）。与操作员网页的界面语言无关；
+    playback.state() 的 lang 在空闲 / 手动时取当前流程的值，实验运行中取开始时锁定的值，并记入 meta.json 的 lang。
+practice_ids / closing_ids：catalog id（"<pair>:image" / "<pair>:video" / catalog 条目 id），视频线门槛同场景刺激；
+    与正式刺激重复 → problems（练习的曝光会让正式试次的 attempt 变成 2，不可用）。
+stimulus_release：冻结的刺激集版本（Stimulus/releases/<id>/，由 DataSet/MyDataSet/freeze_stimuli.py 生成）；
+    其中的对不能再被生成线程替换（generator 拒绝），开始前检查核对 (id, sha)。
+低层特征：各条件场景刺激 features.<line>.luminance 的条件均值相差 > LUM_SPREAD_MAX → warnings（不阻止开始）。
 """
+import collections
 import json
+import math
+import os
 import random
 import threading
 
 from .. import config
+from ..safe_path import is_safe_id
 from . import catalog, library, scenes, trialtypes
 
 PROTOCOL_PATH = config.IMAGE_DIR / "protocol.json"
@@ -53,7 +78,7 @@ MIN_TRIALS = 14
 
 DEFAULTS = {
     "scene_ids": [],            # 空 = 全部场景（按场景列表顺序）
-    "order": "random",
+    "order": "balanced",        # fixed / random / balanced（新默认；已有 protocol.json 里写的值照旧生效）
     "line": "image",            # image / video
     "rest_s": 60.0,
     "fixation_s": 5.0,
@@ -76,11 +101,41 @@ DEFAULTS = {
     "max_attempts": 2,
     "extra_ids": [],            # catalog 刺激 id，追加在场景刺激之后
     "templates": {},            # {trial_class: {fixation_s, stimulus_s, rating_timeout_s, recovery_s}}
+    "headset_lang": "ja",       # 头显（受试者）界面语言 ja / zh / en
+    # ── v3（2026-11-25）──
+    "instructions": True,       # 静息前先显示头显内指导语卡片（阶段 instructions）
+    "practice_ids": [],         # 练习试次（catalog id），trial_class 强制为 practice，不进训练
+    "posed_position": "end",    # 表演校准放在正式试次之前（start）还是之后（end）
+    "posed_intro_s": 8.0,       # 表演校准前的说明卡片（阶段 posed_intro），0 = 不显示
+    "posed_lead_s": 1.0,        # 每段 hold 之前的准备时间（阶段 posed_ready）
+    "rest_end_s": 60.0,         # 最后一个正式试次之后的结束静息（rest，detail=end），0 = 不做
+    "closing_ids": [],          # 情绪恢复刺激（catalog id）：整场最后播放，不评分，trial_class=closing
+    "closing_s": 60.0,          # closing 刺激的呈现时长
+    "rebaseline_after_pause_s": 60.0,   # 暂停 ≥ 该秒数（或出现过 user_absent）→ 继续后补一段静息；0 = 关闭
+    "stimulus_release": "",     # 冻结的刺激集版本（Stimulus/releases/ 下的目录名）
+    "questionnaires_required": ["pre:panas", "pre:ssq", "post:panas", "post:ssq", "post:ipq"],
 }
+HEADSET_LANGS = ("ja", "zh", "en")
+ORDERS = ("fixed", "random", "balanced")
+POSED_POSITIONS = ("start", "end")
+SIDE_CLASSES = ("practice", "closing")          # 练习 / 结束刺激：不算正式试次、不重排、不进训练
+Q_PHASES = ("pre", "post", "other")
+# v3 之前的流程快照（续跑旧会话、或旧 meta 没有这些键）：按旧流程补，行为与 v3 之前相同
+PRE_V3_FLOW = {"instructions": False, "practice_ids": [], "posed_position": "start", "posed_intro_s": 0.0,
+               "posed_lead_s": 0.0, "rest_end_s": 0.0, "closing_ids": [], "rebaseline_after_pause_s": 0.0,
+               "stimulus_release": ""}
 _NUM_KEYS = ("rest_s", "fixation_s", "stimulus_s", "rating_timeout_s", "recovery_s", "ack_timeout_s",
              "posed_hold_s", "posed_relax_s", "recovery_long_s", "break_s")
+# v3 新增的数值项：(下限, 上限)，越界夹到范围内（与 _NUM_KEYS 相同的处理）
+_RANGE_KEYS = {"posed_intro_s": (0.0, 60.0), "posed_lead_s": (0.0, 5.0), "rest_end_s": (0.0, 600.0),
+               "closing_s": (10.0, 300.0), "rebaseline_after_pause_s": (0.0, 600.0)}
 _INT_KEYS = {"posed_reps": (0, 5), "long_recovery_arousal": (0, 9), "break_every": (0, 100), "max_attempts": (1, 3)}
-_BOOL_KEYS = ("require_label7", "ask_intensity", "requeue_bad")
+_BOOL_KEYS = ("require_label7", "ask_intensity", "requeue_bad", "instructions")
+LUM_SPREAD_MAX = 0.15           # 各条件场景刺激平均亮度（features.<line>.luminance）的最大允许差
+BALANCE_TRIES = 2000            # balanced 块内打乱最多试几次
+CONDITION_ORDER = ("HVHA", "HVLA", "LVHA", "LVLA", "NEU")   # balanced 分块公式里的条件序号 ci（固定）
+LOW_V = ("LVHA", "LVLA")        # 整场第一个 / 最后一个正式试次不放这两类
+INSTRUCTIONS_EST_S = {"nominal": 60.0, "expected": 90.0, "upper": 180.0}   # 指导语卡片（开放时长）的估时
 
 
 def get() -> dict:
@@ -91,7 +146,48 @@ def get() -> dict:
                 p.update(json.loads(PROTOCOL_PATH.read_text(encoding="utf-8")))
             except (OSError, ValueError):
                 pass
+    p["headset_lang"] = norm_lang(p.get("headset_lang"))
     return p
+
+
+def norm_lang(v) -> str:
+    """头显语言规范化：ja / zh / en（大小写、空白不敏感），其他值一律回到缺省 ja。"""
+    v = str(v or "").strip().lower()
+    return v if v in HEADSET_LANGS else DEFAULTS["headset_lang"]
+
+
+_lang_cache = {"key": None, "lang": DEFAULTS["headset_lang"]}
+
+
+def headset_lang() -> str:
+    """当前流程的头显语言（playback.state() 每 0.3 s 被轮询一次：按 protocol.json 的 mtime / size 缓存）。"""
+    try:
+        st = os.stat(PROTOCOL_PATH)
+        key = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        key = None
+    if key is None:
+        return DEFAULTS["headset_lang"]
+    if key != _lang_cache["key"]:
+        _lang_cache.update(key=key, lang=get()["headset_lang"])
+    return _lang_cache["lang"]
+
+
+def _id_list(body: dict, key: str) -> list:
+    v = body[key] or []
+    if not isinstance(v, list):
+        raise ValueError(f"{key} 必须是列表")
+    return [str(x).strip() for x in v if str(x).strip()]
+
+
+def _finite(key: str, v) -> float:
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        raise ValueError(f"{key} 必须是数字")
+    if not math.isfinite(f):
+        raise ValueError(f"{key} 必须是有限数字")
+    return f
 
 
 def save(body: dict) -> dict:
@@ -100,16 +196,47 @@ def save(body: dict) -> dict:
         p["scene_ids"] = [str(x) for x in (body["scene_ids"] or [])]
     if "extra_ids" in body:
         p["extra_ids"] = [str(x) for x in (body["extra_ids"] or [])]
+    for k in ("practice_ids", "closing_ids"):
+        if k in body:
+            p[k] = _id_list(body, k)
     if "templates" in body:
         p["templates"] = trialtypes.clean_overrides(body["templates"])
     if "order" in body:
-        if body["order"] not in ("fixed", "random"):
-            raise ValueError("order 只能是 fixed / random")
+        if body["order"] not in ORDERS:
+            raise ValueError("order 只能是 fixed / random / balanced")
         p["order"] = body["order"]
+    if "posed_position" in body:
+        if body["posed_position"] not in POSED_POSITIONS:
+            raise ValueError("posed_position 只能是 start / end")
+        p["posed_position"] = body["posed_position"]
+    for k, (lo, hi) in _RANGE_KEYS.items():
+        if k in body:
+            p[k] = max(lo, min(hi, _finite(k, body[k])))
+    if "stimulus_release" in body:
+        rel = str(body["stimulus_release"] or "").strip()
+        if rel and not is_safe_id(rel):
+            raise ValueError("stimulus_release 只能是字母、数字、_、-")
+        if rel and not library.release_dir(rel).is_dir():
+            raise ValueError(f"刺激集版本 {rel} 不存在（先用 DataSet/MyDataSet/freeze_stimuli.py --release {rel} 冻结）")
+        p["stimulus_release"] = rel
+    if "questionnaires_required" in body:
+        out = []
+        for x in _id_list(body, "questionnaires_required"):
+            ph, _, inst = x.partition(":")
+            if ph not in Q_PHASES or not inst or not is_safe_id(inst):
+                raise ValueError(f"questionnaires_required 的每项是 <pre|post|other>:<量表 id>（{x}）")
+            if x not in out:
+                out.append(x)
+        p["questionnaires_required"] = out
     if "line" in body:
         if body["line"] not in library.LINES:
             raise ValueError("line 只能是 image / video")
         p["line"] = body["line"]
+    if "headset_lang" in body:
+        v = str(body["headset_lang"] or "").strip().lower()
+        if v not in HEADSET_LANGS:
+            raise ValueError("headset_lang 只能是 ja / zh / en")
+        p["headset_lang"] = v
     for k in _NUM_KEYS:
         if k in body:
             p[k] = max(0.0, min(3600.0, float(body[k])))
@@ -130,13 +257,43 @@ def save(body: dict) -> dict:
     return p
 
 
+def is_main(s: dict) -> bool:
+    """正式试次（不是练习 / 结束刺激）。"""
+    return (s.get("trial_class") or "immersive") not in SIDE_CLASSES
+
+
+def _side_item(cid: str, role: str, p: dict, seed: int, gen_pid: str, problems: list, warnings: list):
+    """练习 / 结束刺激（catalog id）→ 刺激对象（trial_class / role 强制为 practice / closing；
+    练习按完整自评，结束刺激不评分）；不能用时把原因追加进 problems 并返回 None。"""
+    label = {"practice": "练习刺激", "closing": "结束（情绪恢复）刺激"}[role]
+    it = catalog.get(cid)
+    bad = catalog.problems_of(it, cid)
+    if bad:
+        problems += [f"{label}：{b}" for b in bad]
+        return None
+    s = catalog.to_headset(it, seed)
+    if ":" in cid and s.get("pair_id"):
+        dur = float(p.get("closing_s") or 60) if role == "closing" else _stimulus_s(s, p)
+        g = pair_gate(s["pair_id"], s.get("line") or "", f"{label} {cid}", s, dur, gen_pid)
+        problems += g["problems"]
+        warnings += g["warnings"]
+        if g["problems"]:
+            return None
+        if g["unreviewed"]:
+            warnings.append(f"{label} {cid} 的视频还没人工看过：在 ③ 看过后点「视频可用」")
+        s.update(g["fields"])
+    return {**s, "trial_class": role, "role": role, "rating": "full" if role == "practice" else "none"}
+
+
 def resolve(p: dict | None = None, seed: int = 0) -> dict:
     """把流程展开成可执行的试次列表，并检查每个场景 / catalog 刺激能否播放。
 
-    返回 {"items": [...按场景列表顺序，再接 extra_ids...], "problems": [...], "warnings": [...],
-    "estimate": estimate_range(p, items)}；
+    返回 {"items": [练习…, 场景（按场景列表顺序）…, extra_ids…, 结束刺激…], "problems": [...],
+    "warnings": [...], "estimate": estimate_range(p, items), "balance": balance_layout(...) | None}；
     problems 非空就不能开始实验（除非开始前检查选了强制开始）；warnings 只提示，不阻止开始
-    （需评分的试次数 < MIN_TRIALS、视频线的复核 / 时长 / 版本提示、整场太长又没有休息）。
+    （需评分的试次数 < MIN_TRIALS、视频线的复核 / 时长 / 版本提示、整场太长又没有休息、
+    各条件平均亮度差 > LUM_SPREAD_MAX、balanced 时某条件的场景数少于块数）。
+    每项带 role：practice / main（场景）/ extra（extra_ids）/ closing。
     场景刺激附带 video_qc_pass / video_qc_mean / video_review（见 pair_gate）。
     seed 只影响 events 的抖动（同一种子展开结果相同）。
     """
@@ -147,6 +304,7 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
     items, problems, warnings = [], [], []
     gen_pid = generating_pair_id()
     unreviewed, versions = [], {}
+    lum = collections.defaultdict(list)            # 条件 → 场景刺激的 features.<line>.luminance
     for sid in wanted:
         s = by_id.get(sid)
         if not s:
@@ -167,17 +325,43 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
             unreviewed.append(f"场景{s['no']}")
         if g["version"] is not None:
             versions.setdefault(str(g["version"]), []).append(f"场景{s['no']}")
+        if g.get("luminance") is not None:
+            lum[s["condition"]].append(g["luminance"])
         items.append({**stim, "scene_id": s["id"], "scene_no": s["no"], "scene_name": s["name"],
-                      "condition": s["condition"], **g["fields"]})
+                      "condition": s["condition"], "role": "main", **g["fields"]})
     for cid in p.get("extra_ids") or []:
         it = catalog.get(cid)
         bad = catalog.problems_of(it, cid)
         if bad:
             problems += bad
             continue
-        items.append(catalog.to_headset(it, seed))
+        items.append({**catalog.to_headset(it, seed), "role": "extra"})
     if not items and not problems:
         problems.append("流程里没有场景")
+    main_ids = {s["id"] for s in items}
+    practice = [s for cid in p.get("practice_ids") or []
+                if (s := _side_item(str(cid), "practice", p, seed, gen_pid, problems, warnings))]
+    closing = [s for cid in p.get("closing_ids") or []
+               if (s := _side_item(str(cid), "closing", p, seed, gen_pid, problems, warnings))]
+    dup = sorted({s["id"] for s in practice + closing if s["id"] in main_ids})
+    if dup:
+        problems.append("练习 / 结束刺激与正式刺激重复（" + "、".join(dup[:5])
+                        + "）：练习的曝光会让正式试次的 attempt 变成 2（不可用），请换别的刺激")
+    items = practice + items + closing
+    if len(lum) > 1:
+        means = {c: sum(v) / len(v) for c, v in lum.items()}
+        spread = max(means.values()) - min(means.values())
+        if spread > LUM_SPREAD_MAX:
+            warnings.append(f"各条件场景刺激的平均亮度相差 {spread:.2f}（> {LUM_SPREAD_MAX:g}；"
+                            + " / ".join(f"{c} {means[c]:.2f}" for c in CONDITION_ORDER if c in means)
+                            + f"，features.{p['line']}.luminance）：亮度差会与情绪条件混淆，考虑换选亮度接近的图")
+    balance = None
+    if (p.get("order") or "") == "balanced":
+        mains = [s for s in items if s.get("role") == "main"]
+        extras = [s for s in items if s.get("role") == "extra"]
+        if mains or extras:
+            balance = balance_layout(mains, extras, p.get("break_every"))
+            warnings += balance["warnings"]
     if unreviewed:
         warnings.append(f"{len(unreviewed)} 个场景的视频还没人工看过（{'、'.join(unreviewed[:8])}"
                         f"{'…' if len(unreviewed) > 8 else ''}）：在 ③ 逐个看过后点「视频可用」")
@@ -192,7 +376,7 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
     if items and est["expected_s"] > FATIGUE_S and not int(p.get("break_every") or 0):
         warnings.append(f"整场预计约 {est['expected_s'] / 60:.0f}–{est['upper_s'] / 60:.0f} 分钟且没有中途休息："
                         "建议 break_every=10、break_s=90、rest_after_break_s=30")
-    return {"items": items, "problems": problems, "warnings": warnings, "estimate": est}
+    return {"items": items, "problems": problems, "warnings": warnings, "estimate": est, "balance": balance}
 
 
 def generating_pair_id() -> str:
@@ -227,7 +411,8 @@ def review_valid(meta: dict) -> dict | None:
 
 
 def pair_gate(pid: str, line: str, label: str, stim: dict | None, stimulus_s: float, gen_pid: str = "") -> dict:
-    """场景选定的那一对能不能按 line 进实验（接口约定 2.11）→ {problems, warnings, fields, unreviewed, version}。
+    """场景选定的那一对能不能按 line 进实验（接口约定 2.11）→ {problems, warnings, fields, unreviewed, version,
+    luminance}（luminance = meta.features.<line>.luminance，没有为 None）。
 
     任何线：qc=reject → problem；stim 为空（找不到该线的刺激）→ problem。
     视频线 problems（按此顺序，只报第一条）：没有视频 / 生成线程正在处理该对 / matched 不为 true /
@@ -237,11 +422,16 @@ def pair_gate(pid: str, line: str, label: str, stim: dict | None, stimulus_s: fl
     fields = {video_qc_pass, video_qc_mean, video_review}（video_review 附 valid）给 items 用。
     只读 library.read_meta，不改 library.py。
     """
-    out = {"problems": [], "warnings": [], "fields": {}, "unreviewed": False, "version": None}
+    out = {"problems": [], "warnings": [], "fields": {}, "unreviewed": False, "version": None, "luminance": None}
     try:
         meta = library.read_meta(pid) or {}
     except ValueError:
         meta = {}
+    try:                                    # 低层特征（resolve 按条件比较平均亮度）：该线的 features.<line>.luminance
+        v = float(((meta.get("features") or {}).get(line) or {})["luminance"])
+        out["luminance"] = v if math.isfinite(v) else None
+    except (KeyError, TypeError, ValueError, AttributeError):
+        pass
     vqc = meta.get("video_qc") if isinstance(meta.get("video_qc"), dict) else None
     rev = meta.get("video_review") if isinstance(meta.get("video_review"), dict) else None
     valid = review_valid(meta)
@@ -293,15 +483,32 @@ def pair_gate(pid: str, line: str, label: str, stim: dict | None, stimulus_s: fl
 
 
 def n_rated_trials(items: list) -> int:
-    """需要自评的试次数（rating=none 的刺激不算）。"""
-    return sum(1 for s in items if (s.get("rating") or "full") != "none")
+    """需要自评的正式试次数（rating=none 的刺激、练习、结束刺激都不算）。"""
+    return sum(1 for s in items if (s.get("rating") or "full") != "none" and is_main(s))
 
 
-def playlist(p: dict, seed: int) -> list:
-    """按 order 生成本次会话的试次顺序。"""
-    items = resolve(p, seed)["items"]
-    if p["order"] == "fixed":
-        return items
+def playlist(p: dict, seed: int, cb_index: int = 0) -> list:
+    """按 order 生成本次会话的试次顺序：练习在最前、结束刺激在最后，中间是排好序的正式试次。
+    cb_index 只对 balanced 有用（跨受试者轮换各场景所在的块）。"""
+    return order_items(resolve(p, seed)["items"], p, seed, cb_index)
+
+
+def order_items(items: list, p: dict, seed: int, cb_index: int = 0) -> list:
+    practice = [s for s in items if s.get("trial_class") == "practice"]
+    closing = [s for s in items if s.get("trial_class") == "closing"]
+    main = [s for s in items if is_main(s)]
+    order = p.get("order") or "random"
+    if order == "fixed":
+        mid = main
+    elif order == "balanced":
+        mid = _balanced_order(main, p.get("break_every"), seed, cb_index)
+    else:
+        mid = _random_order(main, seed)
+    return practice + mid + closing
+
+
+def _random_order(items: list, seed: int) -> list:
+    items = list(items)
     rng = random.Random(seed)
     best, best_v = list(items), None
     for _ in range(300):
@@ -312,6 +519,98 @@ def playlist(p: dict, seed: int) -> list:
         if v == 0:
             break
     return best
+
+
+def block_sizes(n_main: int, break_every) -> list:
+    """balanced 的目标块长：break_every > 0 时每 break_every 个正式试次一块（最后一块可以短），否则前后两半。"""
+    if n_main <= 0:
+        return []
+    k = int(break_every or 0)
+    if k > 0:
+        return [k] * (n_main // k) + ([n_main % k] if n_main % k else [])
+    return [s for s in (math.ceil(n_main / 2), n_main // 2) if s > 0]
+
+
+def _cond_index(cond: str, extra: list) -> int:
+    if cond in CONDITION_ORDER:
+        return CONDITION_ORDER.index(cond)
+    return len(CONDITION_ORDER) + extra.index(cond)
+
+
+def _assign_blocks(mains: list, extras: list, sizes: list, cb_index: int, rng) -> list:
+    """场景刺激按 A3 的公式分块，extra 刺激逐个放进离目标块长最远（同分按 rng）的块。"""
+    n_b = len(sizes)
+    blocks = [[] for _ in range(n_b)]
+    if not n_b:
+        return blocks
+    groups = collections.OrderedDict()                 # 条件 → 场景（按 scene_ids 里的顺序）
+    for s in mains:
+        groups.setdefault(s.get("condition") or "", []).append(s)
+    unknown = sorted(c for c in groups if c not in CONDITION_ORDER)
+    for cond, ss in groups.items():
+        ci, k = _cond_index(cond, unknown), len(ss)
+        for j, s in enumerate(ss):
+            blocks[((j + cb_index + ci) % k) * n_b // k].append(s)
+    ex = list(extras)
+    rng.shuffle(ex)
+    for s in ex:
+        gaps = [sizes[b] - len(blocks[b]) for b in range(n_b)]
+        best = max(gaps)
+        blocks[rng.choice([b for b in range(n_b) if gaps[b] == best])].append(s)
+    return blocks
+
+
+def _end_violations(seq: list) -> int:
+    """整场第一个 / 最后一个正式试次是 LVHA / LVLA 各算一次违例。"""
+    if not seq:
+        return 0
+    return int(seq[0].get("condition") in LOW_V) + int(seq[-1].get("condition") in LOW_V)
+
+
+def _role(s: dict) -> str:
+    """resolve 给的 role；没有（旧数据）时按有没有 scene_no 判场景 / 附加刺激。"""
+    return s.get("role") or ("main" if s.get("scene_no") is not None else "extra")
+
+
+def _cond_key(c: str):
+    return (CONDITION_ORDER.index(c) if c in CONDITION_ORDER else len(CONDITION_ORDER), c)
+
+
+def _balanced_order(main: list, break_every, seed: int, cb_index: int) -> list:
+    mains = [s for s in main if _role(s) == "main"]
+    extras = [s for s in main if _role(s) != "main"]
+    rng = random.Random(seed)
+    blocks = _assign_blocks(mains, extras, block_sizes(len(main), break_every), max(0, int(cb_index or 0)), rng)
+    best, best_v = [s for b in blocks for s in b], None
+    for _ in range(BALANCE_TRIES):
+        for b in blocks:
+            rng.shuffle(b)
+        seq = [s for b in blocks for s in b]
+        v = _violations(seq) + _end_violations(seq)
+        if best_v is None or v < best_v:
+            best, best_v = seq, v
+        if v == 0:
+            break
+    return best
+
+
+def balance_layout(mains: list, extras: list, break_every) -> dict:
+    """balanced 方案的分块情况（与 cb_index 无关：轮换只改变哪个场景进哪块，不改变每块每条件的数量）。
+    → {n_blocks, target_sizes, block_sizes, by_block: [{条件: 数量}], desc, warnings}。"""
+    sizes = block_sizes(len(mains) + len(extras), break_every)
+    blocks = _assign_blocks(mains, extras, sizes, 0, random.Random(0))
+    by_block = [dict(sorted(collections.Counter(s.get("condition") or "" for s in b).items(),
+                            key=lambda kv: _cond_key(kv[0]))) for b in blocks]
+    desc = "；".join(f"第{i + 1}块 {len(b)} 个（" + " / ".join(f"{c} {n}" for c, n in by_block[i].items()) + "）"
+                    for i, b in enumerate(blocks))
+    warns = []
+    per_cond = collections.Counter(s.get("condition") or "" for s in mains)
+    few = [f"{c} {n}" for c, n in per_cond.items() if 0 < n < len(sizes)]
+    if few:
+        warns.append(f"平衡顺序：分成 {len(sizes)} 块，但这些条件的场景数少于块数（{'、'.join(few)}），"
+                     "有的块里没有该条件")
+    return {"n_blocks": len(sizes), "target_sizes": sizes, "block_sizes": [len(b) for b in blocks],
+            "by_block": by_block, "desc": desc, "warnings": warns}
 
 
 def _violations(items: list) -> int:
@@ -352,17 +651,32 @@ def _n_breaks(n: int, break_every) -> int:
     return (max(0, n - 1) // k) if k > 0 else 0
 
 
+def _n_main(n: int, items: list | None) -> int:
+    """正式试次数（休息按它算）：给了 items 时不算练习 / 结束刺激。"""
+    return sum(1 for s in items if is_main(s)) if items is not None else n
+
+
+def _posed_s(p: dict) -> float:
+    """表演校准名义时长：说明卡 + 每段（准备 + hold + 放松）。posed_reps=0 时为 0。"""
+    reps = int(p.get("posed_reps", 0) or 0)
+    if reps <= 0:
+        return 0.0
+    unit = float(p.get("posed_hold_s", 0) or 0) + float(p.get("posed_relax_s", 0) or 0) + float(p.get("posed_lead_s", 0) or 0)
+    return float(p.get("posed_intro_s", 0) or 0) + reps * 7 * unit
+
+
 def estimate_s(p: dict, n: int, items: list | None = None) -> float:
     """整场名义时长（按每个刺激的试次模板估；没给 items 时按 n 个图片线试次、自评 15 秒估）。
+    含指导语（开放时长按 INSTRUCTIONS_EST_S 估）、表演说明卡 / 准备时间、结束静息；练习 / 结束刺激按各自模板。
     不算重看、长恢复、加载等待；更现实的范围见 estimate_range。"""
     if items is not None:
         trials = sum(trialtypes.estimate_s(s, p) for s in items)
     else:
         trials = n * (p["fixation_s"] + p["stimulus_s"] + 15 + p["recovery_s"])
-    posed = int(p.get("posed_reps", 0)) * 7 * (p.get("posed_hold_s", 0) + p.get("posed_relax_s", 0))
-    breaks = _n_breaks(n, p.get("break_every")) * (float(p.get("break_s") or 0)
-                                                    + float(p.get("rest_after_break_s") or 0))
-    return p["rest_s"] + posed + trials + breaks
+    breaks = _n_breaks(_n_main(n, items), p.get("break_every")) * (float(p.get("break_s") or 0)
+                                                                   + float(p.get("rest_after_break_s") or 0))
+    instr = INSTRUCTIONS_EST_S["nominal"] if p.get("instructions") else 0.0
+    return p["rest_s"] + instr + _posed_s(p) + trials + breaks + float(p.get("rest_end_s") or 0)
 
 
 # ── 时长范围（estimate_range）的经验参数 ──
@@ -387,12 +701,15 @@ def estimate_range(p: dict, items: list) -> dict:
       requeue_s        requeue_bad 时每个试次以 REQUEUE_P（0.10 / 0.25）的概率重看一遍
       load_s           头显加载 / 准备：LOAD_S（视频 1.5、图片 0.5、其他 1.0 s；upper ×2）+ 收尾 2 s
       posed_retry_s    表演补做：POSED_RETRY_P（0.1 / 1.0）× 每段时长
-      breaks_s / rest_after_break_s   按重排后的试次数算休息次数
-    默认 20 个场景的视频线流程：名义 ≈ 1358 s，expected ≈ 1740 s，upper ≈ 2440 s。
+      breaks_s / rest_after_break_s   按重排后的正式试次数算休息次数
+      instructions_s   指导语卡片（开放时长）：INSTRUCTIONS_EST_S 90 / 180 s；posed_s 含说明卡与每段准备时间；
+      rest_end_s       结束静息。练习 / 结束刺激按各自模板算进 trials_s，不延长恢复、不重排。
+    默认 20 个场景的视频线流程（v3 之前的流程）：名义 ≈ 1358 s，expected ≈ 1740 s，upper ≈ 2440 s。
     不含戴头显、预缓存、问卷等准备时间（约 15–20 分钟）。p 可以是流程（protocol.json）或本场 settings。
     """
     q = {**DEFAULTS, **(p or {})}
     n = len(items)
+    n_main = _n_main(n, items)
     plans = [trialtypes.estimate_plan(s, q) for s in items]
     posed_n = int(q.get("posed_reps") or 0) * 7
     posed_unit = float(q.get("posed_hold_s") or 0) + float(q.get("posed_relax_s") or 0)
@@ -409,15 +726,18 @@ def estimate_range(p: dict, items: list) -> dict:
             trials += pl["fixation_s"] + pl["stimulus_s"] + r_nom + pl["recovery_s"]
             rating_extra += r_case - r_nom
             load += ld
+            if not is_main(s):                  # 练习 / 结束刺激：不延长恢复、不重排
+                continue
             if thr and pl["rating"] != "none":
                 prob = LONG_P[case].get(s.get("condition") or "", LONG_P_OTHER[case])
                 long_rec += prob * max(0.0, rec_long - pl["recovery_s"])
             unit_sum += pl["fixation_s"] + pl["stimulus_s"] + r_case + pl["recovery_s"] + ld
-        n_case = n + (int(round(n * REQUEUE_P[case])) if requeue else 0)
+        n_case = n_main + (int(round(n_main * REQUEUE_P[case])) if requeue else 0)
         nb = _n_breaks(n_case, q.get("break_every"))
         parts = {
+            "instructions_s": INSTRUCTIONS_EST_S[case] if q.get("instructions") else 0.0,
             "rest_s": float(q.get("rest_s") or 0),
-            "posed_s": posed_n * posed_unit,
+            "posed_s": _posed_s(q),
             "posed_retry_s": posed_n * POSED_RETRY_P[case] * posed_unit,
             "trials_s": trials,
             "rating_extra_s": rating_extra,
@@ -426,6 +746,7 @@ def estimate_range(p: dict, items: list) -> dict:
             "load_s": load + (FLUSH_S if n else 0.0),
             "breaks_s": nb * float(q.get("break_s") or 0),
             "rest_after_break_s": nb * float(q.get("rest_after_break_s") or 0),
+            "rest_end_s": float(q.get("rest_end_s") or 0),
         }
         out[f"{case}_s"] = round(sum(parts.values()), 1)
         out["parts" if case == "expected" else "parts_upper"] = {k: round(v, 1) for k, v in parts.items()}

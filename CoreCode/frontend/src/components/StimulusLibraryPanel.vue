@@ -16,7 +16,7 @@
         <span class="conn-badge" :class="feaOk ? 'conn-ok' : 'conn-off'" :title="feaDetail">
           <span class="conn-dot"></span>FEA {{ feaText }}
         </span>
-        <span v-if="pb.auto_pause_reason && pb.mode === 'sequence'" class="conn-badge conn-off"><span class="conn-dot"></span>{{ T.autoPauseTitle }}</span>
+        <span v-if="pb.auto_pause_reason && pb.mode === 'sequence'" class="conn-badge conn-off"><span class="conn-dot"></span>{{ pb.auto_pause_reason === 'subject_request' ? T.subjectPauseTitle : T.autoPauseTitle }}</span>
       </div>
     </div>
 
@@ -309,7 +309,8 @@
           </div>
           <div class="grid4">
             <label class="field"><span class="field-label">{{ T.order }}</span>
-              <select v-model="pf.order" class="ctrl-select">
+              <select v-model="pf.order" class="ctrl-select" :title="T.orderHint">
+                <option v-if="protoV3 || pf.order === 'balanced'" value="balanced">{{ T.orderBalanced }}</option>
                 <option value="random">{{ T.orderRandom }}</option>
                 <option value="fixed">{{ T.orderFixed }}</option>
               </select></label>
@@ -318,7 +319,14 @@
                 <option value="image">{{ T.image }}</option>
                 <option value="video">{{ T.video }}</option>
               </select></label>
+            <label class="field"><span class="field-label" :title="T.headsetLangHint">{{ T.headsetLang }}</span>
+              <select v-model="pf.headset_lang" class="ctrl-select" :title="T.headsetLangHint">
+                <option value="ja">日本語</option>
+                <option value="zh">中文</option>
+                <option value="en">English</option>
+              </select></label>
           </div>
+          <p v-if="pf.headset_lang !== 'ja'" class="warn small">⚠ {{ T.headsetLangNotJa }}</p>
           <div class="grid4">
             <label class="field"><span class="field-label">{{ T.rest }}</span>
               <input v-model.number="pf.rest_s" type="number" min="0" class="ctrl-num" /></label>
@@ -355,14 +363,65 @@
             <label><input v-model="pf.ask_intensity" type="checkbox" /> {{ T.askIntensity }}</label>
             <label><input v-model="pf.requeue_bad" type="checkbox" /> {{ T.requeueBad }}</label>
           </div>
+
+          <!-- 会话结构（规格 v3 A1）：指导语 / 练习 / 结束静息 / 表演校准位置 / 情绪恢复刺激 / 暂停后重取基线。旧后端没有这些字段时不显示 -->
+          <template v-if="protoV3">
+            <div class="sec-title small-title">{{ T.structTitle }}</div>
+            <p class="hint">{{ T.structHint }}</p>
+            <div class="grid4">
+              <label class="check" :title="T.instructionsHint"><input v-model="pf.instructions" type="checkbox" /> {{ T.instructionsOn }}</label>
+              <label class="field"><span class="field-label" :title="T.posedPositionHint">{{ T.posedPosition }}</span>
+                <select v-model="pf.posed_position" class="ctrl-select" :title="T.posedPositionHint">
+                  <option value="end">{{ T.posedPosEnd }}</option>
+                  <option value="start">{{ T.posedPosStart }}</option>
+                </select></label>
+              <label class="field"><span class="field-label">{{ T.posedIntro }}</span>
+                <input v-model.number="pf.posed_intro_s" type="number" min="0" max="60" class="ctrl-num" /></label>
+              <label class="field"><span class="field-label" :title="T.posedLeadHint">{{ T.posedLead }}</span>
+                <input v-model.number="pf.posed_lead_s" type="number" min="0" max="5" step="0.5" class="ctrl-num" :title="T.posedLeadHint" /></label>
+              <label class="field"><span class="field-label" :title="T.restEndHint">{{ T.restEnd }}</span>
+                <input v-model.number="pf.rest_end_s" type="number" min="0" max="600" class="ctrl-num" :title="T.restEndHint" /></label>
+              <label class="field"><span class="field-label" :title="T.rebaselineHint">{{ T.rebaseline }}</span>
+                <input v-model.number="pf.rebaseline_after_pause_s" type="number" min="0" max="600" class="ctrl-num" :title="T.rebaselineHint" /></label>
+              <label class="field"><span class="field-label">{{ T.closingS }}</span>
+                <input v-model.number="pf.closing_s" type="number" min="10" max="300" class="ctrl-num" /></label>
+            </div>
+            <div v-for="pk in PICK_KINDS" :key="pk.key" class="field">
+              <span class="field-label">{{ T[pk.title] }}</span>
+              <p class="hint">{{ T[pk.hint] }}</p>
+              <div class="row tight">
+                <span v-for="id in pf[pk.key]" :key="id" class="tag chip" :class="pickIdClass(id)" :title="id">{{ pickIdLabel(id) }}
+                  <button class="chip-x" :title="T.remove" @click="toggle(pf[pk.key], id)">✕</button></span>
+                <span v-if="!pf[pk.key].length" class="muted small">{{ T.noneSet }}</span>
+              </div>
+              <div class="row">
+                <select v-model="pick[pk.key]" class="ctrl-select pick-select">
+                  <option value="">{{ T.pickPair.replace('{line}', lineLabel(pf.line)) }}</option>
+                  <optgroup v-for="g in pairGroups" :key="g.cond" :label="`${g.cond} · ${condLabel(g.cond)}`">
+                    <option v-for="m in g.items" :key="m.pair_id" :value="m.pair_id" :disabled="!pairPickable(m)">{{ pairOptLabel(m) }}</option>
+                  </optgroup>
+                </select>
+                <button class="mini" :disabled="!pick[pk.key]" @click="addPick(pk.key)">{{ T.add }}</button>
+              </div>
+            </div>
+            <p v-for="(w, i) in pickWarnings" :key="'pw' + i" class="warn small">⚠ {{ w }}</p>
+            <div class="field">
+              <div class="row tight"><span class="field-label" :title="T.qReqHint">{{ T.qReqTitle }}</span>
+                <button v-for="k in qReqOptions" :key="k" class="preset-btn" :class="{ active: pf.questionnaires_required.includes(k) }"
+                        @click="toggle(pf.questionnaires_required, k)">{{ k }}</button></div>
+              <p class="hint">{{ T.qReqHint }}</p>
+            </div>
+            <div class="row">
+              <span class="field-label">{{ T.releaseTitle }}</span>
+              <span v-if="pf.stimulus_release" class="tag good-tag mono">{{ pf.stimulus_release }}</span>
+              <span v-else class="tag warn">{{ T.releaseNone }}</span>
+              <span class="muted small">{{ T.releaseHint }}</span>
+            </div>
+          </template>
+
           <div class="flow-line">
-            <span class="step">{{ T.phases.rest }} {{ pf.rest_s }}s</span> →
-            <template v-if="pf.posed_reps"><span class="step">{{ T.phases.posed }} {{ pf.posed_reps }}×7</span> →</template>
-            <span class="step loop">[ {{ T.phases.fixation }} {{ pf.fixation_s }}s → {{ T.phases.stimulus }} {{ pf.stimulus_s }}s →
-              {{ T.phases.rating }} → {{ T.phases.recovery }} {{ pf.recovery_s }}s ] × {{ pf.scene_ids.length + pf.extra_ids.length }}</span>
-            <template v-if="Number(pf.break_every)">（{{ T.breakEveryShort.replace('{n}', pf.break_every).replace('{s}', pf.break_s)
-              }}<template v-if="Number(pf.rest_after_break_s)"> + {{ T.phases.rest }} {{ pf.rest_after_break_s }}s</template>）</template> →
-            <span class="step">{{ T.phases.done }}</span>
+            <template v-for="(s, i) in flowSteps" :key="i"><span class="step" :class="s.cls || ''">{{ s.text }}</span><template
+              v-if="i < flowSteps.length - 1"> → </template></template>
           </div>
           <div class="row">
             <button class="btn-primary" @click="saveProto">{{ T.save }}</button>
@@ -407,12 +466,59 @@
           </template>
           <p v-else class="good">✓ {{ T.ready }}：{{ proto.n_trials }} {{ T.trials }} · <span :title="estPartsTitle">{{ protoEstText }}</span></p>
           <p v-for="(w, i) in proto.warnings || []" :key="'w' + i" class="warn">⚠ {{ w }}</p>
+          <!-- 平衡顺序的分块（规格 v3 A3）：每块每条件的正式试次数，差 ≤ 1 -->
+          <template v-if="balanceRows">
+            <div class="sec-title small-title">{{ T.balanceTitle }}</div>
+            <table class="tbl narrow">
+              <thead><tr><th>{{ T.block }}</th><th v-for="c in balanceConds" :key="c">{{ c }}</th><th>{{ T.total }}</th></tr></thead>
+              <tbody>
+                <tr v-for="(r, i) in balanceRows" :key="i">
+                  <td>{{ i + 1 }}</td><td v-for="c in balanceConds" :key="c">{{ r[c] ?? 0 }}</td>
+                  <td>{{ balanceConds.reduce((a, c) => a + (r[c] || 0), 0) }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <p class="muted small">{{ T.balanceHint }}</p>
+          </template>
           <p class="muted small">{{ T.estSetupNote }}</p>
         </section>
       </template>
 
       <!-- ═════════ ⑤ 运行实验 ═════════ -->
       <template v-if="tab === 'run'">
+        <!-- 上一场的结论（规格 v3 H2）：取会话列表里这一场的 qc，刷新页面也不丢（pb.run / localStorage 记着是哪一场） -->
+        <section v-if="endTarget" class="sec end-sec">
+          <div class="banner" :class="endBannerClass">
+            <span>{{ T.lastRunDone }} <b class="mono">{{ endTarget.subject_id }} / {{ endTarget.session_id }}</b></span>
+            <template v-if="endRow">
+              <span :class="sessStatusClass(endRow)">{{ T.sessStatus[sessStatusKey(endRow)] || sessStatusKey(endRow) }}<template
+                v-if="endRow.stop_reason"> · {{ T.stopReasons[endRow.stop_reason] || endRow.stop_reason }}</template></span>
+              <span v-if="endQc?.verdict" class="tag big-tag" :class="verdictClass(endQc.verdict)">{{ T.verdicts[endQc.verdict] || endQc.verdict }}</span>
+              <span v-if="endQc">{{ T.usable }} <b>{{ endQc.usable_trials }}</b>/{{ endQc.planned_main ?? endQc.n_trials }}
+                <template v-if="endQc.subject_usable_total != null"> · {{ T.subjUsableTotal.replace('{n}', endQc.subject_usable_total).replace('{min}', minTrials) }}</template>
+                <template v-if="qualityDist(endRow)"> · {{ qualityDist(endRow) }}</template>
+                <template v-if="endQc.n_auto_pause"> · ⏸×{{ endQc.n_auto_pause }}</template>
+                <template v-if="endQc.posed_classes_ok != null"> · <span :class="endQc.posed_classes_ok < 7 ? 'warn' : ''">{{ T.posedClasses.replace('{n}', endQc.posed_classes_ok) }}</span></template>
+                <template v-else-if="endQc.n_posed"> · <span :class="posedClass(endQc)">{{ posedText(endQc) }}</span></template></span>
+            </template>
+            <span v-else class="muted small">{{ T.endLoading }}</span>
+            <span class="spacer"></span>
+            <button v-if="endRow && canResume(endRow)" class="mini" :class="{ accent: endQc?.verdict === 'resume_recommended' }"
+                    :disabled="busy || pb.mode === 'sequence'" @click="prepareResume(endRow)">{{ T.resumeRun }}</button>
+            <button v-if="endRow" class="mini" @click="openSession(endRow, true)">{{ T.openReview }}</button>
+            <button class="mini" @click="openQuestionnaire(endTarget, 'post')">{{ T.enterQn }}</button>
+            <button class="icon-btn" :title="T.dismiss" @click="dismissEnd">✕</button>
+          </div>
+          <ul v-if="endQc?.verdict_reasons?.length" class="reasons">
+            <li v-for="(r, i) in endQc.verdict_reasons" :key="i">{{ r }}</li>
+          </ul>
+          <p v-if="endQc?.missing_stimuli?.length" class="muted small">{{ T.missingStimuli }}{{ endQc.missing_stimuli.join('、') }}</p>
+          <div v-if="qnTagsFor(endTarget.subject_id).length" class="row tight">
+            <span class="field-label">{{ T.qnRequired }}</span>
+            <span v-for="q in qnTagsFor(endTarget.subject_id)" :key="q.key" class="tag" :class="q.cls" :title="q.title">{{ q.text }}</span>
+          </div>
+        </section>
+
         <!-- 头显状态 + 开始前检查（/preflight 每 2 秒一次） -->
         <section class="sec">
           <div class="row">
@@ -422,7 +528,9 @@
             <button class="icon-btn" :disabled="pb.mode === 'sequence'" @click="loadPreflight(); loadProto()">↻</button>
           </div>
           <div class="kv-row">
-            <span><b>{{ T.hsApp }}</b> {{ hs.app_version || '–' }}<span v-if="hs.instance_id" class="mono"> #{{ hs.instance_id }}</span></span>
+            <span><b>{{ T.hsApp }}</b> {{ hs.app_version || '–' }}<span v-if="hs.instance_id" class="mono"> #{{ hs.instance_id }}</span><span
+              v-if="hs.build_rev" class="mono" :class="String(hs.build_rev).endsWith('-dirty') ? 'warn' : 'muted'" :title="[hs.device_model, hs.os_version].filter(Boolean).join(' · ')"> @{{ hs.build_rev }}</span></span>
+            <span><b>{{ T.hsCtrl }}</b> <span :class="ctrlClass" :title="T.hsCtrlHint">{{ ctrlText }}</span></span>
             <span><b>{{ T.hsUrl }}</b> <span class="mono">{{ hs.backend_url || '–' }}</span></span>
             <span><b>{{ T.hsTransport }}</b> {{ transportText }}</span>
             <span><b>{{ T.hsBattery }}</b> <span :class="batteryLow ? 'bad' : ''">{{ batteryText }}</span></span>
@@ -479,6 +587,7 @@
             <span v-if="resumeTarget.line" class="tag" :class="resumeTarget.line === 'video' ? 'line-video' : ''">{{ lineLabel(resumeTarget.line) }}</span>
             <button class="mini" :disabled="busy" @click="resumeTarget = null">{{ T.cancel }}</button>
           </div>
+          <template v-if="pb.mode !== 'sequence'">
           <div class="grid4">
             <label class="field"><span class="field-label">{{ T.subject }}</span>
               <input v-model="subjectId" class="ctrl-num wide" placeholder="p01" :disabled="!!resumeTarget" /></label>
@@ -486,15 +595,28 @@
               <button class="mini" @click="subjectId = suggestedId">{{ suggestedId }}</button></div>
             <label class="field"><span class="field-label">{{ T.seed }}</span>
               <input v-model.number="runSeed" type="number" min="-1" class="ctrl-num" :disabled="!!resumeTarget" /></label>
+            <label v-if="!resumeTarget" class="field"><span class="field-label" :title="T.cbHint">cb_index</span>
+              <input v-model="cbIndexOverride" type="number" min="0" step="1" class="ctrl-num" :placeholder="cbAuto != null ? String(cbAuto) : ''" :title="T.cbHint" /></label>
           </div>
           <p v-if="!resumeTarget && subjectId.trim() && !startSubject" class="bad small">{{ T.idInvalid }}</p>
           <p v-else-if="!resumeTarget && startSubject && startSubject !== subjectId.trim()" class="muted small">
             {{ T.idNormalized.replace('{id}', startSubject) }}</p>
+          <p v-if="!resumeTarget" class="muted small">{{ T.cbAuto.replace('{n}', cbAuto ?? '–') }}<template
+            v-if="protoRaw && protoRaw.order !== 'balanced'"> · {{ T.cbOnlyBalanced }}</template></p>
+
+          <!-- 用途（规格 v3 E：formal / pilot / norming，替换原来的 pilot 勾选框；pilot 字段照旧发） -->
+          <div class="row purpose-row">
+            <span class="field-label">{{ T.purpose }}</span>
+            <label v-for="k in PURPOSES" :key="k" class="check"><input v-model="purpose" type="radio" :value="k" :disabled="!!resumeTarget" /> {{ T.purposeOpts[k] }}</label>
+            <span v-if="purposeEff === 'formal'" class="tag formal-badge">{{ T.formalBadge }}</span>
+            <span class="muted small">{{ T.purposeHints[purposeEff] }}</span>
+          </div>
+
           <details class="fold" open>
             <summary>{{ T.subjInfo }}</summary>
             <div class="grid4">
               <label class="field"><span class="field-label">{{ T.siAge }}</span>
-                <input v-model.number="subjInfo.age" type="number" min="0" max="120" class="ctrl-num" /></label>
+                <input v-model.number="subjInfo.age" type="number" min="16" max="99" step="1" class="ctrl-num" /></label>
               <label class="field"><span class="field-label">{{ T.siGender }}</span>
                 <select v-model="subjInfo.gender" class="ctrl-select">
                   <option value="">–</option>
@@ -515,16 +637,89 @@
                   <option :value="null">–</option>
                   <option v-for="n in 5" :key="n" :value="n">{{ n }}</option>
                 </select></label>
+              <label class="field"><span class="field-label" :title="T.siIpdHint">{{ T.siIpd }}</span>
+                <input v-model.number="subjInfo.ipd_mm" type="number" min="50" max="80" step="0.5" class="ctrl-num" :title="T.siIpdHint" /></label>
+              <label class="field"><span class="field-label">{{ T.siNativeLang }}</span>
+                <select v-model="subjInfo.native_lang" class="ctrl-select">
+                  <option value="">–</option>
+                  <option v-for="(label, k) in T.nativeLangOpts" :key="k" :value="k">{{ label }}</option>
+                </select></label>
+              <label class="field"><span class="field-label">{{ T.siJaProf }}</span>
+                <select v-model="subjInfo.ja_proficiency" class="ctrl-select">
+                  <option value="">–</option>
+                  <option v-for="(label, k) in T.jaProfOpts" :key="k" :value="k">{{ label }}</option>
+                </select></label>
+              <label class="field"><span class="field-label">{{ T.siVrExp }}</span>
+                <select v-model="subjInfo.vr_experience" class="ctrl-select">
+                  <option :value="null">–</option>
+                  <option v-for="(label, i) in T.vrExpOpts" :key="i" :value="i">{{ label }}</option>
+                </select></label>
+              <label class="field"><span class="field-label" :title="T.siEyeMakeupHint">{{ T.siEyeMakeup }}</span>
+                <select v-model="subjInfo.eye_makeup" class="ctrl-select" :title="T.siEyeMakeupHint">
+                  <option :value="null">–</option>
+                  <option :value="true">{{ T.yes }}</option>
+                  <option :value="false">{{ T.no }}</option>
+                </select></label>
+              <label class="field"><span class="field-label">{{ T.siFacialHair }}</span>
+                <select v-model="subjInfo.facial_hair" class="ctrl-select">
+                  <option :value="null">–</option>
+                  <option :value="true">{{ T.yes }}</option>
+                  <option :value="false">{{ T.no }}</option>
+                </select></label>
               <label class="field"><span class="field-label">{{ T.siOperator }}</span>
-                <input v-model="subjInfo.operator" class="ctrl-num wide" /></label>
+                <input v-model="subjInfo.operator" class="ctrl-num wide" maxlength="40" /></label>
             </div>
             <p class="muted small">{{ T.siFitHint }}</p>
             <label class="field"><span class="field-label">{{ T.siNotes }}</span>
-              <textarea v-model="subjInfo.notes" rows="2" class="ctrl-area"></textarea></label>
+              <textarea v-model="subjInfo.notes" rows="2" maxlength="500" class="ctrl-area"></textarea></label>
           </details>
-          <label class="check"><input v-model="subjInfo.consent_general" type="checkbox" /> {{ T.consentGeneral }}</label>
-          <label class="check"><input v-model="consentTier2" type="checkbox" /> {{ T.consentTier2 }}</label>
-          <label class="check"><input v-model="pilot" type="checkbox" /> {{ T.pilot }}</label>
+
+          <!-- 知情同意（规格 v3 E consent；formal 时 general + version 必填） -->
+          <div class="subblock">
+            <div class="row"><div class="sec-title small-title">{{ T.consentTitle }}</div>
+              <span v-if="purposeEff === 'formal'" class="tag bad-tag">{{ T.requiredFormal }}</span></div>
+            <div class="row">
+              <label class="check"><input v-model="subjInfo.consent.general" type="checkbox" @change="onConsentGeneral" /> {{ T.consentGeneral }}</label>
+              <label class="field inline"><span class="field-label">{{ T.consentVersion }}</span>
+                <input v-model="subjInfo.consent.version" maxlength="40" class="ctrl-num" :placeholder="T.consentVersionPh" /></label>
+              <label class="field inline"><span class="field-label">{{ T.consentDate }}</span>
+                <input v-model="subjInfo.consent.date" type="date" class="ctrl-num" /></label>
+            </div>
+            <div class="row">
+              <label class="check"><input v-model="subjInfo.consent.share_dataset" type="checkbox" /> {{ T.consentShare }}</label>
+              <label class="check"><input v-model="subjInfo.consent.secondary_use" type="checkbox" /> {{ T.consentSecondary }}</label>
+              <label class="check"><input v-model="subjInfo.consent.recontact" type="checkbox" /> {{ T.consentRecontact }}</label>
+            </div>
+            <label class="check"><input v-model="consentTier2" type="checkbox" /> {{ T.consentTier2 }}</label>
+          </div>
+
+          <!-- 筛查 7 项（规格 v3 E screening；formal 必须全部为是） -->
+          <div class="subblock">
+            <div class="row"><div class="sec-title small-title">{{ T.screenTitle }}</div>
+              <span v-if="purposeEff === 'formal'" class="tag bad-tag">{{ T.requiredFormal }}</span>
+              <span class="muted small">{{ T.screenHint }}</span></div>
+            <div class="check-grid">
+              <label v-for="k in SCREEN_KEYS" :key="k" class="check"><input v-model="subjInfo.screening[k]" type="checkbox" /> {{ T.screenItems[k] }}</label>
+            </div>
+          </div>
+
+          <!-- 开始前清单（规格 v3 E checklist：勾选时记 ts_ms；必做 5 项 formal 必须全部完成） -->
+          <div class="subblock">
+            <div class="row"><div class="sec-title small-title">{{ T.ckTitle }}</div>
+              <span class="muted small">{{ T.ckHint }}</span></div>
+            <div class="check-grid">
+              <label v-for="k in CK_REQUIRED" :key="k" class="check"><input type="checkbox" :checked="ckDone(k)" @change="setCk(k, $event.target.checked)" />
+                {{ T.ckItems[k] }}<span v-if="purposeEff === 'formal'" class="req-mark">*</span>
+                <span v-if="ckDone(k)" class="muted small">{{ fmtHms(subjInfo.checklist[k].ts_ms) }}</span></label>
+            </div>
+            <div class="muted small">{{ T.ckOptional }}</div>
+            <div class="check-grid">
+              <label v-for="k in CK_OPTIONAL" :key="k" class="check"><input type="checkbox" :checked="ckDone(k)" @change="setCk(k, $event.target.checked)" />
+                {{ T.ckItems[k] }}<span v-if="ckDone(k)" class="muted small">{{ fmtHms(subjInfo.checklist[k].ts_ms) }}</span></label>
+            </div>
+          </div>
+          <p v-for="(m, i) in siProblems" :key="'si' + i" class="bad small">✗ {{ m }}</p>
+          </template>
           <p v-if="startMode === 'protocol' && protoChange && pb.mode !== 'sequence'" class="warn small">
             ⚠ {{ T.protoChanged.replace('{s}', protoChange.ref) }}：{{ protoChange.items.join('；') }}</p>
           <div v-if="srvBlock && pb.mode !== 'sequence'" class="banner warnb">
@@ -534,12 +729,16 @@
           <label v-if="(pfErrors.length || srvBlock) && pb.mode !== 'sequence'" class="check force">
             <input v-model="forceStart" type="checkbox" /> {{ T.forceStart }}</label>
           <div class="row">
+            <span v-if="pb.mode !== 'sequence' && purposeEff === 'formal'" class="tag big-tag formal-badge">{{ T.formalBadge }}</span>
             <button class="btn-primary big" :disabled="startDisabled" @click="startRun">
               {{ resumeTarget ? T.resumeStart : T.startRun }}</button>
             <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="pb.paused ? doResume() : cmd('pause')">
               {{ pb.paused ? T.resume : T.pause }}</button>
-            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="run(api.seqSkip)">{{ T.skip }}</button>
+            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="run(api.seqSkip)">
+              {{ pb.phase === 'instructions' ? T.skipInstructions : T.skip }}</button>
             <button class="btn-ghost danger" :disabled="busy || pb.mode === 'idle'" @click="stopRun">{{ T.stopRun }}</button>
+            <span v-if="pb.mode !== 'sequence' && purposeEff === 'formal' && formalUnmet.length" class="bad small unmet">
+              {{ T.unmetTitle }}{{ formalUnmet.join('、') }}</span>
           </div>
           <p v-if="pb.mode === 'sequence' && pb.phase === 'stimulus' && !pb.paused" class="muted small">{{ T.pauseStimHint }}</p>
           <p v-if="pfErrors.length && !forceStart && pb.mode !== 'sequence'" class="bad small">
@@ -550,29 +749,25 @@
         <!-- 运行监控 -->
         <section v-if="pb.run" class="sec">
           <div v-if="pb.auto_pause_reason && pb.mode === 'sequence'" class="banner alert">
-            <span><b>⚠ {{ T.autoPauseTitle }}</b>：{{ T.autoPauseReasons[pb.auto_pause_reason] || pb.auto_pause_reason }}</span>
-            <span class="small">{{ T.autoPauseHint }}</span>
+            <span v-if="pb.auto_pause_reason === 'subject_request'"><b>⚠ {{ T.autoPauseReasons.subject_request }}</b></span>
+            <span v-else><b>⚠ {{ T.autoPauseTitle }}</b>：{{ T.autoPauseReasons[pb.auto_pause_reason] || pb.auto_pause_reason }}</span>
+            <span class="small">{{ pb.auto_pause_reason === 'subject_request' ? T.subjectPauseHint : T.autoPauseHint }}</span>
             <button class="btn-primary" :disabled="busy" @click="doResume()">{{ T.resume }}</button>
+            <button v-if="pb.auto_pause_reason === 'subject_request'" class="btn-ghost danger" :disabled="busy" @click="stopRun">{{ T.stopRun }}</button>
             <template v-if="resumeRefused">
               <span class="small">✗ {{ T.resumeRefused }}{{ resumeRefused.msg }}</span>
               <button class="btn-ghost danger" :disabled="busy" @click="forceResume">{{ T.forceResume }}</button>
             </template>
           </div>
           <div v-if="pb.write_warning" class="banner warnb">⚠ {{ T.writeWarning }}：{{ pb.write_warning }}</div>
-          <div v-if="lastRunRow && pb.mode !== 'sequence'" class="banner info">
-            <span>{{ T.lastRunDone }} <b class="mono">{{ lastRunRow.subject_id }} / {{ lastRunRow.session_id }}</b></span>
-            <span v-if="lastRunRow.qc">{{ T.usable }} <b>{{ lastRunRow.qc.usable_trials }}</b>/{{ lastRunRow.qc.n_trials }}
-              · {{ qualityDist(lastRunRow) }}<template v-if="lastRunRow.qc.n_auto_pause"> · ⏸×{{ lastRunRow.qc.n_auto_pause }}</template>
-              <template v-if="lastRunRow.qc.n_focus_lost"> · {{ T.focusLostShort }}×{{ lastRunRow.qc.n_focus_lost }}</template>
-              <template v-if="lastRunRow.qc.n_posed"> · <span :class="posedClass(lastRunRow.qc)">{{ posedText(lastRunRow.qc) }}</span></template></span>
-            <button class="mini" @click="openSession(lastRunRow, true)">{{ T.lastRunReview }}</button>
-          </div>
           <div class="row">
-            <span class="tag big-tag">{{ T.phases[pb.phase] || pb.phase }}</span>
+            <span class="tag big-tag">{{ T.phases[pb.phase] || pb.phase }}<template
+              v-if="pb.phase === 'done' && pb.end_status && pb.end_status !== 'done'">（{{ T.endStatus[pb.end_status] || pb.end_status }}）</template></span>
             <span class="tag" :class="runLine === 'video' ? 'line-video' : ''">{{ runLineText }}</span>
-            <span v-if="pb.stimulus">{{ curScene }}</span>
-            <span class="muted">{{ pb.run.subject_id }} · {{ T.trial }} {{ pb.run.index }}/{{ pb.run.total }}</span>
-            <span v-if="pb.run.pilot" class="tag warn">pilot</span>
+            <span v-if="pb.stimulus">{{ curScene }}<span v-if="classTag(pb.stimulus)" class="tag warn">{{ classTag(pb.stimulus) }}</span></span>
+            <span class="muted">{{ pb.run.subject_id }} · {{ T.trial }} {{ pb.run.index }}/{{ pb.run.total }}<template
+              v-if="pb.run.n_main != null">（{{ T.runCounts.replace('{m}', pb.run.n_main).replace('{p}', pb.run.n_practice || 0).replace('{c}', pb.run.n_closing || 0) }}）</template></span>
+            <span v-if="runPurpose" class="tag" :class="runPurpose === 'formal' ? 'formal-badge' : 'warn'">{{ T.purposeOpts[runPurpose] || runPurpose }}</span>
             <span v-if="pb.paused" class="tag warn">{{ T.paused }}</span>
             <span v-if="pb.recording" class="tag rec">● REC</span>
           </div>
@@ -583,6 +778,7 @@
             <span><b>{{ T.hsFocus }}</b> <span :class="focusClass" :title="T.hsFocusHint">{{ focusText }}</span></span>
             <span><b>{{ T.hsTransport }}</b> {{ transportText }}</span>
             <span><b>{{ T.hsBattery }}</b> <span :class="batteryLow ? 'bad' : ''">{{ batteryText }}</span></span>
+            <span><b>{{ T.hsCtrl }}</b> <span :class="ctrlClass" :title="T.hsCtrlHint">{{ ctrlText }}</span></span>
             <span><b>{{ T.backlog }}</b> <span :class="hs.backlog > 300 ? 'warn' : ''">{{ hs.backlog ?? '–' }}</span></span>
             <span><b>{{ T.dropped }}</b> <span :class="hs.dropped ? 'bad' : ''">{{ hs.dropped ?? '–' }}</span></span>
           </div>
@@ -590,6 +786,26 @@
             <div class="progress-fill" :style="{ width: phasePct + '%' }"></div>
           </div>
           <p v-if="pb.waiting_headset" class="muted">{{ T.waitingHeadset }}</p>
+          <p v-if="pb.phase === 'instructions'" class="muted">{{ T.instructionsWait }}
+            <span class="muted small">{{ T.ratingElapsed }} {{ fmtClock(pb.phase_elapsed_s) }}</span></p>
+          <p v-if="pb.phase === 'rest' && pb.mode === 'sequence'" class="muted small">{{ T.restHint }}</p>
+
+          <!-- 运行中标注（规格 v3 B2）：写进 events.csv（op_note），事后剔除说话 / 咳嗽等片段；FMS 0–20 -->
+          <div v-if="pb.mode === 'sequence'" class="notes">
+            <div class="row tight">
+              <span class="field-label" :title="T.noteHint">{{ T.noteTitle }}</span>
+              <button v-for="k in NOTE_KINDS" :key="k" class="mini" :disabled="noteBusy" @click="addNote(k)">{{ T.noteKinds[k] }}</button>
+              <input v-model="noteText" class="ctrl-num note-text" maxlength="300" :placeholder="T.notePh" @keydown.enter.prevent="addNote('other')" />
+            </div>
+            <div class="row tight">
+              <span class="field-label" :title="T.fmsHint">FMS</span>
+              <input v-model="fmsVal" type="number" min="0" max="20" step="1" class="ctrl-num fms" :title="T.fmsHint" @keydown.enter.prevent="fmsValid && addNote('fms')" />
+              <button class="mini" :disabled="noteBusy || !fmsValid" @click="addNote('fms')">{{ T.noteFms }}</button>
+              <span class="muted small">{{ T.fmsHint }}</span>
+              <span v-if="noteMsg" :class="noteMsg.ok ? 'good small' : 'bad small'">{{ noteMsg.text }}</span>
+            </div>
+            <div v-if="notesLog.length" class="muted small">{{ notesLog.map(noteLogText).join(' · ') }}</div>
+          </div>
           <template v-if="pb.phase === 'rating'">
             <p class="muted">{{ T.waitingRating }}
               <span :class="ratingSlow ? 'warn' : ''">{{ T.ratingElapsed }} {{ fmtClock(pb.phase_elapsed_s) }}</span></p>
@@ -620,7 +836,8 @@
               <th>{{ T.valence }}</th><th>{{ T.arousal }}</th><th>{{ T.emotion }}</th><th>FEA</th></tr></thead>
             <tbody>
               <tr v-for="it in seqList" :key="it.trial" :class="{ cur: it.trial === pb.run.index && pb.mode === 'sequence' }">
-                <td>{{ it.trial }}</td><td>{{ it.scene_no ? `${T.scenePrefix}${it.scene_no} ` : '' }}{{ it.scene_name || it.stimulus_id }}</td>
+                <td>{{ it.trial }}</td><td>{{ it.scene_no ? `${T.scenePrefix}${it.scene_no} ` : '' }}{{ it.scene_name || it.stimulus_id }}
+                  <span v-if="classTag(it)" class="tag warn">{{ classTag(it) }}</span></td>
                 <td>{{ it.condition }}</td><td>{{ T.itemStatus[it.status] || it.status }}</td>
                 <td>{{ it.rating?.valence ?? '' }}</td><td>{{ it.rating?.arousal ?? '' }}</td>
                 <td>{{ it.rating?.label7 ? (T.emo7[it.rating.label7] || it.rating.label7) : '' }}{{ it.rating?.intensity ? ` ·${it.rating.intensity}` : '' }}</td>
@@ -646,7 +863,21 @@
       <!-- ═════════ ⑥ 数据 ═════════ -->
       <template v-if="tab === 'data'">
         <section class="sec">
-          <div class="row"><div class="sec-title">{{ T.sessions }}</div><button class="icon-btn" @click="loadData">↻</button></div>
+          <div class="row"><div class="sec-title">{{ T.sessions }}</div><button class="icon-btn" @click="loadData">↻</button>
+            <span class="spacer"></span>
+            <!-- 备份（规格 v3 G）：复制到 conf.ini [backup] targets 并按 manifest 校验；实验运行中不能备份 -->
+            <button class="mini accent" :disabled="bk.unsupported || bkBusy || bk.running || pb.mode === 'sequence'"
+                    :title="pb.mode === 'sequence' ? T.backupDuringRun : T.backupHint" @click="startBackup">{{ T.backupBtn }}</button>
+            <span class="small" :class="bkSummary.cls" :title="bkSummary.title">{{ bkSummary.text }}</span>
+          </div>
+          <p v-if="bkErr" class="bad small">{{ bkErr }}</p>
+          <details v-if="bk.raw" class="fold">
+            <summary>{{ T.backupDetail }}</summary>
+            <div v-if="bkTargets.length" class="row tight">
+              <span v-for="(x, i) in bkTargets" :key="i" class="tag" :class="x.cls" :title="x.title">{{ x.text }}</span>
+            </div>
+            <pre class="code">{{ JSON.stringify(bk.raw, null, 2) }}</pre>
+          </details>
           <p v-if="!sessions.length" class="muted">{{ T.noSessions }}</p>
           <table v-else class="tbl">
             <thead><tr><th>{{ T.subject }}</th><th>{{ T.session }}</th><th>{{ T.status }}</th><th>{{ T.usable }}</th>
@@ -658,13 +889,21 @@
                 <td><span class="mono">{{ s.session_id }}</span>
                   <div class="row tight">
                     <span v-if="s.kind === 'compare'" class="tag">{{ T.kindCompare }}</span>
-                    <span v-if="isPilot(s)" class="tag warn">pilot</span>
+                    <span v-if="sessPurpose(s)" class="tag" :class="sessPurpose(s) === 'formal' ? 'formal-badge' : 'warn'">{{ T.purposeShort[sessPurpose(s)] || sessPurpose(s) }}</span>
+                    <span v-if="isPilot(s) && !['pilot', 'norming'].includes(sessPurpose(s))" class="tag warn">pilot</span>
                     <span v-if="s.review?.exclude" class="tag bad-tag" :title="s.review.exclude_reason || ''">{{ T.excludedTag }}</span>
+                    <span v-if="s.review?.withdrawn" class="tag bad-tag" :title="s.review.withdrawn_reason || ''">{{ T.withdrawnTag }}</span>
+                    <span v-if="s.backup" class="tag" :class="s.backup.ok ? 'good-tag' : 'muted-tag'"
+                          :title="s.backup.ts_ms ? fmtTime(s.backup.ts_ms) : ''">{{ s.backup.ok ? T.backedUp : T.notBackedUp }}</span>
                     <span v-if="s.resumed_from" class="tag" :title="s.resumed_from">{{ T.resumedTag }}</span>
                     <span v-if="forcedList(s).length" class="tag warn" :title="forcedList(s).join(', ')">{{ T.forcedTag }}</span>
                   </div></td>
-                <td :class="sessStatusClass(s)">{{ T.sessStatus[sessStatusKey(s)] || sessStatusKey(s) }}</td>
-                <td class="nowrap"><template v-if="s.qc"><b>{{ s.qc.usable_trials ?? '–' }}</b>/{{ s.qc.n_trials ?? s.n_trials }}
+                <td><span :class="sessStatusClass(s)">{{ T.sessStatus[sessStatusKey(s)] || sessStatusKey(s) }}</span>
+                  <div v-if="s.stop_reason" class="muted small" :title="s.stop_note || ''">{{ T.stopReasons[s.stop_reason] || s.stop_reason }}</div>
+                  <div v-if="s.qc?.verdict" class="small" :class="s.qc.verdict === 'ok' ? 'good' : 'warn'"
+                       :title="(s.qc.verdict_reasons || []).join('；')">{{ T.verdicts[s.qc.verdict] || s.qc.verdict }}</div></td>
+                <td class="nowrap"><template v-if="s.qc"><b>{{ s.qc.usable_trials ?? '–' }}</b>/<span
+                  :title="s.qc.planned_main != null ? T.plannedMainHint : ''">{{ s.qc.planned_main ?? s.qc.n_trials ?? s.n_trials }}</span>
                   <div class="muted small">{{ T.rated }} {{ s.qc.n_rated ?? s.n_rated }}</div>
                   <div v-if="s.qc.n_posed" class="small" :class="posedClass(s.qc)" :title="T.posedHint">{{ posedText(s.qc) }}</div></template>
                   <template v-else>–<div class="muted small">{{ T.rated }} {{ s.n_rated }}/{{ s.n_trials }}</div></template></td>
@@ -677,8 +916,9 @@
                 <td class="nowrap"><button class="mini" @click="openSession(s)">{{ T.detail }}</button>
                   <button class="mini" :class="s.review?.exclude ? '' : 'danger'" @click="toggleExclude(s)">
                     {{ s.review?.exclude ? T.unexclude : T.exclude }}</button>
-                  <button v-if="s.status !== 'done' && (s.kind || 'protocol') === 'protocol'" class="mini"
-                          :disabled="busy || pb.mode === 'sequence'" @click="prepareResume(s)">{{ T.resumeRun }}</button></td>
+                  <button v-if="canResume(s)" class="mini" :class="{ accent: s.qc?.verdict === 'resume_recommended' }"
+                          :disabled="busy || pb.mode === 'sequence'" @click="prepareResume(s)">{{ T.resumeRun }}</button>
+                  <button class="mini" @click="openQuestionnaire(s, 'post')">{{ T.qnShort }}</button></td>
               </tr>
             </tbody>
           </table>
@@ -699,6 +939,13 @@
                 <input v-if="rv.exclude" v-model="rv.exclude_reason" class="ctrl-num reason" :placeholder="T.excludeReason" />
                 <label class="check"><input v-model="rv.pilot" type="checkbox" /> {{ T.pilotShort }}</label>
               </div>
+              <!-- 撤回同意（规格 v3 I：数据脚本当作 exclude，skip 原因 withdrawn） -->
+              <div class="row">
+                <label class="check withdrawn"><input v-model="rv.withdrawn" type="checkbox" /> {{ T.withdrawnLabel }}</label>
+                <input v-if="rv.withdrawn" v-model="rv.withdrawn_reason" class="ctrl-num reason" maxlength="500" :placeholder="T.withdrawnReason" />
+              </div>
+              <p v-if="rv.withdrawn" class="warn small">{{ T.withdrawnHint }}</p>
+              <p class="muted small">{{ T.qnLegacyHint }}</p>
               <div class="grid4">
                 <label v-for="k in QN_KEYS" :key="k" class="field"><span class="field-label">{{ T.qn[k] }}</span>
                   <input v-model.number="rv.q[k]" type="number" step="any" class="ctrl-num" /></label>
@@ -718,7 +965,7 @@
               <tbody>
                 <tr v-for="it in detailTrials" :key="it.trial">
                   <td>{{ it.trial }}</td>
-                  <td>{{ trialName(it) }}<div class="muted small">{{ it.condition }}</div></td>
+                  <td>{{ trialName(it) }}<span v-if="classTag(it)" class="tag warn">{{ classTag(it) }}</span><div class="muted small">{{ it.condition }}</div></td>
                   <td :class="qualityClass(it.quality)">{{ it.quality ? (T.quality[it.quality] || it.quality) : '–' }}</td>
                   <td>{{ it.attempt ?? '–' }}</td>
                   <td :class="it.exposed == null ? 'muted' : ''">{{ exposedMark(it) }}</td>
@@ -762,16 +1009,25 @@
           </div>
         </section>
 
+        <div ref="qnAnchor"></div>
+        <QuestionnairePanel :T="T" :lang="lang" :subjects="qnSubjects" :sessions="sessions" :required="qnRequiredList"
+                            :target="qnTarget" :operator="subjInfo.operator" @saved="onQnSaved" />
+
         <section v-if="subjectSummary.length" class="sec">
-          <div class="sec-title">{{ T.bySubject }}</div>
+          <div class="row"><div class="sec-title">{{ T.bySubject }}</div><button class="icon-btn" @click="loadQnSummaries">↻</button></div>
           <p class="hint">{{ T.bySubjectHint.replace('{n}', minTrials) }}</p>
           <table class="tbl">
-            <thead><tr><th>{{ T.subject }}</th><th>{{ T.nSessions }}</th><th>{{ T.usable }}</th><th>{{ T.excludedSess }}</th></tr></thead>
+            <thead><tr><th>{{ T.subject }}</th><th>{{ T.nSessions }}</th><th>{{ T.usable }}</th><th>{{ T.excludedSess }}</th>
+              <th v-if="qnSupported !== false" :title="T.qnColHint">{{ T.qnCol }}</th></tr></thead>
             <tbody>
               <tr v-for="x in subjectSummary" :key="x.key">
                 <td>{{ x.subject_id }}</td><td>{{ x.n_sessions }}</td>
                 <td :class="x.hasQc ? (x.usable >= minTrials ? 'good' : 'bad') : ''">{{ x.hasQc ? x.usable : '–' }}</td>
                 <td>{{ x.excluded || '' }}</td>
+                <td v-if="qnSupported !== false"><div class="row tight">
+                  <span v-for="q in qnTagsFor(x.subject_id)" :key="q.key" class="tag" :class="q.cls" :title="q.title">{{ q.text }}</span>
+                  <button class="mini" @click="openQuestionnaire({ subject_id: x.subject_id }, 'pre')">{{ T.qnShort }}</button>
+                </div></td>
               </tr>
             </tbody>
           </table>
@@ -823,6 +1079,11 @@
               </select></label>
           </div>
           <p class="hint">{{ T.groupHint }}</p>
+          <div class="row purpose-row">
+            <span class="field-label">{{ T.purpose }}</span>
+            <label v-for="k in PURPOSES" :key="k" class="check"><input v-model="purpose" type="radio" :value="k" /> {{ T.purposeOpts[k] }}</label>
+            <span class="muted small">{{ T.cmpPurposeHint }}</span>
+          </div>
           <p v-if="subjectId.trim() && !startSubject" class="bad small">{{ T.idInvalid }}</p>
           <p v-else-if="startSubject && startSubject !== subjectId.trim()" class="muted small">
             {{ T.idNormalized.replace('{id}', startSubject) }}</p>
@@ -877,6 +1138,27 @@
       </template>
     </div>
 
+    <!-- 停止对话框（规格 v3 B1）：原因 + 备注写进 stop 事件与 meta.stop_reason / stop_note -->
+    <div v-if="stopDlg.open" class="overlay" @click.self="stopDlg.open = false">
+      <div class="dlg">
+        <div class="sec-title">{{ T.stopTitle }}</div>
+        <p class="hint">{{ T.stopConfirm }}</p>
+        <div class="field">
+          <span class="field-label">{{ T.stopReasonLabel }}</span>
+          <label v-for="k in STOP_REASONS" :key="k" class="check"><input v-model="stopDlg.reason" type="radio" :value="k" />
+            {{ T.stopReasons[k] }}</label>
+        </div>
+        <label class="field"><span class="field-label">{{ T.stopNote }}</span>
+          <textarea v-model="stopDlg.note" rows="3" maxlength="500" class="ctrl-area" :placeholder="T.stopNotePh"></textarea></label>
+        <p v-if="['sickness', 'distress'].includes(stopDlg.reason)" class="warn small">{{ T.stopCareHint }}</p>
+        <div class="row">
+          <button class="btn-primary danger-bg" :disabled="busy || !stopDlg.reason" @click="confirmStop">{{ T.stopRun }}</button>
+          <button class="btn-ghost" :disabled="busy" @click="stopDlg.open = false">{{ T.cancel }}</button>
+          <span v-if="!stopDlg.reason" class="muted small">{{ T.stopPickReason }}</span>
+        </div>
+      </div>
+    </div>
+
     <div v-if="videoSrc" class="overlay" @click.self="videoSrc = null">
       <div class="video-box">
         <video :src="videoSrc" controls autoplay loop muted class="video"></video>
@@ -888,11 +1170,31 @@
 </template>
 
 <script setup>
-import { computed, defineAsyncComponent, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
+import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import * as api from '../api/stimlib.js'
 import { createHeadsetViewLink } from '../api/headsetRtc.js'
+import QuestionnairePanel from './QuestionnairePanel.vue'
 
 const PanoramaViewer = defineAsyncComponent(() => import('./PanoramaViewer.vue'))
+
+// ── 规格 v3（2026-11-25）：会话用途 / 同意 / 筛查 / 开始前清单 / 停止原因 / 运行中标注 / 问卷 ──
+const PURPOSES = ['formal', 'pilot', 'norming']
+const SCREEN_KEYS = ['age_ok', 'no_epilepsy', 'no_severe_motion_sickness', 'no_heart_condition', 'not_pregnant',
+  'no_alcohol_today', 'vision_ok']
+const CK_REQUIRED = ['consent_signed', 'screening_done', 'ipd_fit', 'et_calibrated', 'instructions_read']
+const CK_OPTIONAL = ['panas_pre_done', 'ssq_pre_done', 'boundary_set', 'hygiene_done']
+const STOP_REASONS = ['participant_request', 'sickness', 'distress', 'technical', 'operator', 'other']
+const NOTE_KINDS = ['talk', 'cough', 'laugh', 'adjust', 'noise', 'sickness', 'other']
+const QN_REQ_DEFAULT = ['pre:panas', 'pre:ssq', 'post:panas', 'post:ssq', 'post:ipq']
+// ④ 练习 / 情绪恢复刺激的选择器（从刺激库的图片对里选，按当前 line 拼成 "<pair>:<line>"）
+const PICK_KINDS = [{ key: 'practice_ids', title: 'practiceTitle', hint: 'practiceHint' },
+  { key: 'closing_ids', title: 'closingTitle', hint: 'closingHint' }]
+// 这几项开始前检查取决于 start body 的 subject_info（GET /preflight 看不到）：页面按表单自己算，开始时后端按 body 再查
+const LOCAL_PF_KEYS = ['consent', 'screening', 'checklist']
+const LAST_RUN_KEY = 'stimlib.lastRun'
+const END_DISMISS_KEY = 'stimlib.endDismissed'
+const lsGet = (k) => { try { return JSON.parse(localStorage.getItem(k) || 'null') } catch { return null } }
+const lsSet = (k, v) => { try { localStorage.setItem(k, JSON.stringify(v)) } catch { /* 隐私模式 */ } }
 
 // 7 类固定顺序，与 config.TRAIN_CLASSES / fea_emotion._EN_ORDER / Unity EmotionKeys 一致
 const EMO7 = ['angry', 'disgust', 'fear', 'happy', 'neutral', 'sad', 'surprise']
@@ -908,7 +1210,7 @@ const TRAIN_CMDS = [
 const FEA_MIN_HZ = 25          // 与后端 preflight fea_hz 检查同一门槛
 // 依赖「要播放的列表」的检查。/preflight 只按 ④ 当前流程计算；续跑 / 对比评定实际播放的列表不同，
 // 这几项在页面上不拦开始，开始时由后端按实际列表再查（未通过返回 400「开始前检查未通过：…」）
-const PLAYLIST_KEYS = ['cache', 'protocol', 'trials']
+const PLAYLIST_KEYS = ['cache', 'protocol', 'trials', 'stimulus_release', 'video_review']
 const SRV_PF_PREFIX = '开始前检查未通过'
 const RATING_SLOW_S = 60       // 自评超过这么久提示可以代评
 const MIN_TRIALS_DEFAULT = 14  // 后端 protocol.MIN_TRIALS；/preflight 返回 min_trials 时以后端为准
@@ -922,6 +1224,7 @@ const tab = ref((() => { try { return localStorage.getItem(TAB_KEY) || 'scenes' 
 watch(tab, (t) => {
   try { localStorage.setItem(TAB_KEY, t) } catch { /* 隐私模式 */ }
   if (t === 'data' || t === 'cmp') loadData()
+  if (t === 'data') { loadBackup(); loadProto() }      // 问卷必填项来自 protocol.questionnaires_required
   if (t === 'proto' || t === 'run') loadProto()
   if (t === 'pick' || t === 'scenes') refreshAll()
   if (t === 'run') { loadSessions(); loadScenes() }   // 选图可能在 ③ 改过：开始前要和最近一场比较
@@ -940,6 +1243,7 @@ const fmtSigned = (v, d = 3) => (v == null ? '–' : (v >= 0 ? '+' : '') + Numbe
 const pct = (v) => (v == null ? '–' : `${Math.round(v * 100)}%`)
 const fmtSec = (s) => (s >= 3600 ? `${(s / 3600).toFixed(1)}h` : s >= 60 ? `${Math.round(s / 60)}min` : `${Math.round(s)}s`)
 const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString() : '')
+const fmtHms = (ms) => (ms ? new Date(ms).toLocaleTimeString() : '')
 const fmtClock = (s) => {
   if (s == null || !Number.isFinite(Number(s))) return '–'
   const t = Math.max(0, Math.round(Number(s)))
@@ -1206,10 +1510,129 @@ async function genVideoSelected() {
 }
 
 // ── ④ 实验流程 ──
-const pf = reactive({ scene_ids: [], order: 'random', line: 'image', rest_s: 60, fixation_s: 5, stimulus_s: 30,
+const pf = reactive({ scene_ids: [], order: 'balanced', line: 'image', rest_s: 60, fixation_s: 5, stimulus_s: 30,
   rating_timeout_s: 0, recovery_s: 10, posed_reps: 2, posed_hold_s: 4, posed_relax_s: 3, break_every: 0, break_s: 120,
   rest_after_break_s: 0, long_recovery_arousal: 7, recovery_long_s: 30, require_label7: true, ask_intensity: true, min_fea_coverage: 0.8,
-  requeue_bad: true, max_attempts: 2, extra_ids: [], templates: {} })
+  requeue_bad: true, max_attempts: 2, extra_ids: [], templates: {}, headset_lang: 'ja',
+  // 规格 v3 A1（旧后端没有这些键：页面上不显示，PUT 时后端忽略）
+  instructions: true, practice_ids: [], posed_position: 'end', posed_intro_s: 8, posed_lead_s: 1, rest_end_s: 60,
+  closing_ids: [], closing_s: 60, rebaseline_after_pause_s: 60, stimulus_release: '',
+  questionnaires_required: [...QN_REQ_DEFAULT] })
+// 列表型字段：后端缺省 / 给了 null 时保持数组（模板里直接 .length / .includes）
+const PF_LIST_KEYS = ['scene_ids', 'extra_ids', 'practice_ids', 'closing_ids', 'questionnaires_required']
+// 后端是否认识规格 v3 的流程字段（GET /protocol 的 protocol 里有 rest_end_s）
+const protoV3 = computed(() => !!protoRaw.value && typeof protoRaw.value === 'object' && 'rest_end_s' in protoRaw.value)
+// 问卷必填项：protocol.questionnaires_required（旧后端没有 → 缺省 5 项）
+const qReqOptions = computed(() => [...new Set([...QN_REQ_DEFAULT, ...(pf.questionnaires_required || [])])])
+
+// ④ 练习 / 情绪恢复刺激：刺激库里的对，按 line 拼 id
+const pick = reactive({ practice_ids: '', closing_ids: '' })
+const pairGroups = computed(() => {
+  const order = options.conditions.map((c) => c.key)
+  const by = {}
+  for (const m of items.value) (by[m.condition || '?'] ||= []).push(m)
+  const keys = [...order.filter((k) => by[k]), ...Object.keys(by).filter((k) => !order.includes(k))]
+  return keys.map((cond) => ({ cond,
+    items: by[cond].slice().sort((a, b) => String(a.pair_id).localeCompare(String(b.pair_id), undefined, { numeric: true })) }))
+})
+const pairPickable = (m) => m.qc !== 'reject' && (pf.line !== 'video' || hasVideo(m))
+function pairOptLabel(m) {
+  const sc = m.scene_id ? sceneName(m.scene_id) : ''
+  const sel = scenes.value.some((s) => s.selected_pair === m.pair_id) ? ` ★${T.value.selectedOk}` : ''
+  const nv = pf.line === 'video' && !hasVideo(m) ? ` (${T.value.noVideo})` : m.qc === 'reject' ? ` (${T.value.reject})` : ''
+  return `${sc ? sc + ' · ' : ''}${m.pair_id}${sel}${nv}`
+}
+function addPick(key) {
+  const pair = pick[key]
+  if (!pair) return
+  const id = `${pair}:${pf.line}`
+  if (!pf[key].includes(id)) pf[key].push(id)
+  pick[key] = ''
+}
+function splitPickId(id) {
+  const s = String(id || '')
+  const i = s.lastIndexOf(':')
+  return i > 0 ? { pair: s.slice(0, i), line: s.slice(i + 1) } : { pair: s, line: '' }
+}
+function pickIdLabel(id) {
+  const { pair, line } = splitPickId(id)
+  const m = itemById.value[pair]
+  if (!m) return id
+  const sc = m.scene_id ? sceneName(m.scene_id) : ''
+  return `${sc ? sc + ' · ' : ''}${pair}${LINE_KEYS.includes(line) ? ' · ' + lineLabel(line) : ''}`
+}
+function pickIdClass(id) {
+  const { pair, line } = splitPickId(id)
+  if (!itemById.value[pair]) return catalog.value.some((c) => c.id === id) ? '' : 'bad-tag'
+  return LINE_KEYS.includes(line) && line !== pf.line ? 'warn' : ''
+}
+// 练习 / 恢复刺激的问题：库里找不到、线与本场不同、是某个正式场景的已选图（受试者会先看到正式刺激）、两边都选了
+const pickWarnings = computed(() => {
+  const t = T.value
+  const out = []
+  if (!items.value.length) return out
+  const wanted = pf.scene_ids.length ? pf.scene_ids : scenes.value.map((s) => s.id)
+  const mainPairs = new Set(wanted.map((id) => scenes.value.find((s) => s.id === id)?.selected_pair).filter(Boolean))
+  for (const key of ['practice_ids', 'closing_ids']) {
+    for (const id of pf[key] || []) {
+      const { pair, line } = splitPickId(id)
+      const m = itemById.value[pair]
+      if (!m) {
+        if (!catalog.value.some((c) => c.id === id)) out.push(t.pickMissing.replace('{id}', id))
+        continue
+      }
+      if (LINE_KEYS.includes(line) && line !== pf.line) out.push(t.pickLineMismatch.replace('{id}', id).replace('{line}', lineLabel(pf.line)))
+      if (mainPairs.has(pair)) out.push(t.pickIsMain.replace('{id}', id))
+    }
+  }
+  for (const id of pf.practice_ids || []) if ((pf.closing_ids || []).includes(id)) out.push(t.pickBoth.replace('{id}', id))
+  return out
+})
+// ④ 流程示意（与后端 _seq_loop 的顺序一致，规格 v3 A1）
+const flowSteps = computed(() => {
+  const t = T.value
+  const P = t.phases
+  const v3 = protoV3.value
+  const out = []
+  if (v3 && pf.instructions) out.push({ text: P.instructions })
+  if (Number(pf.rest_s)) out.push({ text: `${P.rest} ${pf.rest_s}s` })
+  const posedOn = Number(pf.posed_reps) > 0
+  const posedTxt = `${v3 && Number(pf.posed_intro_s) ? P.posed_intro + ' + ' : ''}${P.posed} ${pf.posed_reps}×7`
+  if (posedOn && (!v3 || pf.posed_position === 'start')) out.push({ text: posedTxt })
+  if (v3 && pf.practice_ids.length) out.push({ text: `${t.practiceShort} ×${pf.practice_ids.length}` })
+  let loop = `[ ${P.fixation} ${pf.fixation_s}s → ${P.stimulus} ${pf.stimulus_s}s → ${P.rating} → ${P.recovery} ${pf.recovery_s}s ]`
+    + ` × ${pf.scene_ids.length + pf.extra_ids.length}`
+  if (Number(pf.break_every)) {
+    loop += `（${t.breakEveryShort.replace('{n}', pf.break_every).replace('{s}', pf.break_s)}`
+      + (Number(pf.rest_after_break_s) ? ` + ${P.rest} ${pf.rest_after_break_s}s` : '') + '）'
+  }
+  out.push({ text: loop, cls: 'loop' })
+  if (v3 && Number(pf.rest_end_s)) out.push({ text: `${t.restEndShort} ${pf.rest_end_s}s` })
+  if (posedOn && v3 && pf.posed_position !== 'start') out.push({ text: posedTxt })
+  if (v3 && pf.closing_ids.length) out.push({ text: `${t.closingShort} ×${pf.closing_ids.length}（${pf.closing_s}s）` })
+  out.push({ text: P.done })
+  return out
+})
+// 平衡顺序的分块（GET /protocol 的 balance / blocks；字段名规格未定，按几种可能的形状宽松解析）
+function normBalance(b) {
+  if (!b || typeof b !== 'object') return null
+  const blocks = Array.isArray(b) ? b : Array.isArray(b.blocks) ? b.blocks : Array.isArray(b.per_block) ? b.per_block : null
+  if (!blocks || !blocks.length) return null
+  return blocks.map((x) => {
+    let src = x && typeof x === 'object' ? x : {}
+    if (src.counts && typeof src.counts === 'object') src = src.counts
+    else if (src.by_condition && typeof src.by_condition === 'object') src = src.by_condition
+    return Object.fromEntries(Object.entries(src)
+      .filter(([, v]) => typeof v === 'number' && Number.isFinite(v)).map(([k, v]) => [k, v]))
+  })
+}
+const balanceRows = computed(() => normBalance(proto.balance))
+const balanceConds = computed(() => {
+  const rows = balanceRows.value || []
+  const present = new Set(rows.flatMap((r) => Object.keys(r)))
+  const known = options.conditions.map((c) => c.key).filter((k) => present.has(k))
+  return known.length ? known : [...present]
+})
 const catalog = ref([])
 async function loadCatalog() {
   try { catalog.value = (await api.listCatalog()).items || [] } catch { /* 忽略 */ }
@@ -1221,17 +1644,20 @@ async function patchCat(c, body) {
     await loadProto()
   } catch (e) { protoErr.value = e.message }
 }
-const proto = reactive({ problems: [], warnings: [], n_trials: 0, estimate_s: 0, estimate: null })
+const proto = reactive({ problems: [], warnings: [], n_trials: 0, estimate_s: 0, estimate: null, balance: null })
 const protoRaw = ref(null)          // 后端当前保存的流程（protocol.get()，与 meta.protocol 同源；pf 里可能有未保存的改动）
 const protoErr = ref('')
 const protoSaved = ref(false)
 // warnings：protocol.resolve() 的非阻断提示（如计划试次数 < MIN_TRIALS、视频线复核 / 时长）；旧后端没有该字段。
 // estimate：protocol.estimate_range() = {nominal_s, expected_s, upper_s, parts{…}}；旧后端没有，只有名义值 estimate_s
 const protoInfo = (r) => ({ problems: r.problems || [], warnings: r.warnings || [], n_trials: r.n_trials, estimate_s: r.estimate_s,
-  estimate: r.estimate && typeof r.estimate === 'object' ? r.estimate : null })
+  estimate: r.estimate && typeof r.estimate === 'object' ? r.estimate : null,
+  balance: r.balance ?? r.balanced ?? r.blocks ?? null })
 const LINE_KEYS = ['image', 'video']
+// 头显（受试者）语言：protocol.headset_lang，缺省 ja（旧后端没有该字段时也按 ja 显示）
+const HEADSET_LANG_LABEL = { ja: '日本語', zh: '中文', en: 'English' }
 const lineLabel = (l) => (l === 'video' ? T.value.lineVideo : T.value.lineImage)
-const orderLabel = (o) => (o === 'fixed' ? T.value.orderFixed : T.value.orderRandom)
+const orderLabel = (o) => (o === 'fixed' ? T.value.orderFixed : o === 'balanced' ? T.value.orderBalanced : T.value.orderRandom)
 // 开始时实际用的是后端保存的流程（protoRaw），不是 pf 里没保存的改动
 const protoLine = computed(() => (LINE_KEYS.includes(protoRaw.value?.line) ? protoRaw.value.line : 'image'))
 const protoSceneCount = computed(() => {
@@ -1278,6 +1704,7 @@ async function loadProto() {
     const r = await api.getProtocol()
     if (r.protocol && typeof r.protocol === 'object') protoRaw.value = r.protocol
     Object.assign(pf, r.protocol)
+    for (const k of PF_LIST_KEYS) if (!Array.isArray(pf[k])) pf[k] = k === 'questionnaires_required' ? [...QN_REQ_DEFAULT] : []
     if (!pf.scene_ids.length) pf.scene_ids = scenes.value.map((s) => s.id)
     Object.assign(proto, protoInfo(r))
   } catch { /* 忽略 */ }
@@ -1285,7 +1712,9 @@ async function loadProto() {
 async function saveProto() {
   protoErr.value = ''
   try {
-    const r = await api.saveProtocol(JSON.parse(JSON.stringify(pf)))
+    const body = JSON.parse(JSON.stringify(pf))
+    delete body.stimulus_release        // 只读：由 freeze_stimuli.py --set-protocol 设置，页面不回写（免得把刚冻结的版本盖掉）
+    const r = await api.saveProtocol(body)
     if (r.protocol && typeof r.protocol === 'object') protoRaw.value = r.protocol
     Object.assign(proto, protoInfo(r))
     protoSaved.value = true
@@ -1306,12 +1735,26 @@ const runErr = ref('')
 const subjectId = ref('')
 const runSeed = ref(-1)
 const consentTier2 = ref(false)
-const pilot = ref(false)
+// 会话用途（规格 v3 E）：formal（正式）/ pilot（试运行）/ norming（常模评定）。start body 同时发 pilot = purpose != formal
+const purpose = ref('formal')
+const cbIndexOverride = ref('')     // 留空 = 后端自动取（已有正式会话的其他受试者数）
 const forceStart = ref(false)
-const resumeTarget = ref(null)      // 续跑：⑥ 里点「续跑」的那一场 {subject_id, session_id, seed}
-const blankInfo = () => ({ age: null, gender: '', handedness: '', glasses: '', headset_fit: null,
-  consent_general: false, operator: '', notes: '' })
+const resumeTarget = ref(null)      // 续跑：⑥ 里点「续跑」的那一场 {subject_id, session_id, seed, purpose}
+const blankConsent = () => ({ general: false, version: '', date: '', share_dataset: false, secondary_use: false, recontact: false })
+const blankInfo = () => ({ age: null, gender: '', handedness: '', glasses: '', headset_fit: null, ipd_mm: null,
+  native_lang: '', ja_proficiency: '', vr_experience: null, eye_makeup: null, facial_hair: null, operator: '', notes: '',
+  consent: blankConsent(), screening: Object.fromEntries(SCREEN_KEYS.map((k) => [k, false])), checklist: {} })
 const subjInfo = reactive(blankInfo())
+// 续跑沿用原会话的用途
+const purposeEff = computed(() => (resumeTarget.value?.purpose && PURPOSES.includes(resumeTarget.value.purpose)
+  ? resumeTarget.value.purpose : purpose.value))
+const ckDone = (k) => subjInfo.checklist?.[k]?.done === true
+function setCk(k, done) { subjInfo.checklist[k] = { done: !!done, ts_ms: Date.now() } }
+function todayStr() {
+  const d = new Date()
+  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
+}
+function onConsentGeneral() { if (subjInfo.consent.general && !subjInfo.consent.date) subjInfo.consent.date = todayStr() }
 const seqList = ref([])
 const phasePct = computed(() => (pb.phase_duration_s ? Math.min(100, Math.round((pb.phase_elapsed_s / pb.phase_duration_s) * 100)) : 0))
 const curScene = computed(() => {
@@ -1326,23 +1769,74 @@ const startMode = computed(() => (tab.value === 'cmp' ? 'compare' : resumeTarget
 // 并统一小写（Windows 目录不分大小写，p01 与 P01 会落进同一文件夹）
 const startSubject = computed(() => subjectId.value.normalize('NFKC').replace(/[^A-Za-z0-9_-]/g, '').toLowerCase())
 const numOrNull = (v) => (v === '' || v == null || !Number.isFinite(Number(v)) ? null : Number(v))
+const triOrNull = (v) => (v === true ? true : v === false ? false : null)
+/** start body 的 subject_info（规格 v3 E；后端白名单 + 类型校验）。consent_general 是旧字段 = consent.general 的副本。 */
 function subjectInfoBody() {
+  const si = subjInfo
+  const c = si.consent || {}
+  const consent = { general: !!c.general, version: String(c.version || '').trim().slice(0, 40),
+    date: /^\d{4}-\d{2}-\d{2}$/.test(c.date || '') ? c.date : '', share_dataset: !!c.share_dataset,
+    secondary_use: !!c.secondary_use, recontact: !!c.recontact }
+  const checklist = {}
+  for (const k of [...CK_REQUIRED, ...CK_OPTIONAL]) {
+    const e = si.checklist?.[k]
+    if (e && typeof e === 'object') checklist[k] = { done: !!e.done, ts_ms: Math.round(Number(e.ts_ms) || 0) }
+  }
   return {
-    age: numOrNull(subjInfo.age), gender: subjInfo.gender, handedness: subjInfo.handedness, glasses: subjInfo.glasses,
-    headset_fit: numOrNull(subjInfo.headset_fit), consent_general: !!subjInfo.consent_general,
-    operator: String(subjInfo.operator || '').trim(), notes: String(subjInfo.notes || '').trim(),
+    age: numOrNull(si.age), gender: si.gender || '', handedness: si.handedness || '', glasses: si.glasses || '',
+    headset_fit: numOrNull(si.headset_fit), ipd_mm: numOrNull(si.ipd_mm), native_lang: si.native_lang || '',
+    ja_proficiency: si.ja_proficiency || '', vr_experience: numOrNull(si.vr_experience),
+    eye_makeup: triOrNull(si.eye_makeup), facial_hair: triOrNull(si.facial_hair),
+    operator: String(si.operator || '').trim().slice(0, 40), notes: String(si.notes || '').trim().slice(0, 500),
+    consent, screening: Object.fromEntries(SCREEN_KEYS.map((k) => [k, si.screening?.[k] === true])), checklist,
+    consent_general: consent.general,
   }
 }
-// 一场结束后清空受试者 ID / tier-2 同意 / 表单（O9）；操作员不是受试者信息，保留
+// 表单里填的值是否在后端接受的范围内（越界后端返回 400；这里先拦）
+const siProblems = computed(() => {
+  const t = T.value
+  const out = []
+  const age = numOrNull(subjInfo.age)
+  if (age != null && (!Number.isInteger(age) || age < 16 || age > 99)) out.push(t.siAgeRange)
+  const ipd = numOrNull(subjInfo.ipd_mm)
+  if (ipd != null && (ipd < 50 || ipd > 80)) out.push(t.siIpdRange)
+  return out
+})
+/** 把会话 meta 里的 subject_info 填回表单（续跑用）。清单是每场的操作步骤：只保留「已签同意书 / 已筛查」两项，
+ *  其余（IPD、眼动校准、指导语…）续跑前要重新做、重新勾。 */
+function fillSubjInfo(si) {
+  const op = subjInfo.operator
+  const ver = subjInfo.consent?.version || ''
+  Object.assign(subjInfo, blankInfo(), { operator: op })
+  subjInfo.consent.version = ver
+  if (!si || typeof si !== 'object') return
+  for (const k of Object.keys(blankInfo())) {
+    if (['consent', 'screening', 'checklist'].includes(k)) continue
+    if (si[k] != null && si[k] !== '') subjInfo[k] = si[k]
+  }
+  if (si.consent && typeof si.consent === 'object') Object.assign(subjInfo.consent, si.consent)
+  else if (si.consent_general != null) subjInfo.consent.general = !!si.consent_general
+  if (si.screening && typeof si.screening === 'object') {
+    for (const k of SCREEN_KEYS) subjInfo.screening[k] = si.screening[k] === true
+  }
+  for (const k of ['consent_signed', 'screening_done']) {
+    const e = si.checklist?.[k]
+    if (e && typeof e === 'object' && e.done) subjInfo.checklist[k] = { done: true, ts_ms: Number(e.ts_ms) || 0 }
+  }
+}
+// 一场结束后清空受试者 ID / tier-2 同意 / 表单（O9）；操作员和同意书版本（所有受试者同一版）不是受试者信息，保留
 function resetSubjectForm() {
   const op = subjInfo.operator
+  const ver = subjInfo.consent?.version || ''
   subjectId.value = ''
   consentTier2.value = false
-  pilot.value = false
+  purpose.value = 'formal'
+  cbIndexOverride.value = ''
   forceStart.value = false
   resumeTarget.value = null
   srvPf.value = null
   Object.assign(subjInfo, blankInfo(), { operator: op })
+  subjInfo.consent.version = ver
 }
 
 // ── 头显状态（/playback/headset；新字段在旧后端上缺失时显示「–」）──
@@ -1387,6 +1881,30 @@ const focusText = computed(() => {
   return hs.app_focus === true ? '✓' : hs.app_focus === false ? `✗ ${t.focusLost}` : '–'
 })
 const focusClass = computed(() => (hs.app_paused === true || hs.app_focus === false ? 'bad' : hs.app_focus === true ? 'good' : ''))
+// 手柄（规格 v3 C：ctrl_r / ctrl_l 连接，ctrl_*_batt 电量 0–100 或 null）；旧 App 不报 = 「–」
+function ctrlSide(side) {
+  const c = hs[`ctrl_${side}`]
+  if (c == null) return null
+  return { on: c === true, batt: numOrNull(hs[`ctrl_${side}_batt`]) }
+}
+const ctrlText = computed(() => {
+  const t = T.value
+  const r = ctrlSide('r')
+  const l = ctrlSide('l')
+  if (!r && !l) return '–'
+  const f = (x, name) => (x ? `${name} ${x.on ? '✓' : '✗'}${x.on && x.batt != null ? ` ${Math.round(x.batt)}%` : ''}` : `${name} –`)
+  return `${f(r, t.ctrlR)} · ${f(l, t.ctrlL)}`
+})
+// 与 preflight controllers 同一口径：两只都没连 → 红；惯用手（左利手看左手，其余看右手）没连或任一电量 < 20 → 黄
+const ctrlClass = computed(() => {
+  const r = ctrlSide('r')
+  const l = ctrlSide('l')
+  if (!r && !l) return ''
+  if (r && !r.on && l && !l.on) return 'bad'
+  const main = subjInfo.handedness === 'left' ? l : r
+  if ((main && !main.on) || [r, l].some((x) => x && x.on && x.batt != null && x.batt < 20)) return 'warn'
+  return 'good'
+})
 // 头显正在下载的刺激（dl_id / dl_progress 0..1，-1 = 未知）
 const dlPctText = computed(() => {
   const p = Number(hs.dl_progress)
@@ -1419,15 +1937,15 @@ const ratingSlow = computed(() => pb.phase === 'rating' && (Number(pb.phase_elap
 
 // ── 开始前检查（GET /api/stimlib/preflight，每 2 秒）──
 const PRE_EMPTY = { planned_trials: null, min_trials: null, est_minutes: null, est_expected_minutes: null,
-  est_upper_minutes: null, warnings: null }
+  est_upper_minutes: null, warnings: null, cb_index: null }
 const pre = reactive({ loaded: false, legacy: false, err: '', ok: null, checks: [], subject_sessions: [], ...PRE_EMPTY })
 const pfSubject = computed(() => (tab.value === 'run' && resumeTarget.value ? resumeTarget.value.subject_id : startSubject.value))
 let pfPromise = null
 let pfLegacyAt = 0
 async function fetchPreflight() {
   try {
-    const r = await api.preflight(pfSubject.value)
-    Object.assign(pre, { loaded: true, legacy: false, err: '', ok: r.ok ?? null,
+    const r = await api.preflight(pfSubject.value, purposeEff.value, resumeTarget.value?.session_id || '')
+    Object.assign(pre, { loaded: true, legacy: false, err: '', ok: r.ok ?? null, cb_index: numOrNull(r.cb_index),
       checks: Array.isArray(r.checks) ? r.checks : [], subject_sessions: r.subject_sessions || [],
       planned_trials: r.planned_trials ?? null, min_trials: r.min_trials ?? null, est_minutes: r.est_minutes ?? null,
       est_expected_minutes: r.est_expected_minutes ?? null, est_upper_minutes: r.est_upper_minutes ?? null,
@@ -1523,9 +2041,35 @@ function compareCacheCheck() {
   else msg = `${ids.length - missing.length}/${ids.length}` + (missing.length ? ` · ${t.cacheMissing}${missing.slice(0, 5).join('、')}${missing.length > 5 ? '…' : ''}` : '')
   return { key: 'cache', label: t.cmpCacheLabel, level: 'error', ok: !!ids.length && requested && !missing.length, msg }
 }
+// consent / screening / checklist 按表单本地算（规则同后端 preflight，规格 v3 D / E）。formal：error；其余：
+// consent 不检查，screening / checklist 只给 warn（pilot / norming 按宽松规则）。
+// 旧后端（GET /protocol 没有 v3 字段）不认这些规则：一律只给 warn，开始行为与以前相同
+const localChecks = computed(() => {
+  const t = T.value
+  const isFormal = purposeEff.value === 'formal'
+  const formal = isFormal && protoV3.value
+  const out = []
+  const c = subjInfo.consent || {}
+  if (isFormal) {
+    const ok = !!c.general && !!String(c.version || '').trim()
+    out.push({ key: 'consent', level: formal ? 'error' : 'warn', ok, msg: !c.general ? t.unmetConsent : ok ? '' : t.unmetConsentVersion,
+      short: !c.general ? t.unmetConsent : t.unmetConsentVersion })
+  }
+  const sMiss = SCREEN_KEYS.filter((k) => subjInfo.screening?.[k] !== true)
+  out.push({ key: 'screening', level: formal ? 'error' : 'warn', ok: !sMiss.length,
+    msg: sMiss.map((k) => t.screenItems[k] || k).join('、'), short: t.unmetScreening.replace('{n}', sMiss.length) })
+  const ckMiss = CK_REQUIRED.filter((k) => !ckDone(k))
+  out.push({ key: 'checklist', level: formal ? 'error' : 'warn', ok: !ckMiss.length,
+    msg: ckMiss.map((k) => t.ckItems[k] || k).join('、'), short: `${t.ckTitle}（${ckMiss.length}）` })
+  return out
+})
+// 正式会话开始按钮旁列出的未完成项
+const formalUnmet = computed(() => localChecks.value.filter((c) => !c.ok && c.level === 'error').map((c) => c.short || pfLabel(c)))
 const pfChecks = computed(() => {
-  const base = pre.legacy ? legacyChecks() : pre.checks
+  const base0 = pre.legacy ? legacyChecks() : pre.checks
   const mode = startMode.value
+  // compare 页没有同意 / 筛查表单：这几项交给后端在开始时按 body 判
+  const base = mode === 'compare' ? base0 : [...base0.filter((c) => !LOCAL_PF_KEYS.includes(c.key)), ...localChecks.value]
   if (mode === 'protocol') return base
   if (mode === 'resume') return base.map((c) => (PLAYLIST_KEYS.includes(c.key) ? { ...c, scoped: true } : c))
   // compare：后端对比模式没有流程 problems；缓存和试次数按对比列表在页面上算
@@ -1562,8 +2106,21 @@ function noteStartError(e) {
     runErr.value = e?.message || String(e)
   }
 }
-const startDisabled = computed(() => busy.value || pb.mode === 'sequence'
+const startDisabled = computed(() => busy.value || pb.mode === 'sequence' || siProblems.value.length > 0
   || !(resumeTarget.value || startSubject.value) || (pfErrors.value.length > 0 && !forceStart.value))
+// cb_index 自动值：/preflight 给了就用后端的；否则按会话列表估「已有正式会话的其他受试者数」（不含本人、对比评定）
+const cbAuto = computed(() => {
+  if (pre.cb_index != null) return pre.cb_index
+  const me = (pfSubject.value || '').toLowerCase()
+  const subs = new Set()
+  for (const s of sessions.value) {
+    const sid = String(s.subject_id || '').toLowerCase()
+    if (!sid || sid === me || s.kind === 'compare') continue
+    if ((s.purpose || (s.pilot ? 'pilot' : 'formal')) === 'formal') subs.add(sid)
+  }
+  return subs.size
+})
+watch(purposeEff, () => { if (tab.value === 'run' || tab.value === 'cmp') freshPreflight() })
 
 /** 开始前按最新检查结果确认：error 未过 → 需勾选强制并二次确认；后端上次按实际列表拒绝过且勾了强制 → 二次确认；
  *  受试者 ID 已有会话 → 确认。返回 {force} 或 null（取消）。 */
@@ -1643,30 +2200,36 @@ async function startRun() {
   const sid = rt ? rt.subject_id : startSubject.value
   if (!sid) return
   const t = T.value
+  if (siProblems.value.length) { runErr.value = siProblems.value.join('；'); return }
+  const pur = purposeEff.value
   const rtLine = rt?.line ? '\n' + t.resumeLineNote.replace('{line}', lineLabel(rt.line)) : ''
   if (rt && !window.confirm(t.resumeConfirm.replace('{s}', `${rt.subject_id}/${rt.session_id}`) + rtLine)) return
   busy.value = true
   try {
     const ok = await confirmPreflight({ resume: !!rt })
     if (!ok) return
-    if (!rt && !subjInfo.consent_general && !pilot.value && !window.confirm(t.noConsentConfirm)) return
+    // 正式会话的同意由 consent 检查（error）拦；试运行 / 常模评定只确认一次
+    if (!rt && !(pur === 'formal' && protoV3.value) && !subjInfo.consent.general && !window.confirm(t.noConsentConfirm)) return
     const pc = rt ? null : protoChange.value          // 研究中途改了流程 / 换了图：开始前再确认一次（O18）
     if (pc && !window.confirm(t.protoChangedConfirm.replace('{s}', pc.ref).replace('{list}', pc.items.join('\n')))) return
     // 最后确认这场跑哪条线（protocol.json 不存在时默认图片线，视频线会话不能悄悄跑成图片线）
     if (!rt) {
-      let msg = t.startConfirm.replace('{line}', lineLabel(protoLine.value)).replace('{n}', protoSceneCount.value)
+      let msg = t.startConfirm.replace('{purpose}', t.purposeOpts[pur] || pur)
+        .replace('{line}', lineLabel(protoLine.value)).replace('{n}', protoSceneCount.value)
         .replace('{order}', orderLabel(protoRaw.value?.order)).replace('{est}', preEstText.value || '–')
+        .replace('{lang}', HEADSET_LANG_LABEL[protoRaw.value?.headset_lang] || HEADSET_LANG_LABEL.ja)
       if (protoUnsaved.value) msg += '\n\n' + t.protoUnsavedConfirm
       if (!window.confirm(msg)) return
     }
     const seed = rt ? (rt.seed ?? -1) : (numOrNull(runSeed.value) ?? -1)
     const body = { kind: 'protocol', subject_id: sid, seed, consent_tier2: consentTier2.value,
-      force: ok.force, pilot: pilot.value, subject_info: subjectInfoBody() }
+      force: ok.force, purpose: pur, pilot: pur !== 'formal', subject_info: subjectInfoBody() }
     if (rt) body.resume_session = rt.session_id
+    const cb = numOrNull(cbIndexOverride.value)
+    if (!rt && cb != null && cb >= 0) body.cb_index = Math.floor(cb)      // 留空 = 后端自动取；续跑沿用原会话的
     const s = await api.seqStart(body)
     srvPf.value = null
     if (s && 'phase' in s) Object.assign(pb, s)
-    lastRun.value = null
     try { seqList.value = (await api.seqItems()).items } catch { /* 下一次轮询补上 */ }
   } catch (e) { noteStartError(e) } finally { busy.value = false }
 }
@@ -1678,13 +2241,12 @@ async function prefetchForStart() {
 }
 /** ⑥ 点「续跑」：切到 ⑤，带着这场的受试者信息，经过开始前检查后再续跑。 */
 async function prepareResume(s) {
-  resumeTarget.value = { subject_id: s.subject_id, session_id: s.session_id, seed: s.seed, stim_ids: [] }
+  const pur = PURPOSES.includes(s.purpose) ? s.purpose : (isPilot(s) ? 'pilot' : 'formal')
+  resumeTarget.value = { subject_id: s.subject_id, session_id: s.session_id, seed: s.seed, stim_ids: [], purpose: pur }
   subjectId.value = s.subject_id
-  const si = s.subject_info || {}
-  const op = subjInfo.operator
-  Object.assign(subjInfo, blankInfo(), { operator: op })
-  for (const k of Object.keys(blankInfo())) if (si[k] != null && si[k] !== '') subjInfo[k] = si[k]
-  pilot.value = isPilot(s)
+  fillSubjInfo(s.subject_info)
+  purpose.value = pur
+  cbIndexOverride.value = ''
   consentTier2.value = false           // tier-2 同意每次开始都要重新确认
   forceStart.value = false
   runErr.value = ''
@@ -1701,9 +2263,54 @@ async function prepareResume(s) {
     if (rt && sessKey(rt) === sessKey(s)) resumeTarget.value = { ...rt, stim_ids: ids, line }
   } catch { /* 拿不到详情时「预缓存」退回到按 ④ 流程 */ }
 }
+// 停止：实验运行中弹出对话框选原因 + 备注（规格 v3 B1，写 stop 事件与 meta.stop_reason / stop_note）；手动模式照旧直接停
+const stopDlg = reactive({ open: false, reason: '', note: '' })
 async function stopRun() {
-  if (pb.mode === 'sequence' && !window.confirm(T.value.stopConfirm)) return
-  await cmd('stop')
+  if (pb.mode !== 'sequence') { await cmd('stop'); return }
+  Object.assign(stopDlg, { open: true, note: '',
+    reason: pb.auto_pause_reason === 'subject_request' ? 'participant_request' : '' })
+}
+async function confirmStop() {
+  if (!stopDlg.reason) return
+  const reason = stopDlg.reason
+  const note = String(stopDlg.note || '').trim().slice(0, 500)
+  stopDlg.open = false
+  await run(() => api.stopWithReason(reason, note))
+}
+
+// 运行中标注（规格 v3 B2）：POST /sequence/note，写 events.csv op_note（src=operator）
+const noteText = ref('')
+const fmsVal = ref('')
+const noteBusy = ref(false)
+const noteMsg = ref(null)           // {ok, text}
+const notesLog = ref([])            // 本场最近几条 [{ts, kind, value, text}]
+const fmsValid = computed(() => {
+  const v = numOrNull(fmsVal.value)
+  return v != null && Number.isInteger(v) && v >= 0 && v <= 20
+})
+const noteKindLabel = (k) => (k === 'fms' ? 'FMS' : T.value.noteKinds[k] || k)
+const noteLogText = (n) => `${fmtHms(n.ts)} ${noteKindLabel(n.kind)}${n.value != null ? ' ' + n.value : ''}${n.text ? `「${n.text}」` : ''}`
+async function addNote(kind) {
+  if (noteBusy.value) return
+  const t = T.value
+  const text = String(noteText.value || '').trim().slice(0, 300)
+  const body = { kind }
+  if (text) body.text = text
+  if (kind === 'fms') {
+    if (!fmsValid.value) return
+    body.value = Number(fmsVal.value)
+  }
+  noteBusy.value = true
+  try {
+    const r = await api.seqNote(body)
+    const ts = Number(r?.ts_ms) || Date.now()
+    notesLog.value = [{ ts, kind, value: body.value ?? null, text }, ...notesLog.value].slice(0, 8)
+    noteMsg.value = { ok: true, text: t.noteSaved.replace('{k}', noteKindLabel(kind)).replace('{t}', fmtHms(ts)) }
+    noteText.value = ''
+    if (kind === 'fms') fmsVal.value = ''
+  } catch (e) {
+    noteMsg.value = { ok: false, text: e.status === 404 || e.status === 405 ? t.noteNoBackend : e.message }
+  } finally { noteBusy.value = false }
 }
 async function show(stimId) {
   try { Object.assign(pb, await api.playbackCmd('show', { stimulus_id: stimId })) } catch (e) { alert(e.message) }
@@ -1735,17 +2342,56 @@ const hsLink = createHeadsetViewLink({
 watch(hsViewOn, (on) => (on ? hsLink.start() : hsLink.stop()))
 watch(hsVideo, (el) => { if (el) el.srcObject = hsStream })
 
-// 一场结束：记下这场用于显示 QC 摘要，清空受试者表单，刷新会话列表
-const lastRun = ref(null)
-let curRun = null
-watch(() => pb.run?.session_id, (id) => { if (id) curRun = { subject_id: pb.run.subject_id, session_id: id } })
+// 一场结束：⑤ 顶部的结论横幅（规格 v3 H2）。最近一场 = pb.run（后端在本场结束后仍保留）或 localStorage 记的那一场，
+// 刷新页面 / 重启后端都不丢；结论取会话列表里该场的 qc（verdict / verdict_reasons…）。点 ✕ 收起（记住收起的是哪一场）
+const lastRun = ref(lsGet(LAST_RUN_KEY))           // {subject_id, session_id}
+const endDismissed = ref(lsGet(END_DISMISS_KEY) || '')
+watch(() => pb.run?.session_id, (id) => {
+  if (!id || !pb.run?.subject_id) return
+  const cur = { subject_id: pb.run.subject_id, session_id: id }
+  if (sessKey(lastRun.value) === sessKey(cur)) return
+  lastRun.value = cur
+  lsSet(LAST_RUN_KEY, cur)
+  notesLog.value = []
+  noteMsg.value = null
+})
 watch(() => pb.mode, (m, old) => {
   if (old === 'sequence' && m !== 'sequence') {
-    lastRun.value = curRun
     resetSubjectForm()
     loadSessions()
+    setTimeout(loadSessions, 3000)        // 收尾（manifest / 结论）可能稍晚落盘，再取一次
+    if (lastRun.value) loadQnSummary(lastRun.value.subject_id)
   }
 })
+const endTarget = computed(() => {
+  if (pb.mode === 'sequence') return null
+  const lr = lastRun.value
+  return lr && lr.session_id && endDismissed.value !== sessKey(lr) ? lr : null
+})
+function dismissEnd() {
+  endDismissed.value = sessKey(lastRun.value)
+  lsSet(END_DISMISS_KEY, endDismissed.value)
+}
+const endRow = computed(() => (endTarget.value ? sessions.value.find((s) => sessKey(s) === sessKey(endTarget.value)) || null : null))
+const endQc = computed(() => endRow.value?.qc || null)
+watch(() => sessKey(endTarget.value), (k) => {
+  if (!k) return
+  if (!endRow.value) loadSessions()
+  loadQnSummary(endTarget.value.subject_id)
+})
+const endBannerClass = computed(() => {
+  const r = endRow.value
+  if (!r) return 'info'
+  const k = sessStatusKey(r)
+  if (['error', 'aborted', 'interrupted'].includes(k)) return 'alert'
+  const v = endQc.value?.verdict
+  return (v && v !== 'ok') || k === 'stopped' ? 'warnb' : 'info'
+})
+const verdictClass = (v) => (v === 'ok' ? 'good-tag' : v === 'resume_recommended' || v === 'check_data' ? 'warn' : 'bad-tag')
+// 结论 resume_recommended（含正式试次都已完成、只差结尾部分的 end_only）一定给续跑按钮；其余没正常结束的正式实验会话也给
+// （操作员可以决定续跑，后端开始前检查把关）
+const canResume = (s) => s.qc?.verdict === 'resume_recommended'
+  || (s.status !== 'done' && (s.kind || 'protocol') === 'protocol')
 
 // ── ⑥ 数据 / ⑦ 对比 ──
 const sessions = ref([])
@@ -1753,8 +2399,8 @@ const sessDetail = ref(null)
 const sessRow = ref(null)           // 正在查看详情的那一行（带 review / qc / dir）
 const cmp = ref(null)
 const cmpGroup = ref('A')
-const sessKey = (s) => (s ? `${s.subject_id}/${s.session_id}` : '')
-const lastRunRow = computed(() => (lastRun.value ? sessions.value.find((s) => sessKey(s) === sessKey(lastRun.value)) || null : null))
+// 函数声明（会提升）：⑤ 结束横幅的 watch 在 setup 时就要用到它
+function sessKey(s) { return s ? `${s.subject_id}/${s.session_id}` : '' }
 async function loadCompare() { try { cmp.value = await api.compareLines() } catch { /* 忽略 */ } }
 async function loadSessions() {
   try {
@@ -1765,6 +2411,7 @@ async function loadSessions() {
 async function loadData() {
   await loadSessions()
   loadCompare()
+  if (tab.value === 'data') loadQnSummaries()
 }
 async function openSession(s, gotoData = false) {
   try {
@@ -1788,17 +2435,26 @@ async function startCompare() {
     const p = pf
     const s = await api.seqStart({ kind: 'compare', subject_id: sid, cb_group: cmpGroup.value,
       fixation_s: p.fixation_s, stimulus_s: p.stimulus_s, rating_timeout_s: p.rating_timeout_s,
-      recovery_s: p.recovery_s, rest_s: p.rest_s, force: ok.force, pilot: pilot.value, subject_info: subjectInfoBody() })
+      recovery_s: p.recovery_s, rest_s: p.rest_s, force: ok.force, purpose: purpose.value, pilot: purpose.value !== 'formal',
+      subject_info: subjectInfoBody() })
     srvPf.value = null
     if (s && 'phase' in s) Object.assign(pb, s)
-    lastRun.value = null
     tab.value = 'run'
   } catch (e) { noteStartError(e) } finally { busy.value = false }
 }
 
-// 会话标记：训练脚本默认跳过 review.exclude / kind=compare / pilot（接口约定 4.2）
+// 会话标记：训练脚本默认跳过 review.exclude / review.withdrawn / kind=compare / pilot（接口约定 4.2，规格 v3 I / M）
 const isPilot = (s) => !!(s?.review?.pilot ?? s?.pilot)
-const excludedFromTraining = (s) => !!s?.review?.exclude || s?.kind === 'compare' || isPilot(s)
+const excludedFromTraining = (s) => !!s?.review?.exclude || !!s?.review?.withdrawn || s?.kind === 'compare' || isPilot(s)
+// meta.purpose（规格 v3 E）；旧会话没有 purpose：pilot 会话记为 pilot，其余不显示
+const sessPurpose = (s) => (PURPOSES.includes(s?.purpose) ? s.purpose : s?.pilot ? 'pilot' : '')
+// 这场跑的用途（新后端 run.purpose；旧后端只有 pilot）
+const runPurpose = computed(() => (PURPOSES.includes(pb.run?.purpose) ? pb.run.purpose : pb.run?.pilot ? 'pilot' : ''))
+// 练习 / 情绪恢复试次（trial_class = practice / closing，规格 v3 A2）：不进训练，表里加标记
+function classTag(it) {
+  const c = it?.trial_class ?? it?.stimulus?.trial_class
+  return c === 'practice' ? T.value.practiceTag : c === 'closing' ? T.value.closingTag : ''
+}
 const forcedList = (s) => (Array.isArray(s?.forced_checks) ? s.forced_checks : [])
   .map((c) => (typeof c === 'string' ? c : c?.key || JSON.stringify(c)))
 // meta 里还是 running、但不是正在跑的这场 → 进程中断留下的（O19）
@@ -1810,7 +2466,7 @@ function sessStatusClass(s) {
   const k = sessStatusKey(s)
   return k === 'done' ? 'good' : k === 'running' ? '' : 'bad'
 }
-const Q_KEYS = ['ok', 'bad', 'not_shown', 'skipped', 'interrupted']
+const Q_KEYS = ['ok', 'bad', 'not_shown', 'skipped', 'interrupted', 'aborted']
 function qualityDist(s) {
   const q = s?.qc
   if (!q) return s?.n_bad ? `${T.value.quality.bad} ${s.n_bad}` : ''
@@ -1952,7 +2608,8 @@ function exposedMark(it) {
   return it.onset_src === 'timeout' ? '(✗)' : '(✓)'     // 旧数据没有 exposed：按 onset_src 不为 timeout 推断
 }
 // 可用试次统一规则（接口约定 2.5）：quality == ok 且 attempt == 1 且已评分
-const trialUsable = (it) => it.quality === 'ok' && Number(it.attempt) === 1 && (it.status === 'rated' || !!ratingFor(it))
+const trialUsable = (it) => !classTag(it) && it.quality === 'ok' && Number(it.attempt) === 1
+  && (it.status === 'rated' || !!ratingFor(it))
 // 表演段（详情的 posed：posed.csv 每行 + usable 0/1 + drop_reason；旧后端没有 usable 时显示「–」）
 const detailPosed = computed(() => (Array.isArray(sessDetail.value?.posed) ? sessDetail.value.posed : []))
 const detailQc = computed(() => sessDetail.value?.qc || sessRow.value?.qc || null)
@@ -1978,32 +2635,62 @@ const detailInfo = computed(() => {
   const opt = (map, v) => (v ? map?.[v] || v : '')
   const rate = m.fea_rate_measured ?? sessRow.value?.qc?.fea_rate_measured
   const forced = forcedList(m)
+  const qc = detailQc.value || {}
+  const tri = (v) => (v === true ? t.yes : v === false ? t.no : '')
+  const cg = si.consent?.general ?? si.consent_general
+  const cons = si.consent && typeof si.consent === 'object' ? si.consent : null
+  const consentV = cons
+    ? [boolMark(!!cons.general), cons.version, cons.date, `${t.consentShareShort} ${boolMark(cons.share_dataset)}`,
+      `${t.consentSecondaryShort} ${boolMark(cons.secondary_use)}`, `${t.consentRecontactShort} ${boolMark(cons.recontact)}`]
+      .filter(Boolean).join(' · ')
+    : cg == null ? '' : boolMark(!!cg)
+  const scr = si.screening && typeof si.screening === 'object' ? SCREEN_KEYS.filter((k) => si.screening[k] === true).length : null
+  const ck = si.checklist && typeof si.checklist === 'object' ? CK_REQUIRED.filter((k) => si.checklist[k]?.done).length : null
+  const gap = numOrNull(m.resume_gap_s)
   return [
     { k: t.kindLabel, v: m.kind === 'compare' ? t.kindCompare : m.kind },
     { k: t.status, v: m.status ? (t.sessStatus[sessRow.value ? sessStatusKey(sessRow.value) : m.status] || m.status) : '' },
-    { k: 'pilot', v: m.pilot ? '✓' : '', cls: 'warn' },
+    { k: t.purpose, v: PURPOSES.includes(m.purpose) ? t.purposeOpts[m.purpose] : '', cls: m.purpose && m.purpose !== 'formal' ? 'warn' : '' },
+    { k: 'pilot', v: m.pilot && !m.purpose ? '✓' : '', cls: 'warn' },
+    { k: t.verdictLabel, v: qc.verdict ? (t.verdicts[qc.verdict] || qc.verdict) : '', cls: qc.verdict && qc.verdict !== 'ok' ? 'warn' : 'good' },
+    { k: t.stopReasonLabel, v: m.stop_reason ? (t.stopReasons[m.stop_reason] || m.stop_reason) + (m.stop_note ? `「${m.stop_note}」` : '') : '', cls: 'warn' },
+    { k: t.errorLabel, v: m.error, cls: 'bad' },
+    { k: t.order, v: m.order_scheme ? orderLabel(m.order_scheme) : '' },
+    { k: 'cb_index', v: m.cb_index },
+    { k: t.resumeGap, v: gap != null ? fmtSec(gap) : '', cls: gap != null && gap > 7200 ? 'warn' : '' },
+    { k: t.releaseTitle, v: m.stimulus_release },
     { k: t.siAge, v: si.age },
     { k: t.siGender, v: opt(t.genderOpts, si.gender) },
     { k: t.siHand, v: opt(t.handOpts, si.handedness) },
     { k: t.siGlasses, v: opt(t.glassesOpts, si.glasses) },
     { k: t.siFit, v: si.headset_fit },
-    { k: t.siConsent, v: si.consent_general == null ? '' : boolMark(!!si.consent_general), cls: si.consent_general === false ? 'bad' : '' },
+    { k: t.siIpd, v: si.ipd_mm },
+    { k: t.siNativeLang, v: opt(t.nativeLangOpts, si.native_lang) },
+    { k: t.siJaProf, v: opt(t.jaProfOpts, si.ja_proficiency) },
+    { k: t.siVrExp, v: si.vr_experience != null && si.vr_experience !== '' ? (t.vrExpOpts[si.vr_experience] ?? si.vr_experience) : '' },
+    { k: t.siEyeMakeup, v: tri(si.eye_makeup) },
+    { k: t.siFacialHair, v: tri(si.facial_hair) },
+    { k: t.siConsent, v: consentV, cls: cg === false ? 'bad' : '' },
+    { k: t.screenTitle, v: scr != null ? `${scr}/${SCREEN_KEYS.length}` : '', cls: scr != null && scr < SCREEN_KEYS.length ? 'bad' : '' },
+    { k: t.ckTitle, v: ck != null ? `${ck}/${CK_REQUIRED.length}` : '', cls: ck != null && ck < CK_REQUIRED.length ? 'warn' : '' },
     { k: t.siOperator, v: si.operator },
     { k: t.siNotes, v: si.notes },
     { k: t.hsApp, v: hd.app_version },
+    { k: t.hsBuild, v: [hd.build_rev, hd.device_model, hd.os_version].filter(Boolean).join(' · ') },
     { k: t.hsTransport, v: hd.transport ? (t.transports[hd.transport] || hd.transport) : '' },
     { k: t.hsDisplay, v: hd.display_hz ? `${hd.display_hz} Hz` : '' },
     { k: t.hsFtSrc, v: hd.ft_src ? (t.ftSrc[hd.ft_src] || hd.ft_src) : '' },
     { k: t.feaRate, v: rate != null ? `${fmt(rate, 1)} Hz` : '' },
     { k: t.posedLabel, v: posedVal(detailQc.value), cls: posedClass(detailQc.value) === 'warn' ? 'warn' : '' },
-    { k: 'backend', v: m.backend_rev },
+    { k: 'backend', v: m.backend_rev ? m.backend_rev + (m.backend_dirty ? ' (dirty)' : '') : '', cls: m.backend_dirty ? 'warn' : '' },
+    { k: t.writeIssues, v: [...(m.unmerged_files || []), ...(m.write_warnings || [])].join('；'), cls: 'bad' },
     { k: t.resumedTag, v: m.resumed_from },
     { k: t.forcedChecks, v: forced.join(', '), cls: 'bad' },
   ].filter((d) => d.v !== '' && d.v != null)
 })
 
 // 复核（POST /sessions/{s}/{sid}/review，合并写 review.json）
-const rv = reactive({ exclude: false, exclude_reason: '', pilot: false, notes: '',
+const rv = reactive({ exclude: false, exclude_reason: '', pilot: false, notes: '', withdrawn: false, withdrawn_reason: '',
   q: Object.fromEntries(QN_KEYS.map((k) => [k, null])) })
 const rvBusy = ref(false)
 const rvErr = ref('')
@@ -2012,7 +2699,8 @@ function fillReview(row, meta) {
   const r = row?.review || {}
   const q = r.questionnaires || {}
   Object.assign(rv, { exclude: !!r.exclude, exclude_reason: r.exclude_reason || '',
-    pilot: !!(r.pilot ?? meta?.pilot ?? row?.pilot), notes: r.notes || '' })
+    pilot: !!(r.pilot ?? meta?.pilot ?? row?.pilot), notes: r.notes || '',
+    withdrawn: !!r.withdrawn, withdrawn_reason: r.withdrawn_reason || '' })
   for (const k of QN_KEYS) rv.q[k] = q[k] ?? null
   rvErr.value = ''
   rvSaved.value = false
@@ -2032,10 +2720,14 @@ async function saveReviewForm() {
   rvErr.value = ''
   try {
     const questionnaires = Object.fromEntries(QN_KEYS.map((k) => [k, numOrNull(rv.q[k])]))
+    const wantWithdrawn = !!rv.withdrawn
     const merged = await postReview(sessRow.value, { exclude: rv.exclude,
       exclude_reason: rv.exclude ? String(rv.exclude_reason || '').trim() : '', pilot: rv.pilot,
-      notes: String(rv.notes || '').trim(), questionnaires })
+      notes: String(rv.notes || '').trim(), questionnaires,
+      withdrawn: wantWithdrawn, withdrawn_reason: wantWithdrawn ? String(rv.withdrawn_reason || '').trim().slice(0, 500) : '' })
     fillReview({ review: merged }, sessDetail.value?.meta)
+    // 旧后端不认识 withdrawn（合并结果里没有这个键）：明确提示没存上
+    if (wantWithdrawn && !('withdrawn' in merged)) { rvErr.value = T.value.withdrawnNoBackend; return }
     rvSaved.value = true
     setTimeout(() => { rvSaved.value = false }, 2000)
   } catch (e) { rvErr.value = e.message } finally { rvBusy.value = false }
@@ -2060,6 +2752,129 @@ async function toggleExclude(s) {
 }
 
 // ── 生命周期 ──
+// ── ⑥ 问卷（规格 v3 F）：逐题录入在 QuestionnairePanel；这里管各受试者的完整性标签 ──
+const qnTarget = ref(null)          // {subject_id, phase, session_id, n}：跳到录入并预选
+const qnAnchor = ref(null)
+const qnSum = reactive({})          // 受试者（小写）→ summary {"pre:ssq": {complete, scores, ts_ms}, ...}
+const qnSupported = ref(null)       // null 未知 / true / false（旧后端没有 /instruments）
+const qnRequiredList = computed(() => (Array.isArray(protoRaw.value?.questionnaires_required)
+  ? protoRaw.value.questionnaires_required : QN_REQ_DEFAULT))
+const qnSubjects = computed(() => {
+  const ids = new Set(sessions.value.map((s) => String(s.subject_id || '').toLowerCase()).filter(Boolean))
+  if (startSubject.value) ids.add(startSubject.value)
+  return [...ids].sort((a, b) => a.localeCompare(b, undefined, { numeric: true }))
+})
+async function probeQn() {
+  if (qnSupported.value != null) return qnSupported.value
+  try { await api.listInstruments(); qnSupported.value = true } catch (e) {
+    if (e.status === 404 || e.status === 405) qnSupported.value = false
+  }
+  return qnSupported.value
+}
+async function loadQnSummary(subject) {
+  const sid = String(subject || '').toLowerCase()
+  if (!sid || !(await probeQn())) return
+  try {
+    const r = await api.getQuestionnaires(sid)
+    qnSum[sid] = r?.summary && typeof r.summary === 'object' ? r.summary : {}
+  } catch { /* 下次再取 */ }
+}
+async function loadQnSummaries() {
+  if (!(await probeQn())) return
+  await Promise.all(subjectSummary.value.map((x) => loadQnSummary(x.subject_id)))
+}
+function onQnSaved(sid, summary) {
+  qnSupported.value = true
+  qnSum[String(sid || '').toLowerCase()] = summary && typeof summary === 'object' ? summary : {}
+}
+function qnTagsFor(subject) {
+  if (qnSupported.value !== true) return []
+  const sum = qnSum[String(subject || '').toLowerCase()]
+  if (!sum) return []
+  const t = T.value
+  return qnRequiredList.value.map((key) => {
+    const e = sum[key]
+    if (e?.complete) return { key, text: `✓ ${key}`, cls: 'good-tag', title: fmtTime(e.ts_ms) }
+    if (e) return { key, text: `⚠ ${key}`, cls: 'warn', title: t.qnIncomplete }
+    return { key, text: `✗ ${key}`, cls: 'bad-tag', title: t.qnMissingTag }
+  })
+}
+function openQuestionnaire(s, phase = 'post') {
+  qnTarget.value = { subject_id: s.subject_id, phase, session_id: phase === 'pre' ? '' : (s.session_id || ''), n: Date.now() }
+  tab.value = 'data'
+  nextTick(() => setTimeout(() => qnAnchor.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' }), 50))
+}
+
+// ── ⑥ 备份（规格 v3 G）：POST /backup 起后台线程，GET /backup/status 轮询；状态字段宽松解析 ──
+const bk = reactive({ running: false, unsupported: false, raw: null })
+const bkBusy = ref(false)
+const bkErr = ref('')
+let bkTimer = null
+async function loadBackup() {
+  clearTimeout(bkTimer)
+  const was = bk.running
+  try {
+    const r = await api.backupStatus()
+    bk.raw = r && typeof r === 'object' ? r : {}
+    bk.running = !!bk.raw.running
+    bk.unsupported = false
+    if (bk.running) bkTimer = setTimeout(loadBackup, 2000)
+    else if (was) loadSessions()        // 每个会话的「已备份」标签
+  } catch (e) {
+    if (e.status === 404 || e.status === 405) { bk.unsupported = true; bk.raw = null; bk.running = false }
+  }
+}
+async function startBackup() {
+  bkBusy.value = true
+  bkErr.value = ''
+  try {
+    const r = await api.backupStart()
+    if (r && typeof r === 'object') { bk.raw = r; bk.running = r.running !== false }
+    await loadBackup()
+  } catch (e) {
+    bkErr.value = e.status === 404 || e.status === 405 ? T.value.backupNoBackend : e.message
+  } finally { bkBusy.value = false }
+}
+const bkTargets = computed(() => {
+  const r = bk.raw
+  // 后端重启后 status 是空闲态：targets=[]，配置在 configured_targets，上次结果在 last
+  const nonEmpty = (x) => (Array.isArray(x) ? x.length > 0 : !!(x && typeof x === 'object' && Object.keys(x).length))
+  const tg = [r?.results, r?.targets, r?.last?.results, r?.last?.targets, r?.configured_targets].find(nonEmpty)
+  if (!tg) return []
+  const one = (path, v) => {
+    if (v == null || typeof v !== 'object') return { text: String(path), cls: '', title: '' }
+    const ok = v.ok ?? v.verified
+    const err = v.error || v.msg || ''
+    return { text: `${ok === false || err ? '✗' : ok ? '✓' : '·'} ${path}`, cls: ok === false || err ? 'bad-tag' : ok ? 'good-tag' : '',
+      title: [err, v.ts_ms ? fmtTime(v.ts_ms) : ''].filter(Boolean).join(' · ') }
+  }
+  if (Array.isArray(tg)) return tg.map((x) => (typeof x === 'object' && x ? one(x.path || x.target || '?', x) : one(x, null)))
+  if (typeof tg === 'object') return Object.entries(tg).map(([k, v]) => one(k, v))
+  return []
+})
+const bkSummary = computed(() => {
+  const t = T.value
+  if (bk.unsupported) return { text: t.backupNoBackend, cls: 'muted', title: '' }
+  const r = bk.raw
+  if (!r) return { text: '', cls: '', title: '' }
+  if (r.running) {
+    const done = r.done ?? r.files_done ?? r.copied
+    const total = r.total ?? r.files_total
+    return { text: t.backupRunning + (done != null ? ` ${done}${total ? '/' + total : ''}` : ''), cls: 'warn', title: r.current || '' }
+  }
+  const err = r.error || r.last?.error || r.last_error
+  if (err) return { text: `${t.backupFailed}${err}`, cls: 'bad', title: String(err) }
+  const cfg = Array.isArray(r.configured_targets) ? r.configured_targets : r.targets
+  if (r.configured === false || (Array.isArray(cfg) && !cfg.length)) return { text: t.backupNotConfigured, cls: 'warn', title: '' }
+  const ts = r.finished_ms ?? r.ended_ms ?? r.last?.finished_ms ?? r.last?.ts_ms ?? r.ts_ms
+  const ok = r.ok ?? r.verified ?? r.last?.ok ?? r.last?.verified
+  if (ts) {
+    return { text: t.backupLast.replace('{t}', fmtTime(ts)) + (ok === false ? ` · ${t.backupVerifyFail}` : ''),
+      cls: ok === false ? 'bad' : 'good', title: '' }
+  }
+  return { text: t.backupIdle, cls: 'muted', title: '' }
+})
+
 let genTimer = null
 let pbTimer = null
 let pfTimer = null
@@ -2076,6 +2891,7 @@ onMounted(async () => {
   loadGen()
   pollPlayback()
   if (tab.value === 'data' || tab.value === 'cmp') loadData()
+  if (tab.value === 'data') loadBackup()
   if (tab.value === 'run') loadSessions()
   if (tab.value === 'run' || tab.value === 'cmp') loadPreflight()
   genTimer = setInterval(loadGen, 3000)
@@ -2086,6 +2902,7 @@ onUnmounted(() => {
   clearInterval(genTimer)
   clearInterval(pbTimer)
   clearInterval(pfTimer)
+  clearTimeout(bkTimer)
   hsLink.stop()
 })
 </script>
@@ -2242,6 +3059,34 @@ onUnmounted(() => {
 .small-title { font-size: 0.76rem; }
 .steps { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 6px; font-size: 0.78rem; }
 .steps .code { margin: 2px 0 0; }
+
+/* 规格 v3：④ 会话结构 / ⑤ 用途·同意·筛查·清单·标注 / 结论横幅 / 停止对话框 */
+.spacer { flex: 1; }
+.tag.chip { display: inline-flex; align-items: center; gap: 4px; }
+.chip-x { background: transparent; border: none; color: inherit; cursor: pointer; padding: 0 2px; font-size: 0.7rem; opacity: 0.7; }
+.chip-x:hover { opacity: 1; }
+.pick-select { width: auto; min-width: 280px; max-width: 100%; }
+.tbl.narrow { width: auto; min-width: 320px; }
+.tag.formal-badge { background: rgba(46, 204, 113, 0.18); color: #2ecc71; border: 1px solid rgba(46, 204, 113, 0.5); font-weight: 700; }
+.purpose-row { gap: 12px; }
+.subblock { display: flex; flex-direction: column; gap: 6px; border: 1px solid var(--color-border); border-radius: 8px; padding: 8px 10px; }
+.check-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(240px, 1fr)); gap: 4px 14px; }
+.field.inline { flex-direction: row; align-items: center; gap: 6px; }
+.field.inline .ctrl-num { width: auto; min-width: 150px; }
+.req-mark { color: #ff6b6b; font-weight: 700; margin-left: 2px; }
+.unmet { max-width: 520px; }
+.end-sec { gap: 6px; }
+.reasons { margin: 0; padding-left: 22px; font-size: 0.78rem; color: var(--color-text); line-height: 1.6; }
+.notes { display: flex; flex-direction: column; gap: 4px; border: 1px dashed var(--color-border); border-radius: 8px; padding: 6px 10px; }
+.ctrl-num.note-text { width: auto; min-width: 220px; flex: 1; }
+.ctrl-num.fms { width: 70px; }
+.check.withdrawn { color: #ff8f8f; }
+.dlg {
+  width: min(560px, 92vw); max-height: 90vh; overflow-y: auto; background: var(--color-surface); border: 1px solid var(--color-border);
+  border-radius: var(--radius); padding: 14px 16px; display: flex; flex-direction: column; gap: 10px;
+}
+.dlg .check { color: var(--color-text); }
+.btn-primary.danger-bg { background: #d94848; }
 
 .overlay { position: fixed; inset: 0; background: rgba(0, 0, 0, 0.8); display: flex; align-items: center; justify-content: center; z-index: 50; }
 .video-box { position: relative; width: min(1400px, 94vw); }

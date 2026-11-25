@@ -84,13 +84,29 @@ public static class StimText
 {
     // 7 类固定顺序，必须与 config.TRAIN_CLASSES / fea_emotion._EN_ORDER / VREmotionSelectionUI 一致
     public static readonly string[] EmotionKeys = { "angry", "disgust", "fear", "happy", "neutral", "sad", "surprise" };
-    public static readonly string[] LabelsZh = { "愤怒", "厌恶", "恐惧", "开心", "平静", "悲伤", "惊讶" };
-    public static readonly string[] LabelsJa = { "怒り", "嫌悪", "恐怖", "喜び", "中立", "悲しみ", "驚き" };
+    public const int NeutralIndex = 4;   // EmotionKeys 里 "neutral" 的下标
+    // 自评按钮上的文字（受试者「感到的」情绪；neutral = 没有特别的情绪，不是「平静」——平静混进了低唤醒，唤醒另有量表）
+    public static readonly string[] LabelsZh = { "愤怒", "厌恶", "恐惧", "开心", "中性", "悲伤", "惊讶" };
+    public static readonly string[] LabelsJa = { "怒り", "嫌悪", "恐怖", "喜び", "特になし", "悲しみ", "驚き" };
     public static readonly string[] LabelsEn = { "Angry", "Disgust", "Fear", "Happy", "Neutral", "Sad", "Surprise" };
 
-    public static string L(string lang, string zh, string ja, string en) => lang == "ja" ? ja : (lang == "en" ? en : zh);
+    // 表演校准（posed）提示用的表情名：neutral 是「无表情」，不能沿用自评的「特になし」
+    public static readonly string[] PosedZh = { "愤怒", "厌恶", "恐惧", "开心", "面无表情", "悲伤", "惊讶" };
+    public static readonly string[] PosedJa = { "怒り", "嫌悪", "恐怖", "喜び", "無表情", "悲しみ", "驚き" };
+    public static readonly string[] PosedEn = LabelsEn;
 
-    public static string[] Labels(string lang) => lang == "ja" ? LabelsJa : (lang == "en" ? LabelsEn : LabelsZh);
+    /// <summary>
+    /// 自评面板上情绪按钮的显示顺序（EmotionKeys 的下标）：沿情感环形模型从正性高唤醒绕到负性低唤醒，
+    /// 「没有特别的情绪」单独放最后。只改显示位置；按钮的 idx 仍是 EmotionKeys 下标，提交的 label7 不变。
+    /// </summary>
+    public static readonly int[] DisplayOrder = { 3, 6, 2, 0, 1, 5, 4 };   // 喜び 驚き 恐怖 怒り 嫌悪 悲しみ | 特になし
+
+    /// <summary>研究在日本做：只有明确是 zh / en 才用它们，其余（空 / 未知）一律日语。</summary>
+    public static string L(string lang, string zh, string ja, string en) => lang == "zh" ? zh : (lang == "en" ? en : ja);
+
+    public static string[] Labels(string lang) => lang == "zh" ? LabelsZh : (lang == "en" ? LabelsEn : LabelsJa);
+
+    public static string[] PosedLabels(string lang) => lang == "zh" ? PosedZh : (lang == "en" ? PosedEn : PosedJa);
 }
 
 public static class StimUi

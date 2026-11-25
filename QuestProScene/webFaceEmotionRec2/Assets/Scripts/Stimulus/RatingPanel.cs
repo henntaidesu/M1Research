@@ -1,18 +1,37 @@
 // RatingPanel.cs
 // 自评面板（从 StimulusPlayer 搬出），两种模式由 stimulus.rating 决定：
 //
-//   full   SAM 面板（原样）：效价 1–9、唤醒 1–9、7 类情绪、强度 1–5，点「确定」提交。
+//   full   SAM 面板：效价 1–9、唤醒 1–9、7 类情绪、强度 1–5，点「决定 / 确定」提交。
 //          情绪是否必选 / 强度是否出现由后端 rating_opts 决定。
 //   quick  事件类 / 模仿类试次用的快速面板：9×9 情感网格（x = 效价 1..9 左→右，
 //          y = 唤醒 1..9 下→上）+ 7 个情绪按钮。选了格子、且（require_label7 时）选了情绪
 //          就自动提交，没有确定按钮。最后一次点击后留 0.5 秒让受试者看到高亮 / 改选，再提交。
 //   none   后端直接跳过自评阶段，不会走到这里。
 //
-// POST /api/stimlib/rating 的 body 带 mode（full | quick）；quick 的 intensity 恒为 0。
+// POST /api/stimlib/rating 的 body 带 mode（full | quick）；quick 的 intensity 恒为 0，full 里选了 neutral（特になし）也记 0。
 // 交互：手柄射线（扳机 / A 键点击）或编辑器里的鼠标。
 // 真机上没有连着的 Touch 手柄时（手柄休眠 / 没电），面板上提示「请拿起手柄」（C14），
 // 状态回报里的 controller 字段同时告诉网页。
 // 提交成功后触发 OnSubmitted(stimId)，StimulusPlayer 据此在阶段变化前忽略同一刺激的 rating 阶段（C5）。
+//
+// ── 布局（2026-11-23 为日本受试者重做；数字都按 2 m 处 1° ≈ 38 画布单位换算）──
+//   画布比例沿用旧版：2400 单位 = panelWidth（2.2 m），即 1 单位 ≈ 0.917 mm。
+//   full：宽 1672（≈ 42°），高 1310（≈ 33°；不问强度时 ≈ 26°），中心在眼高下方 0.105 m（≈ −3.0°），
+//         上沿约 +13.5°、下沿约 −19.5°：不转头即可看到 / 指到所有控件。
+//         标题（问题）→ 不快－快 → 覚醒度 → 感情 → 強さ → 底栏（状态 / 提示 + 右下角「決定」）。
+//         每行标题左对齐在该行上方；量表两端的锚点文字放在第 1 / 最后一个按钮正下方。
+//         所有行等宽、左右边对齐；量表按钮 150×140（中间 ≈ 3.9°×3.7°，两端因斜视 ≈ 3.6°×3.4°），间距 28（≈ 0.7°）；
+//         情绪 7 个一行（≈ 5°×3.5°），按情感环形顺序排，「特になし」单独隔开。
+//   quick：宽 1898（≈ 47°），高 1360（≈ 34.5°）。网格格子 90（≈ 2.2°）、间距 26（≈ 0.65°）；
+//         中间一行 / 一列略亮，标出中性点（中心格不加描边，免得像默认选中）；轴标签紧贴网格四边（上「興奮」、下「落ち着き」、左「不快」、右「快」）。
+//         右边一列 7 个情绪按钮（≈ 9°×3.2°）；底栏提示「选好会自动记录」，与网格下方的轴标签隔开 44 单位；
+//         待自动提交时底栏显示「即将记录…（可重选）」，缺情绪的提示靠右、落在情绪列下方。
+//   强度一行：选了「特になし」时整行变灰、不可点、不必答，标题注明「回答不要」，提交 intensity = 0。
+//   规格 v3 §K5（2026-11-25）：唤醒度标题「気持ちの高ぶり（覚醒度）」；愉快度 / 唤醒度第 5 个按钮正下方加中点标签
+//   （「どちらでもない」/「ふつう」），与两端锚点同一行、居中；练习试次（trial_class = practice）在面板最上方加一行
+//   蓝底药丸「練習です（解析には使いません）」，面板向上下各长半行（full 由 LayoutFull 排；quick 把所有子元素整体下移）。
+//   状态：未选 = 深灰；悬停 = 提亮 + 浅蓝描边 + 放大 4%；选中 = 蓝底 + 白描边 + 粗体字（不只靠颜色）。
+//   「決定」在必答项没填齐时显示为灰色（仍可点：点了照旧给出缺什么的提示，提交规则不变）。
 
 using System.Collections.Generic;
 using UnityEngine;
@@ -21,13 +40,56 @@ using UnityEngine.UI;
 
 public class RatingPanel
 {
-    private class Btn { public Image img; public BoxCollider col; public string kind; public int idx; public Text label; public bool quick; }
+    private class Btn
+    {
+        public Image img, ring; public BoxCollider col; public string kind; public int idx; public Text label; public bool quick;
+        public Color idle;          // 未选中、未悬停时的底色（网格中线略亮）
+        public Color idleRing;      // 未选中、未悬停时的描边（目前都是 RingNone）
+    }
 
-    private static readonly Color BtnBase = ModernUI.Surface;
-    private static readonly Color BtnHover = ModernUI.Accent;
-    private static readonly Color BtnSel = ModernUI.Success;
+    // ── 外观 ──
+    private static readonly Color PanelBg = new Color(0.05f, 0.06f, 0.08f, 0.92f);
+    private static readonly Color BtnIdle = new Color(0.15f, 0.17f, 0.22f, 1f);
+    private static readonly Color BtnAxis = new Color(0.19f, 0.215f, 0.275f, 1f);       // 网格中线
+    private static readonly Color BtnHover = new Color(0.25f, 0.30f, 0.39f, 1f);
+    private static readonly Color BtnSel = ModernUI.Accent;
+    private static readonly Color BtnSelHover = new Color(0.38f, 0.63f, 1f, 1f);
+    private static readonly Color RingHover = new Color(0.55f, 0.76f, 1f, 1f);
+    private static readonly Color RingSel = Color.white;
+    private static readonly Color RingNone = new Color(1f, 1f, 1f, 0f);
+    private static readonly Color RingOff = new Color(1f, 1f, 1f, 0.28f);
+    private static readonly Color OkOn = new Color(0.09f, 0.55f, 0.27f, 1f);             // 白字对比度 ≈ 4.6:1
+    private static readonly Color OkOnHover = new Color(0.12f, 0.66f, 0.33f, 1f);
+    private static readonly Color OkOff = new Color(0.12f, 0.13f, 0.16f, 1f);
+    private static readonly Color OkOffHover = new Color(0.19f, 0.21f, 0.26f, 1f);
+    private static readonly Color TxtMain = new Color(0.95f, 0.96f, 0.98f, 1f);
+    private static readonly Color TxtHead = new Color(0.90f, 0.92f, 0.97f, 1f);
+    private static readonly Color TxtAnchor = new Color(0.74f, 0.78f, 0.86f, 1f);
+    private static readonly Color TxtMuted = new Color(0.58f, 0.62f, 0.70f, 1f);
+    private static readonly Color TxtWarn = new Color(1f, 0.76f, 0.38f, 1f);
+
+    // ── 尺寸（画布单位）──
+    private const float RefUnits = 2400f;           // panelWidth 对应的画布单位（与旧版同一比例）
+    public const float PanelYOffset = -0.105f;      // 面板中心相对眼高（m）：2 m 处 ≈ −3.0°
+    private const float PadX = 48f, PadTop = 30f, PadBottom = 30f;
+    private const float RowW = 1576f;               // full 各行等宽
+    private const float BtnH = 140f, Gap = 28f, NeutralGap = 60f;
+    private const float TitleH = 68f, HeadH = 52f, HeadGap = 6f, AnchorH = 44f, AnchorGap = 4f, SectionGap = 24f;
+    private const float FooterGap = 22f, OkW = 360f;
+    private const int FsTitle = 58, FsHead = 46, FsBtn = 44, FsAnchor = 40, FsStatus = 44, FsAxis = 42, FsQHead = 40;
+    private const float BtnRadius = 22f, CellRadius = 14f;
+    // QSideW 190：英文 Unpleasant / Pleasant 两端同一字号也放得下（ja / zh 只占一部分，文字仍紧贴网格）
+    // QFooterGap：网格下方轴标签与底栏提示拉开，免得两行读成一段（提示指的是情绪列 / 自动记录，不是唤醒轴）
+    private const float Cell = 90f, CellGap = 26f, QSideW = 190f, QSideGap = 12f, QColGap = 40f, QColW = 340f,
+                        QBandH = 50f, QFooterH = 56f, QFooterGap = 44f;
+    private static readonly Color TxtAxis = new Color(0.70f, 0.81f, 0.97f, 1f);         // 网格轴标签（与情绪列标题区分）
 
     private const float QuickSubmitDelay = 0.5f;
+
+    // 练习提示（面板顶部一行药丸）与中点标签
+    private const float PracticeH = 72f, PracticeGap = 14f, MidW = 340f;
+    private const int FsPractice = 40;
+    private static readonly Color PracticeBg = new Color(0.16f, 0.36f, 0.72f, 1f);
 
     private readonly MonoBehaviour _host;
     private readonly OVRCameraRig _rig;
@@ -35,10 +97,22 @@ public class RatingPanel
     private readonly System.Func<string> _lang;
     private readonly System.Action<GameObject, float, float> _placeInFront;
     private readonly float _panelDistance;
+    private readonly float _unit;                   // 每画布单位多少米
 
     private GameObject _fullRoot, _quickRoot;
-    private Text _fullTitle, _fullStatus, _lblI, _quickTitle, _quickStatus;
+    private RectTransform _fullRect, _quickRect;
+    private Text _fullTitle, _fullStatus, _quickTitle, _quickStatus;
+    private Text _hV, _hA, _hE, _hI, _aVLo, _aVHi, _aALo, _aAHi, _aILo, _aIHi, _qVLo, _qVHi, _aVMid, _aAMid;
+    private Image _fullPractice, _quickPractice;          // 练习提示药丸（文字是它的子物体）
+    private bool _practice;
+    private float _quickBaseH;                           // quick 不带练习提示时的高度
+    private readonly List<RectTransform> _quickKids = new List<RectTransform>();
+    private readonly List<Vector2> _quickKidPos = new List<Vector2>();
+    private bool _quickShifted;
     private readonly List<Btn> _btns = new List<Btn>();
+    private readonly List<Btn> _rowV = new List<Btn>(), _rowA = new List<Btn>(), _rowE = new List<Btn>(), _rowI = new List<Btn>();
+    private Btn _ok;
+    private float _fullH = 1240f, _quickH = 1300f;
     private LineRenderer _laser;
 
     private string _mode = "full";
@@ -49,11 +123,29 @@ public class RatingPanel
     private bool _submitting;
     private float _quickSubmitAt = -1f;
     private bool _ctrlHint;                  // 状态行正显示「请拿起手柄」
+    private bool _statusWarn;                // 状态行正显示提示（橙色）而不是默认说明（灰色）
 
     /// <summary>自评提交成功（HTTP 200）后调用，参数是 stimulus_id。</summary>
     public System.Action<string> OnSubmitted;
 
     public bool Visible => (_fullRoot != null && _fullRoot.activeSelf) || (_quickRoot != null && _quickRoot.activeSelf);
+
+    /// <summary>可见面板上沿相对眼高的高度（m，面板所在距离处）；没有面板可见时 NaN。暂停提示据此摆在面板上方。</summary>
+    public float TopEdgeOffsetM
+    {
+        get
+        {
+            if (_fullRoot != null && _fullRoot.activeSelf) return PanelYOffset + _fullH * _unit * 0.5f;
+            if (_quickRoot != null && _quickRoot.activeSelf) return PanelYOffset + _quickH * _unit * 0.5f;
+            return float.NaN;
+        }
+    }
+
+    public float Distance => _panelDistance;
+
+    /// <summary>当前可见的面板根物体（full / quick），都不可见时 null。</summary>
+    public GameObject VisibleRoot =>
+        _fullRoot != null && _fullRoot.activeSelf ? _fullRoot : (_quickRoot != null && _quickRoot.activeSelf ? _quickRoot : null);
 
     /// <summary>是否连着至少一个 Touch 手柄。</summary>
     public static bool ControllerConnected =>
@@ -66,8 +158,9 @@ public class RatingPanel
     {
         _host = host; _rig = rig; _eye = eye; _lang = lang; _placeInFront = placeInFront;
         _panelDistance = panelDistance;
-        BuildFull(panelWidth);
-        BuildQuick(panelWidth);
+        _unit = panelWidth / RefUnits;
+        BuildFull();
+        BuildQuick();
 
         var lgo = new GameObject("StimPlayerPointer");
         _laser = lgo.AddComponent<LineRenderer>();
@@ -78,15 +171,15 @@ public class RatingPanel
         _laser.enabled = false;
     }
 
-    private RectTransform MakeRoot(string name, float panelWidth, out GameObject root)
+    private RectTransform MakeRoot(string name, Vector2 size, out GameObject root)
     {
         root = new GameObject(name);
         var canvas = root.AddComponent<Canvas>();
         canvas.renderMode = RenderMode.WorldSpace;
         canvas.worldCamera = _eye;
         var rect = root.GetComponent<RectTransform>();
-        rect.sizeDelta = new Vector2(2400f, 1150f);
-        root.transform.localScale = Vector3.one * (panelWidth / 2400f);
+        rect.sizeDelta = size;
+        root.transform.localScale = Vector3.one * _unit;
 
         var bg = new GameObject("Bg");
         bg.transform.SetParent(rect, false);
@@ -94,85 +187,383 @@ public class RatingPanel
         bgr.anchorMin = Vector2.zero; bgr.anchorMax = Vector2.one; bgr.offsetMin = bgr.offsetMax = Vector2.zero;
         var bgi = bg.AddComponent<Image>();
         ModernUI.Round(bgi, 40f);
-        bgi.color = new Color(0.06f, 0.07f, 0.09f, 0.85f);
+        bgi.color = PanelBg;
+        bgi.raycastTarget = false;
         return rect;
     }
 
-    // ── full：SAM 面板（布局与旧版完全相同）──
-    private void BuildFull(float panelWidth)
+    // 画布坐标：x 以面板中心为 0；y 用「距上沿的距离 top」给出，h 为元素高
+    private static void Put(RectTransform r, float panelH, float cx, float top, float w, float h)
     {
-        var rect = MakeRoot("StimPlayerRating", panelWidth, out _fullRoot);
-        _fullTitle = StimUi.MakeText(rect, "", 42, new Vector2(0, 500), new Vector2(2300, 90), Color.white);
-        StimUi.MakeText(rect, "", 34, new Vector2(-1040, 410), new Vector2(300, 60), Color.white, TextAnchor.MiddleLeft).name = "LblV";
-        Row(rect, "valence", 9, new Vector2(0, 340));
-        StimUi.MakeText(rect, "", 34, new Vector2(-1040, 230), new Vector2(300, 60), Color.white, TextAnchor.MiddleLeft).name = "LblA";
-        Row(rect, "arousal", 9, new Vector2(0, 160));
-        StimUi.MakeText(rect, "", 34, new Vector2(-1040, 50), new Vector2(600, 60), Color.white, TextAnchor.MiddleLeft).name = "LblE";
-        Row(rect, "emotion", 7, new Vector2(0, -20));
-        _lblI = StimUi.MakeText(rect, "", 34, new Vector2(-1040, -130), new Vector2(600, 60), Color.white, TextAnchor.MiddleLeft);
-        _lblI.name = "LblI";
-        Row(rect, "intensity", 5, new Vector2(0, -200));
-        var ok = MakeButton(rect, "confirm", 0, "", new Vector2(0, -420), new Vector2(380, 120), false);
-        ok.label.name = "LblOk";
-        _fullStatus = StimUi.MakeText(rect, "", 32, new Vector2(760, -420), new Vector2(900, 100), new Color(1f, 0.75f, 0.4f));
+        r.anchoredPosition = new Vector2(cx, panelH / 2f - top - h / 2f);
+        r.sizeDelta = new Vector2(w, h);
+    }
+
+    private static void Put(Text t, float panelH, float cx, float top, float w, float h) => Put(t.rectTransform, panelH, cx, top, w, h);
+
+    private static void Put(Btn b, float panelH, float cx, float top, float w, float h)
+    {
+        var r = (RectTransform)b.img.transform;
+        Put(r, panelH, cx, top, w, h);
+        b.col.size = new Vector3(w, h, 10f);
+        b.label.rectTransform.sizeDelta = new Vector2(w - 8f, h);
+    }
+
+    /// <summary>n 个按钮铺满 [x0, x0+width]；extraGapBefore 号位置前的间距改为 bigGap（-1 = 无）。返回每个按钮的 (中心 x, 宽)。</summary>
+    private static Vector2[] RowSlots(int n, float x0, float width, float gap, int extraGapBefore = -1, float bigGap = 0f)
+    {
+        float gaps = (n - 1) * gap + (extraGapBefore > 0 ? bigGap - gap : 0f);
+        float w = (width - gaps) / n;
+        var s = new Vector2[n];
+        float x = x0;
+        for (int i = 0; i < n; i++)
+        {
+            if (i > 0) x += i == extraGapBefore ? bigGap : gap;
+            s[i] = new Vector2(x + w / 2f, w);
+            x += w;
+        }
+        return s;
+    }
+
+    private Text Txt(RectTransform parent, string name, int size, Color c, TextAnchor a = TextAnchor.MiddleCenter)
+    {
+        var t = StimUi.MakeText(parent, "", size, Vector2.zero, new Vector2(100, 50), c, a);
+        t.name = name;
+        return t;
+    }
+
+    // ── full：SAM 面板（控件只建一次，位置由 LayoutFull 按是否问强度排）──
+    private void BuildFull()
+    {
+        _fullRect = MakeRoot("StimPlayerRating", new Vector2(RowW + 2 * PadX, _fullH), out _fullRoot);
+        var r = _fullRect;
+        _fullPractice = MakePracticePill(r);
+        _fullTitle = Txt(r, "Title", FsTitle, TxtMain);
+        _hV = Txt(r, "LblV", FsHead, TxtHead, TextAnchor.MiddleLeft);
+        _aVLo = Txt(r, "AncVLo", FsAnchor, TxtAnchor, TextAnchor.UpperLeft);
+        _aVMid = Txt(r, "AncVMid", FsAnchor, TxtAnchor, TextAnchor.UpperCenter);
+        _aVHi = Txt(r, "AncVHi", FsAnchor, TxtAnchor, TextAnchor.UpperRight);
+        for (int i = 0; i < 9; i++) _rowV.Add(MakeButton(r, "valence", i, (i + 1).ToString(), BtnRadius, false));
+        _hA = Txt(r, "LblA", FsHead, TxtHead, TextAnchor.MiddleLeft);
+        _aALo = Txt(r, "AncALo", FsAnchor, TxtAnchor, TextAnchor.UpperLeft);
+        _aAMid = Txt(r, "AncAMid", FsAnchor, TxtAnchor, TextAnchor.UpperCenter);
+        _aAHi = Txt(r, "AncAHi", FsAnchor, TxtAnchor, TextAnchor.UpperRight);
+        for (int i = 0; i < 9; i++) _rowA.Add(MakeButton(r, "arousal", i, (i + 1).ToString(), BtnRadius, false));
+        _hE = Txt(r, "LblE", FsHead, TxtHead, TextAnchor.MiddleLeft);
+        foreach (int k in StimText.DisplayOrder) _rowE.Add(MakeButton(r, "emotion", k, "", BtnRadius, false));
+        _hI = Txt(r, "LblI", FsHead, TxtHead, TextAnchor.MiddleLeft);
+        _aILo = Txt(r, "AncILo", FsAnchor, TxtAnchor, TextAnchor.UpperLeft);
+        _aIHi = Txt(r, "AncIHi", FsAnchor, TxtAnchor, TextAnchor.UpperRight);
+        for (int i = 0; i < 5; i++) _rowI.Add(MakeButton(r, "intensity", i, (i + 1).ToString(), BtnRadius, false));
+        _ok = MakeButton(r, "confirm", 0, "", BtnRadius, false);
+        _ok.label.name = "LblOk";
+        _fullStatus = Txt(r, "Status", FsStatus, TxtMuted, TextAnchor.MiddleRight);
+        LayoutFull(true, false);
         _fullRoot.SetActive(false);
     }
 
-    private void Row(RectTransform parent, string kind, int n, Vector2 center)
+    // 练习提示药丸：蓝底圆角 + 白字（宽度在 SetPractice 里按文字定）
+    private Image MakePracticePill(RectTransform parent)
     {
-        float w = kind == "emotion" ? 290f : 170f, h = 120f, sp = 20f;
-        float total = n * w + (n - 1) * sp;
-        float x0 = -total / 2f + w / 2f;
-        for (int i = 0; i < n; i++)
-            MakeButton(parent, kind, i, kind == "emotion" ? "" : (i + 1).ToString(),
-                new Vector2(center.x + x0 + i * (w + sp), center.y), new Vector2(w, h), false);
+        var go = new GameObject("Practice");
+        go.transform.SetParent(parent, false);
+        go.AddComponent<RectTransform>();
+        var img = go.AddComponent<Image>();
+        ModernUI.Round(img, PracticeH / 2f);
+        img.color = PracticeBg;
+        img.raycastTarget = false;
+        var t = StimUi.MakeText((RectTransform)go.transform, "", FsPractice, Vector2.zero, new Vector2(100f, PracticeH), Color.white);
+        t.name = "PracticeText";
+        go.SetActive(false);
+        return img;
+    }
+
+    private string PracticeText => L("这是练习（不用于分析）", "練習です（解析には使いません）", "Practice (not used in the analysis)");
+
+    // 药丸放在面板顶部 top 处、居中，宽度 = 文字宽 + 左右各 36
+    private void PlacePractice(Image pill, float panelH, float top, bool show)
+    {
+        pill.gameObject.SetActive(show);
+        if (!show) return;
+        var t = pill.GetComponentInChildren<Text>(true);
+        t.text = PracticeText;
+        float w = Mathf.Max(360f, t.preferredWidth + 72f);
+        Put((RectTransform)pill.transform, panelH, 0f, top, w, PracticeH);
+        t.rectTransform.sizeDelta = new Vector2(w - 16f, PracticeH);
+        t.rectTransform.anchoredPosition = new Vector2(0f, 3f);   // CJK 字体上沿留白大，视觉上略偏下：抬 3 单位
+    }
+
+    private void LayoutFull(bool withIntensity, bool practice)
+    {
+        float x0 = -RowW / 2f, xr = RowW / 2f;
+        float top = PadTop;
+        float H = PadTop + (practice ? PracticeH + PracticeGap : 0f) + TitleH + 12f
+                + 2 * (HeadH + HeadGap + BtnH + AnchorGap + AnchorH + SectionGap)
+                + HeadH + HeadGap + BtnH
+                + (withIntensity ? SectionGap + HeadH + HeadGap + BtnH + AnchorGap + AnchorH : 0f)
+                + FooterGap + BtnH + PadBottom;
+        _fullH = H;
+        _fullRect.sizeDelta = new Vector2(RowW + 2 * PadX, H);
+
+        PlacePractice(_fullPractice, H, top, practice);
+        if (practice) top += PracticeH + PracticeGap;
+        Put(_fullTitle, H, 0f, top, RowW, TitleH);
+        top += TitleH + 12f;
+
+        void Scale(Text head, Text lo, Text mid, Text hi, List<Btn> row)
+        {
+            Put(head, H, 0f, top, RowW, HeadH);
+            top += HeadH + HeadGap;
+            var s = RowSlots(row.Count, x0, RowW, Gap);
+            for (int i = 0; i < row.Count; i++) Put(row[i], H, s[i].x, top, s[i].y, BtnH);
+            top += BtnH + AnchorGap;
+            // 两端锚点各占到中点标签之前（留 20 单位），不与中点标签重叠
+            float sideW = (RowW - MidW) / 2f - 20f;
+            Put(lo, H, x0 + sideW / 2f, top, sideW, AnchorH);  // 左端对齐第 1 个按钮的左边
+            Put(hi, H, xr - sideW / 2f, top, sideW, AnchorH);  // 右端对齐最后一个按钮的右边
+            if (mid != null) Put(mid, H, s[row.Count / 2].x, top, MidW, AnchorH);   // 中间按钮（9 个里的 5）正下方
+            top += AnchorH;
+        }
+
+        Scale(_hV, _aVLo, _aVMid, _aVHi, _rowV);
+        top += SectionGap;
+        Scale(_hA, _aALo, _aAMid, _aAHi, _rowA);
+        top += SectionGap;
+
+        Put(_hE, H, 0f, top, RowW, HeadH);
+        top += HeadH + HeadGap;
+        var se = RowSlots(_rowE.Count, x0, RowW, Gap, _rowE.Count - 1, NeutralGap);
+        for (int i = 0; i < _rowE.Count; i++) Put(_rowE[i], H, se[i].x, top, se[i].y, BtnH);
+        top += BtnH;
+
+        if (withIntensity)
+        {
+            top += SectionGap;
+            Scale(_hI, _aILo, null, _aIHi, _rowI);
+        }
+
+        top += FooterGap;
+        Put(_ok, H, xr - OkW / 2f, top, OkW, BtnH);
+        Put(_fullStatus, H, x0 + (RowW - OkW - 36f) / 2f, top, RowW - OkW - 36f, BtnH);
     }
 
     // ── quick：9×9 情感网格 + 右侧一列 7 个情绪按钮 ──
     // 网格格子 idx = (arousal-1)*9 + (valence-1)；唤醒 9 在最上面。
-    private void BuildQuick(float panelWidth)
+    private void BuildQuick()
     {
-        var rect = MakeRoot("StimPlayerRatingQuick", panelWidth, out _quickRoot);
-        _quickTitle = StimUi.MakeText(rect, "", 40, new Vector2(0, 515), new Vector2(2300, 80), Color.white);
+        float span = 9 * Cell + 8 * CellGap;                                   // 1018
+        float W = PadX + QSideW + QSideGap + span + QSideGap + QSideW + QColGap + QColW + PadX;
+        float H = PadTop + TitleH + 6f + QBandH + 4f + span + 4f + QBandH + QFooterGap + QFooterH + PadBottom;
+        _quickH = H;
+        _quickRect = MakeRoot("StimPlayerRatingQuick", new Vector2(W, H), out _quickRoot);
+        var r = _quickRect;
 
-        const float cell = 88f, sp = 8f;
-        Vector2 gc = new Vector2(-420f, -10f);                     // 网格中心
-        float span = 9 * cell + 8 * sp;                             // 856
-        float x0 = gc.x - span / 2f + cell / 2f, y0 = gc.y - span / 2f + cell / 2f;
+        float gx0 = -W / 2f + PadX + QSideW + QSideGap, gcx = gx0 + span / 2f;  // 网格左沿 / 中心 x
+        float colCx = W / 2f - PadX - QColW / 2f;
+        float top = PadTop;
+
+        _quickTitle = Txt(r, "Title", FsTitle, TxtMain);
+        Put(_quickTitle, H, 0f, top, W - 2 * PadX, TitleH);
+        top += TitleH + 6f;
+
+        // 上方一栏：唤醒高（网格正上方居中）+ 情绪列标题
+        var aHi = Txt(r, "QLblAHi", FsAxis, TxtAxis);
+        Put(aHi, H, gcx, top, span, QBandH);
+        var qh = Txt(r, "QLblE", FsQHead, TxtHead);
+        Put(qh, H, colCx, top, QColW + 2 * QColGap - 8f, QBandH);
+        top += QBandH + 4f;
+
+        float gridTop = top;
         for (int a = 0; a < 9; a++)
             for (int v = 0; v < 9; v++)
-                MakeButton(rect, "grid", a * 9 + v, "",
-                    new Vector2(x0 + v * (cell + sp), y0 + a * (cell + sp)), new Vector2(cell, cell), true);
+            {
+                var b = MakeButton(r, "grid", a * 9 + v, "", CellRadius, true);
+                float cx = gx0 + Cell / 2f + v * (Cell + CellGap);
+                float t = gridTop + (8 - a) * (Cell + CellGap);                 // 唤醒 9 在最上面
+                Put(b, H, cx, t, Cell, Cell);
+                if (a == 4 || v == 4) b.idle = BtnAxis;                          // 中线略亮：标出中性点
+                // 中心格不加描边：描边像「已选中 / 默认值」，受试者可能只选情绪、等一个不会来的自动提交
+            }
 
-        // 轴标签：左右 = 效价，上下 = 唤醒
-        var c = new Color(0.85f, 0.88f, 0.95f);
-        StimUi.MakeText(rect, "", 30, new Vector2(gc.x - span / 2f - 150f, gc.y), new Vector2(260, 120), c).name = "QLblVLo";
-        StimUi.MakeText(rect, "", 30, new Vector2(gc.x + span / 2f + 150f, gc.y), new Vector2(260, 120), c).name = "QLblVHi";
-        StimUi.MakeText(rect, "", 30, new Vector2(gc.x, gc.y + span / 2f + 30f), new Vector2(600, 50), c).name = "QLblAHi";
-        StimUi.MakeText(rect, "", 30, new Vector2(gc.x, gc.y - span / 2f - 30f), new Vector2(600, 50), c).name = "QLblALo";
+        // 情绪列：与网格等高，「特になし」前隔开
+        var slots = RowSlots(7, 0f, span, CellGap, 6, CellGap * 2f);
+        for (int p = 0; p < 7; p++)
+        {
+            var b = MakeButton(r, "qemotion", StimText.DisplayOrder[p], "", BtnRadius, true);
+            Put(b, H, colCx, gridTop + slots[p].x - slots[p].y / 2f, QColW, slots[p].y);
+        }
+        top += span + 4f;
 
-        StimUi.MakeText(rect, "", 32, new Vector2(760, 440), new Vector2(600, 60), Color.white).name = "QLblE";
-        for (int i = 0; i < 7; i++)
-            MakeButton(rect, "qemotion", i, "", new Vector2(760, 340 - i * 112f), new Vector2(420, 100), true);
-        _quickStatus = StimUi.MakeText(rect, "", 32, new Vector2(760, -500), new Vector2(800, 80), new Color(1f, 0.75f, 0.4f));
+        // 效价：网格左右两侧、垂直居中，紧贴网格（Russell 情感网格的标准摆法）。
+        // 两端放不下时两边一起缩到同一字号（FitSideLabels），不各自 best-fit 成一大一小
+        float midTop = gridTop + span / 2f - 60f;
+        _qVLo = Txt(r, "QLblVLo", FsAxis, TxtAxis, TextAnchor.MiddleRight);
+        Put(_qVLo, H, gx0 - QSideGap - QSideW / 2f, midTop, QSideW, 120f);
+        _qVHi = Txt(r, "QLblVHi", FsAxis, TxtAxis, TextAnchor.MiddleLeft);
+        Put(_qVHi, H, gx0 + span + QSideGap + QSideW / 2f, midTop, QSideW, 120f);
+
+        // 下方一栏：唤醒低（网格正下方居中）
+        var aLo = Txt(r, "QLblALo", FsAxis, TxtAxis);
+        Put(aLo, H, gcx, top, span, QBandH);
+        top += QBandH + QFooterGap;
+
+        _quickStatus = Txt(r, "Status", FsStatus, TxtMuted);
+        Put(_quickStatus, H, 0f, top, W - 2 * PadX, QFooterH);
+
+        // 练习提示：不另排一遍网格，而是面板加高 PracticeH + PracticeGap、其余子元素整体下移（LayoutQuick）
+        _quickBaseH = H;
+        foreach (Transform ch in r)
+        {
+            if (ch.name == "Bg") continue;                                    // 背景是拉伸锚点，跟着面板走
+            var rt = (RectTransform)ch;
+            _quickKids.Add(rt);
+            _quickKidPos.Add(rt.anchoredPosition);
+        }
+        _quickPractice = MakePracticePill(r);
         _quickRoot.SetActive(false);
     }
 
-    private Btn MakeButton(RectTransform parent, string kind, int idx, string label, Vector2 pos, Vector2 size, bool quick)
+    // Put 的 y = H/2 − top − h/2：面板加高 d、所有 top 加 d ⇒ 每个子元素下移 d/2
+    private void LayoutQuick(bool practice)
+    {
+        float d = practice ? PracticeH + PracticeGap : 0f;
+        float H = _quickBaseH + d;
+        _quickH = H;
+        _quickRect.sizeDelta = new Vector2(_quickRect.sizeDelta.x, H);
+        if (practice != _quickShifted)
+        {
+            for (int i = 0; i < _quickKids.Count; i++) _quickKids[i].anchoredPosition = _quickKidPos[i] - new Vector2(0f, d / 2f);
+            _quickShifted = practice;
+        }
+        PlacePractice(_quickPractice, H, PadTop, practice);
+    }
+
+    private Btn MakeButton(RectTransform parent, string kind, int idx, string label, float radius, bool quick)
     {
         var go = new GameObject($"Btn_{kind}_{idx}");
         go.transform.SetParent(parent, false);
         var r = go.AddComponent<RectTransform>();
-        r.anchoredPosition = pos; r.sizeDelta = size;
+        r.sizeDelta = new Vector2(100f, 100f);
         var img = go.AddComponent<Image>();
-        ModernUI.Round(img, kind == "grid" ? 12f : 22f);
-        img.color = BtnBase;
+        ModernUI.Round(img, radius);
+        img.color = kind == "confirm" ? OkOff : BtnIdle;
+        img.raycastTarget = false;
         var col = go.AddComponent<BoxCollider>();
-        col.size = new Vector3(size.x, size.y, 10f);
-        var t = StimUi.MakeText(r, label, 36, Vector2.zero, size, Color.white);
-        var b = new Btn { img = img, col = col, kind = kind, idx = idx, label = t, quick = quick };
+
+        // 描边（选中 / 悬停）：与按钮同一圆角，叠在底色之上、文字之下
+        var rg = new GameObject("Ring");
+        rg.transform.SetParent(r, false);
+        var rr = rg.AddComponent<RectTransform>();
+        rr.anchorMin = Vector2.zero; rr.anchorMax = Vector2.one; rr.offsetMin = rr.offsetMax = Vector2.zero;
+        var ring = rg.AddComponent<Image>();
+        float ringUnits = kind == "grid" ? 5f : 6f;
+        ModernUI.Ring(ring, radius, Mathf.RoundToInt(ringUnits * 64f / radius));
+        ring.color = RingNone;
+        ring.raycastTarget = false;
+
+        var t = StimUi.MakeText(r, label, FsBtn, Vector2.zero, new Vector2(92f, 100f), TxtMain);
+        var b = new Btn { img = img, ring = ring, col = col, kind = kind, idx = idx, label = t, quick = quick,
+                          idle = kind == "confirm" ? OkOff : BtnIdle, idleRing = RingNone };
         _btns.Add(b);
         return b;
+    }
+
+    // ── 显示 / 隐藏 ──
+    /// <param name="mode">full | quick（其它值按 full）</param>
+    /// <param name="practice">练习试次：面板顶部显示「練習です（解析には使いません）」</param>
+    public void Show(string stimId, string mode, bool requireLabel7, bool askIntensity, bool practice = false)
+    {
+        mode = mode == "quick" ? "quick" : "full";
+        if (Visible && _ratingFor == stimId && _mode == mode && _practice == practice) return;
+        HideRoots();
+        _mode = mode;
+        _ratingFor = stimId;
+        _practice = practice;
+        _selV = 0; _selA = 0; _selE = -1; _selI = 0; _submitting = false; _quickSubmitAt = -1f; _ctrlHint = false;
+        _needLabel7 = requireLabel7;
+        _askIntensity = mode == "full" && askIntensity;
+        string[] labels = StimText.Labels(_lang());
+        GameObject root;
+
+        if (mode == "full")
+        {
+            root = _fullRoot;
+            LayoutFull(_askIntensity, practice);
+            _fullTitle.text = L("刚才的场景让你感觉如何？", "今見た場面で、どのように感じましたか？",
+                                "How did the scene make you feel?");
+            _hV.text = L("愉快度", "不快－快", "Pleasantness");   // ja 与下面量表同向：左 = 不快、右 = 快
+            _aVLo.text = L("非常不愉快", "とても不快", "Very unpleasant");
+            _aVMid.text = L("中性", "どちらでもない", "Neither");
+            _aVHi.text = L("非常愉快", "とても快", "Very pleasant");
+            _hA.text = L("情绪激动程度（唤醒度）", "気持ちの高ぶり（覚醒度）", "Arousal (how worked up you felt)");
+            _aALo.text = L("非常平静", "とても落ち着いている", "Very calm");
+            _aAMid.text = L("一般", "ふつう", "Moderate");
+            _aAHi.text = L("非常激动", "とても興奮している", "Very excited");
+            _hE.text = _needLabel7
+                ? L("最接近你感受的情绪", "感じた感情に最も近いもの", "Emotion closest to what you felt")
+                : L("最接近你感受的情绪（可不选）", "感じた感情に最も近いもの（任意）", "Emotion closest to what you felt (optional)");
+            UpdateIntensityHeader();
+            _aILo.text = L("非常弱", "とても弱い", "Very weak");
+            _aIHi.text = L("非常强", "とても強い", "Very strong");
+            foreach (var t in new[] { _hI, _aILo, _aIHi }) t.gameObject.SetActive(_askIntensity);
+        }
+        else
+        {
+            root = _quickRoot;
+            LayoutQuick(practice);
+            // 与 full 的标题同样问「刚才看的场景」，不问「此刻」：自评在刺激结束后才出现，两种面板的标签要量同一件事
+            _quickTitle.text = L("选出最接近你刚才观看时感受的格子", "今見た場面で感じた気持ちに近いマスを選んでください",
+                                 "Pick the cell closest to how the scene made you feel");
+            _qVLo.text = L("不愉快", "不快", "Unpleasant");
+            _qVHi.text = L("愉快", "快", "Pleasant");
+            FitSideLabels();
+            SetLabel(root, "QLblAHi", L("激动", "興奮している", "Excited"));
+            SetLabel(root, "QLblALo", L("平静", "落ち着いている", "Calm"));
+            SetLabel(root, "QLblE", _needLabel7
+                ? L("感受到的情绪", "感じた感情", "Felt emotion")
+                : L("感受到的情绪（可不选）", "感じた感情（任意）", "Felt emotion (optional)"));
+        }
+        RestoreHint();
+        foreach (var b in _btns)
+        {
+            if (b.kind == "intensity") b.img.gameObject.SetActive(_askIntensity);
+            if (b.kind == "emotion" || b.kind == "qemotion") b.label.text = labels[b.idx];
+            if (b.kind == "confirm") b.label.text = L("确定", "決定", "Confirm");
+        }
+        _placeInFront(root, _panelDistance, PanelYOffset);
+        root.SetActive(true);
+        _shownAt = Time.realtimeSinceStartup;
+        RefreshButtons(null);
+    }
+
+    // 选了「特になし / 中性 / Neutral」：没有「那种情绪」可评强度 → 强度一行变灰、不可点、不必答，提交 intensity = 0
+    //（0 与「未问强度」同值，见 prepare_trial_dataset.py；label7 = neutral 可区分）
+    private bool IntensitySkipped => _askIntensity && _selE == StimText.NeutralIndex;
+
+    private void UpdateIntensityHeader()
+    {
+        if (_hI == null) return;
+        bool skip = _selE == StimText.NeutralIndex;
+        _hI.text = skip
+            ? L("情绪强度（选了「中性」，无需回答）", "感情の強さ（「特になし」のため回答不要）", "Intensity (not needed for Neutral)")
+            : L("这种情绪的强度", "その感情の強さ", "How strong was that emotion?");
+        _hI.color = skip ? TxtMuted : TxtHead;
+        Color anc = skip ? new Color(TxtMuted.r, TxtMuted.g, TxtMuted.b, 0.6f) : TxtAnchor;
+        if (_aILo != null) _aILo.color = anc;
+        if (_aIHi != null) _aIHi.color = anc;
+    }
+
+    // quick 网格左右的效价标签：两边用同一字号，放不下时一起缩小（最小 30）
+    private void FitSideLabels()
+    {
+        int size = FsAxis;
+        foreach (var t in new[] { _qVLo, _qVHi }) { t.resizeTextForBestFit = false; t.fontSize = FsAxis; }
+        float avail = QSideW - 6f;
+        while (size > 30 && Mathf.Max(_qVLo.preferredWidth, _qVHi.preferredWidth) > avail)
+        {
+            size -= 2;
+            _qVLo.fontSize = _qVHi.fontSize = size;
+        }
     }
 
     private static void SetLabel(GameObject root, string name, string text)
@@ -183,62 +574,6 @@ public class RatingPanel
             var t = ch.GetComponent<Text>();
             if (t != null) t.text = text;
         }
-    }
-
-    // ── 显示 / 隐藏 ──
-    /// <param name="mode">full | quick（其它值按 full）</param>
-    public void Show(string stimId, string mode, bool requireLabel7, bool askIntensity)
-    {
-        mode = mode == "quick" ? "quick" : "full";
-        if (Visible && _ratingFor == stimId && _mode == mode) return;
-        HideRoots();
-        _mode = mode;
-        _ratingFor = stimId;
-        _selV = 0; _selA = 0; _selE = -1; _selI = 0; _submitting = false; _quickSubmitAt = -1f; _ctrlHint = false;
-        _needLabel7 = requireLabel7;
-        _askIntensity = mode == "full" && askIntensity;
-        string[] labels = StimText.Labels(_lang());
-        GameObject root;
-
-        if (mode == "full")
-        {
-            root = _fullRoot;
-            _fullTitle.text = L("刚才的画面让你感觉如何？", "今の映像でどう感じましたか？", "How did the scene make you feel?");
-            _fullStatus.text = "";
-            SetLabel(root, "LblV", L("愉快度  1 不愉快 … 9 愉快", "快・不快  1 不快 … 9 快", "Valence  1 unpleasant … 9 pleasant"));
-            SetLabel(root, "LblA", L("唤醒度  1 平静 … 9 激动", "覚醒度  1 落ち着き … 9 興奮", "Arousal  1 calm … 9 excited"));
-            SetLabel(root, "LblE", _needLabel7
-                ? L("最接近的情绪", "最も近い感情", "Closest emotion")
-                : L("最接近的情绪（可不选）", "最も近い感情（任意）", "Closest emotion (optional)"));
-            SetLabel(root, "LblI", L("这种情绪有多强  1 很弱 … 5 很强", "その感情の強さ  1 弱い … 5 強い",
-                                     "How strong  1 weak … 5 strong"));
-            _lblI.gameObject.SetActive(_askIntensity);
-        }
-        else
-        {
-            root = _quickRoot;
-            _quickTitle.text = L("刚才的感觉？点格子：左右 = 愉快度，上下 = 唤醒度",
-                                 "今の感じは？マスを選択：左右 = 快・不快、上下 = 覚醒度",
-                                 "How did you feel? Pick a cell: left–right = valence, down–up = arousal");
-            _quickStatus.text = "";
-            SetLabel(root, "QLblVLo", L("不愉快", "不快", "Unpleasant"));
-            SetLabel(root, "QLblVHi", L("愉快", "快", "Pleasant"));
-            SetLabel(root, "QLblAHi", L("激动 ↑", "興奮 ↑", "Excited ↑"));
-            SetLabel(root, "QLblALo", L("平静 ↓", "落ち着き ↓", "Calm ↓"));
-            SetLabel(root, "QLblE", _needLabel7
-                ? L("最接近的情绪", "最も近い感情", "Closest emotion")
-                : L("最接近的情绪（可不选）", "最も近い感情（任意）", "Closest emotion (optional)"));
-        }
-        foreach (var b in _btns)
-        {
-            if (b.kind == "intensity") b.img.gameObject.SetActive(_askIntensity);
-            if (b.kind == "emotion" || b.kind == "qemotion") b.label.text = labels[b.idx];
-            if (b.kind == "confirm") b.label.text = L("确定", "確定", "Confirm");
-        }
-        _placeInFront(root, _panelDistance, -0.15f);
-        root.SetActive(true);
-        _shownAt = Time.realtimeSinceStartup;
-        RefreshButtons(null);
     }
 
     private void HideRoots()
@@ -255,6 +590,30 @@ public class RatingPanel
         if (_laser != null) _laser.enabled = false;
     }
 
+    // ── 状态行：默认是灰色的操作说明；缺项 / 手柄 / 提交失败时换成橙色提示 ──
+    private Text StatusText => _mode == "quick" ? _quickStatus : _fullStatus;
+
+    /// <param name="alignRight">quick 面板：提示指向右边的情绪列时靠右对齐，落在情绪列正下方</param>
+    private void SetStatus(string text, bool warn, bool alignRight = false)
+    {
+        var t = StatusText;
+        t.text = text;
+        t.color = warn ? TxtWarn : TxtMuted;
+        if (_mode == "quick") t.alignment = alignRight ? TextAnchor.MiddleRight : TextAnchor.MiddleCenter;
+        _statusWarn = warn;
+    }
+
+    private void RestoreHint()
+    {
+        string hint = _mode == "quick"
+            ? (_needLabel7
+                ? L("选好格子和情绪后会自动记录", "マスと感情を選ぶと自動で記録されます",
+                    "Saved automatically once you pick a cell and an emotion")
+                : L("选好格子后会自动记录", "マスを選ぶと自動で記録されます", "Saved automatically once you pick a cell"))
+            : L("选好后请按「确定」", "選び終わったら「決定」を押してください", "When you're done, press Confirm");
+        SetStatus(hint, false);
+    }
+
     // ── 每帧：射线 / 鼠标交互 ──
     public void Tick()
     {
@@ -262,20 +621,18 @@ public class RatingPanel
         if (_quickSubmitAt > 0f && Time.realtimeSinceStartup >= _quickSubmitAt) { _quickSubmitAt = -1f; Submit(); }
 
         bool ctrl = ControllerConnected;
-        Text hintStatus = _mode == "quick" ? _quickStatus : _fullStatus;
         if (!ctrl && !Application.isEditor)
         {
             // 真机上没有手柄就没法点：提示受试者拿起手柄（Mouse.current 在头显上是 null）
             if (!_ctrlHint)
             {
                 _ctrlHint = true;
-                hintStatus.text = L("请拿起手柄（扣扳机唤醒）", "コントローラーを持ってください（トリガーで起動）",
-                                    "Please pick up a controller (pull the trigger)");
+                SetStatus(ControllerHintText, true);
             }
             if (_laser != null) _laser.enabled = false;
             return;
         }
-        if (_ctrlHint) { _ctrlHint = false; hintStatus.text = ""; }
+        if (_ctrlHint) { _ctrlHint = false; RestoreHint(); }
         Ray ray; bool click;
         if (ctrl)
         {
@@ -303,7 +660,8 @@ public class RatingPanel
         {
             foreach (var b in _btns)
             {
-                if (b.quick != quick) continue;
+                if (b.quick != quick || !b.img.gameObject.activeInHierarchy) continue;
+                if (b.kind == "intensity" && IntensitySkipped) continue;   // 灰掉的强度按钮不响应悬停 / 点击
                 if (b.col == hit.collider && hit.distance < best) { best = hit.distance; hover = b; end = hit.point; }
             }
         }
@@ -316,6 +674,9 @@ public class RatingPanel
         if (click && hover != null) { ModernUI.Press(hover.img); OnButton(hover); }
     }
 
+    private string ControllerHintText => L("请拿起手柄，扣一下扳机", "コントローラーを手に取り、トリガーを引いてください",
+                                           "Pick up a controller and pull the trigger");
+
     private void OnButton(Btn b)
     {
         switch (b.kind)
@@ -323,10 +684,15 @@ public class RatingPanel
             case "valence": _selV = b.idx + 1; break;
             case "arousal": _selA = b.idx + 1; break;
             case "emotion": _selE = _selE == b.idx ? -1 : b.idx; break;
-            case "intensity": _selI = b.idx + 1; break;
+            case "intensity": if (IntensitySkipped) return; _selI = b.idx + 1; break;
             case "confirm": Submit(); return;
             case "grid": _selV = b.idx % 9 + 1; _selA = b.idx / 9 + 1; break;
             case "qemotion": _selE = _selE == b.idx ? -1 : b.idx; break;
+        }
+        if (b.kind == "emotion")
+        {
+            if (IntensitySkipped) _selI = 0;   // 改选「特になし」时清掉已选的强度，避免灰掉的格子里还亮着一个
+            UpdateIntensityHeader();
         }
         RefreshButtons(b);
         if (_mode == "quick")
@@ -334,49 +700,90 @@ public class RatingPanel
             // 自动提交：格子已选且（需要时）情绪已选；改选会重新计时
             bool ready = _selV > 0 && _selA > 0 && (!_needLabel7 || _selE >= 0);
             _quickSubmitAt = ready && !_submitting ? Time.realtimeSinceStartup + QuickSubmitDelay : -1f;
-            if (!ready && _selV > 0 && _needLabel7)
-                _quickStatus.text = L("再选一个最接近的情绪", "最も近い感情も選んでください", "Now pick the closest emotion");
+            if (_ctrlHint) { }
+            else if (ready && !_submitting)
+                // 自动提交前的这一小段时间里告诉受试者「马上记录，还能改」
+                SetStatus(L("即将记录…（如需修改，请重新选择）", "記録します…（変更する場合は選び直してください）",
+                            "Saving… (pick again to change)"), false);
+            else if (!ready && _selV > 0 && _needLabel7)
+                SetStatus(L("请在右边一列选一个情绪", "右の列から感情を1つ選んでください", "Now pick an emotion on the right"),
+                          true, alignRight: true);
+            else RestoreHint();
+        }
+        else if (_statusWarn && !_ctrlHint)
+        {
+            // 已经提示过缺什么：补上之后提示跟着更新，全齐了回到默认说明
+            string err = ValidationError();
+            if (err == null) RestoreHint(); else SetStatus(err, true);
         }
     }
 
     private void RefreshButtons(Btn hover)
     {
         int cellSel = _selV > 0 && _selA > 0 ? (_selA - 1) * 9 + (_selV - 1) : -1;
+        bool ready = ValidationError() == null;
         foreach (var b in _btns)
         {
+            bool hov = b == hover;
+            if (b.kind == "confirm")
+            {
+                ModernUI.SetState(b.img, ready ? (hov ? OkOnHover : OkOn) : (hov ? OkOffHover : OkOff), hov);
+                b.ring.color = hov ? RingHover : (ready ? RingNone : RingOff);   // 未就绪：淡描边，仍看得出是按钮
+                b.label.color = ready ? TxtMain : TxtMuted;
+                b.label.fontStyle = ready ? FontStyle.Bold : FontStyle.Normal;
+                continue;
+            }
             bool sel = (b.kind == "valence" && b.idx + 1 == _selV) || (b.kind == "arousal" && b.idx + 1 == _selA)
                     || ((b.kind == "emotion" || b.kind == "qemotion") && b.idx == _selE)
                     || (b.kind == "intensity" && b.idx + 1 == _selI)
                     || (b.kind == "grid" && b.idx == cellSel);
-            ModernUI.SetState(b.img, b == hover ? BtnHover : (sel ? BtnSel : BtnBase), b == hover);
+            if (b.kind == "intensity" && IntensitySkipped)
+            {
+                Color dim = b.idle; dim.a *= 0.35f;
+                ModernUI.SetState(b.img, dim, false);
+                b.ring.color = RingNone;
+                b.label.color = TxtMuted;
+                b.label.fontStyle = FontStyle.Normal;
+                continue;
+            }
+            ModernUI.SetState(b.img, sel ? (hov ? BtnSelHover : BtnSel) : (hov ? BtnHover : b.idle), hov);
+            b.ring.color = sel ? RingSel : (hov ? RingHover : b.idleRing);
+            b.label.color = TxtMain;
+            b.label.fontStyle = sel ? FontStyle.Bold : FontStyle.Normal;
         }
+    }
+
+    // 提交前的检查：缺什么就返回给受试者的提示，齐了返回 null
+    private string ValidationError()
+    {
+        if (_selV == 0 || _selA == 0)
+            return L("请选择愉快度和情绪激动程度", "「不快－快」と「気持ちの高ぶり」を選んでください",
+                     "Please rate both pleasantness and arousal");
+        if (_needLabel7 && _selE < 0)
+            return L("请选择一个情绪", "感情を1つ選んでください", "Please select an emotion");
+        if (_askIntensity && _selE >= 0 && !IntensitySkipped && _selI == 0)
+            return L("请选择情绪强度", "感情の強さを選んでください", "Please select intensity");
+        return null;
     }
 
     private void Submit()
     {
         if (_submitting) return;
-        Text status = _mode == "quick" ? _quickStatus : _fullStatus;
-        if (_selV == 0 || _selA == 0)
+        string err = ValidationError();
+        if (err != null)
         {
-            status.text = L("请选择愉快度和唤醒度", "快・不快と覚醒度を選んでください", "Please select valence and arousal");
-            return;
-        }
-        if (_needLabel7 && _selE < 0)
-        {
-            status.text = L("请选择最接近的情绪", "最も近い感情を選んでください", "Please select an emotion");
-            return;
-        }
-        if (_askIntensity && _selE >= 0 && _selI == 0)
-        {
-            status.text = L("请选择情绪强度", "感情の強さを選んでください", "Please select intensity");
+            SetStatus(err, true);
             return;
         }
         _submitting = true;
+        Text status = StatusText;
         int ms = Mathf.RoundToInt((Time.realtimeSinceStartup - _shownAt) * 1000f);
         string label = _selE >= 0 ? StimText.EmotionKeys[_selE] : "";
         string json = "{\"stimulus_id\":\"" + StimNet.Esc(_ratingFor) + "\",\"valence\":" + _selV + ",\"arousal\":" + _selA
-                    + ",\"label7\":\"" + label + "\",\"intensity\":" + (_askIntensity ? _selI : 0)
-                    + ",\"rating_ms\":" + ms + ",\"mode\":\"" + _mode + "\"}";
+                    + ",\"label7\":\"" + label + "\",\"intensity\":" + (_askIntensity && !IntensitySkipped ? _selI : 0)
+                    + ",\"rating_ms\":" + ms + ",\"mode\":\"" + _mode + "\""
+                    // 实例绑定（规格 v3 §H）：与状态回报 / FEA 同一个 instance_id，后端拒收别的实例的评分（409）
+                    + ",\"instance_id\":\"" + StimulusPlayer.InstanceId + "\"}";
         string ratedId = _ratingFor;
         _host.StartCoroutine(StimNet.Post("/api/stimlib/rating", json, (code, text) =>
         {
@@ -384,14 +791,59 @@ public class RatingPanel
             if (code == 200)
             {
                 status.text = L("已记录", "記録しました", "Recorded");
+                status.color = TxtMuted;
                 Hide();
                 OnSubmitted?.Invoke(ratedId);
             }
             else
             {
-                status.text = L("提交失败，请重试", "送信に失敗しました。もう一度", "Failed, please retry");
+                status.text = L("提交失败，请重试", "送信できませんでした。もう一度お試しください", "Failed, please retry");
+                status.color = TxtWarn;
+                if (status == StatusText) _statusWarn = true;
                 Debug.LogWarning($"[StimPlayer] 自评提交失败 [{code}] {text}");
             }
         }));
     }
+
+#if UNITY_EDITOR
+    // ── 编辑器截图钩子（Assets/Editor/M1UiSnapshot.cs 用；只在编辑器里编译，设备上不存在）──
+    // 走真实的 OnButton / RefreshButtons / ValidationError，布局与文案改动会直接反映到截图里。
+
+    public GameObject EditorFullRoot => _fullRoot;
+    public GameObject EditorQuickRoot => _quickRoot;
+
+    private Btn EditorFind(string kind, int idx)
+    {
+        foreach (var b in _btns) if (b.kind == kind && b.idx == idx) return b;
+        return null;
+    }
+
+    /// <summary>模拟点一下按钮（confirm 不行：会发网络请求）。quick 模式的自动提交只在 Tick 里触发，这里不会提交。</summary>
+    public bool EditorClick(string kind, int idx)
+    {
+        var b = EditorFind(kind, idx);
+        if (b == null || kind == "confirm") return false;
+        OnButton(b);
+        return true;
+    }
+
+    /// <summary>射线悬停在某个按钮上（kind 为 null = 不悬停）。</summary>
+    public void EditorHover(string kind, int idx) => RefreshButtons(kind == null ? null : EditorFind(kind, idx));
+
+    /// <summary>显示「拿起手柄」提示（真机上没有 Touch 手柄时 Tick 里的那条路径）。</summary>
+    public void EditorShowControllerHint()
+    {
+        _ctrlHint = true;
+        SetStatus(ControllerHintText, true);
+    }
+
+    /// <summary>按「确定」但没填全时的提示（不发请求）；已填全返回 false。</summary>
+    public bool EditorShowValidation()
+    {
+        string err = ValidationError();
+        if (err == null) return false;
+        SetStatus(err, true);
+        return true;
+    }
+#endif
 }

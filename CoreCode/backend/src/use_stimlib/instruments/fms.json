@@ -1,0 +1,125 @@
+{
+ "id": "fms",
+ "version": "Keshavarz2011",
+ "title": {
+  "ja": "FMS（いまの気分の悪さ 0–20）",
+  "zh": "FMS（当前晕动程度 0–20）",
+  "en": "Fast Motion Sickness scale (FMS, 0-20)"
+ },
+ "citation": "Keshavarz, B., & Hecht, H. (2011). Validating an efficient method to quantify motion sickness. Human Factors, 53(4), 415-426.",
+ "note": {
+  "ja": "口頭で「0 = まったく気分は悪くない、20 = ひどく気分が悪い（吐き気）」として尋ね、数字を記録します。実験中の休憩時は網頁の FMS ボタン（イベント記録）、開始前・終了後はここに入力します。",
+  "zh": "口头问「0 = 完全没有不适，20 = 非常难受（想吐）」，记录数字。运行中休息时用网页的 FMS 按钮（记进 events），开始前 / 结束后在这里录入。",
+  "en": "Ask verbally: 0 = no sickness at all, 20 = frank sickness (nausea). During breaks use the web FMS button (events); before the start and after the end enter it here."
+ },
+ "translation_status": "draft",
+ "translation_note": {
+  "ja": "暫定訳です。",
+  "zh": "暂定译文",
+  "en": "Draft translation."
+ },
+ "scale": {
+  "min": 0,
+  "max": 20,
+  "labels": {
+   "ja": [
+    "まったくない",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "ひどい（吐き気）"
+   ],
+   "zh": [
+    "完全没有",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "非常难受（想吐）"
+   ],
+   "en": [
+    "No sickness",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "",
+    "Frank sickness"
+   ]
+  }
+ },
+ "items": [
+  {
+   "code": "fms",
+   "en": "Motion sickness right now",
+   "ja": "いまの気分の悪さ",
+   "zh": "当前的晕动 / 不适程度",
+   "sub": [
+    "FMS"
+   ],
+   "reverse": false
+  }
+ ],
+ "subscales": {
+  "FMS": {
+   "en": "FMS",
+   "ja": "FMS",
+   "zh": "FMS"
+  }
+ },
+ "scoring": {
+  "type": "sum_by_sub",
+  "ranges": {
+   "FMS": [
+    0,
+    20
+   ]
+  },
+  "note": "单题，原值即分数（0–20）。"
+ }
+}

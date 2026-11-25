@@ -6,25 +6,43 @@
   用法：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> [参数]
 
   子命令：
-    doctor                          检查 adb、设备授权、型号/系统/电量/温度、App 版本、权限、Wi-Fi、隧道、后端健康
-    build                           Unity batchmode 构建 APK（-executeMethod M1Build.BuildAndroid），日志 QuestProScene\Builds\build.log
+    doctor                          检查电脑电源（睡眠 / 合盖 / 待重启）、adb、设备授权、型号/系统/电量/温度、App 版本、权限、
+                                    Wi-Fi、隧道、网页模式（本机后端 / 中继）、经本机网页 9500 的后端健康
+    build                           Unity batchmode 构建 APK（-executeMethod M1Build.BuildAndroid），日志 QuestProScene\Builds\build.log；
+                                    成功后存档到 QuestProScene\Builds\archive\m1collect_<versionName>.apk + 同名 .sha256
     install [-Apk path] [-Reinstall] adb install -r；签名冲突时 -Reinstall 卸载后重装（会丢 App 数据），装完自动 grant
     grant                           pm grant FACE_TRACKING、EYE_TRACKING
     tunnel                          adb reverse tcp:9500 tcp:9500，并从头显侧验证
-    launch [-Usb|-Wifi|-Url <u>]    am start -S … --es backend_url …；-Usb 先建隧道；用 pidof 确认进程已起
-    watch [-Seconds n] [-LogFile f] 守护循环：每 2 秒检查设备与隧道（丢了就重建），打印头显回报的关键字段；
+    launch [-Usb|-Wifi|-Url <u>] [-NoFailover]
+                                    am start -S … --es backend_url …；-Usb 先建隧道；用 pidof 确认进程已起。
+                                    App 连不上指定地址时会切到服务器默认地址（同一个后端，无害）；-NoFailover 传 --es failover off 禁止切换
+    watch [-Seconds n] [-LogFile f] [-AutoRelaunch]
+                                    守护循环：每 2 秒检查设备与隧道（丢了就重建），打印头显回报的关键字段；
                                     设备 / 隧道 / App 进程 / 后端 / 头显回报的变化，以及摘下、App 失焦（app_focus）、
-                                    ft_perm、ft_src、fea_ok、FEA < 25 Hz、低电量都记为带时间戳的事件
+                                    ft_perm、ft_src、fea_ok、FEA < 25 Hz、低电量都记为带时间戳的事件；
+                                    重要事件在实验运行时同时写进会话 events.csv（POST /api/stimlib/watch/note；中继模式下不写）；
+                                    运行期间阻止电脑睡眠（SetThreadExecutionState）；
+                                    -AutoRelaunch：实验运行中 App 进程消失 → 存 logcat 到 QuestProScene\Logs\crash_*.txt，
+                                    以 -Usb 方式重启 App（10 分钟内最多 3 次）
     logs [-Seconds n]               logcat 只看 Unity 和本包（含已退出实例的崩溃行）
     prox off|on                     停用 / 恢复距离传感器；成功后写 QuestProScene\Logs\prox_state.json
                                     （off 时 doctor / status / watch / up 打印警告，后端开始前检查 prox 项给警告）
     status [-Subject id]            打印 /api/stimlib/playback/headset 和 /api/stimlib/preflight
     stop                            force-stop
-    up [-Seconds n] [-LogFile f]    一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch；
+    backup [目标目录] [-Seconds n]   让后端备份采集数据（POST /api/stimlib/backup），轮询进度直到完成；
+                                    目标为 conf.ini [backup] targets，给目录时只备份其中这一个（必须是已配置的）。
+                                    只能在服务器（本机有后端）上运行：中继模式下跳过并提示
+    up [-Seconds n] [-LogFile f] [-NoAutoRelaunch] [-NoFailover]
+                                    一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch -AutoRelaunch；
                                     不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log
 
   通用参数：-Serial <序列号>（只连一台设备时可省略，自动选）；-Force（up 忽略 doctor 错误 / build 忽略编辑器版本不符）。
-  环境变量（可选）：ADB_PATH、UNITY_EXE 指定可执行文件；M1_USER / M1_PASSWORD 在后端开了登录时用于 status/watch。
+  环境变量（可选）：ADB_PATH、UNITY_EXE 指定可执行文件；M1_USER / M1_PASSWORD 在后端开了登录、
+  又读不到本机令牌 CoreCode\backend\runtime\local_token.txt（旧后端 / 中继模式）时用于 status / watch / backup。
+
+  网页模式（规格 v3 P）：本机 9500 网页的 /m1web.json 报 relay=true（start_relay.bat）→ 中继模式：本机没有后端，
+  /api 经本机网页反代到服务器网页；头显、watch、status 都经 http://127.0.0.1:9500，watch 事件不写进会话、backup 跳过。
+  否则本机有后端（start.bat）：只读请求经 9500，需要登录的请求直连 9501 并带本机令牌。
 
   注意：
     * 本文件必须保存为 UTF-8 带 BOM，否则 Windows PowerShell 5.1 会按 GBK 读，中文全部乱码。
@@ -44,7 +62,10 @@ param(
     [string]$Subject = '',
     [int]$Seconds = 0,
     [string]$LogFile = '',
-    [switch]$Force
+    [switch]$Force,
+    [switch]$AutoRelaunch,
+    [switch]$NoAutoRelaunch,
+    [switch]$NoFailover
 )
 
 # ── 约定常量（与接口约定一致，勿改名）────────────────────────────────
@@ -53,9 +74,9 @@ $Activity = 'com.unity3d.player.UnityPlayerActivity'
 $PermFace = 'com.oculus.permission.FACE_TRACKING'
 $PermEye = 'com.oculus.permission.EYE_TRACKING'
 $PermAudio = 'android.permission.RECORD_AUDIO'
-$TunnelPort = 9500                       # 头显 127.0.0.1:9500 → 本机 9500（Vite，再把 /api 反代到 9501）
-$BackendLocal = 'http://127.0.0.1:9501'  # 本机直连后端
-$ViteLocal = 'http://127.0.0.1:9500'     # 本机网页端口（头显走隧道时实际连的就是它）
+$TunnelPort = 9500                       # 头显 127.0.0.1:9500 → 本机 9500（Vite，再把 /api 反代到本机 9501 或中继到服务器网页）
+$BackendLocal = 'http://127.0.0.1:9501'  # 本机直连后端：只在本机有后端（start.bat）时存在；需要登录的请求带本机令牌发到这里
+$ViteLocal = 'http://127.0.0.1:9500'     # 本机网页端口（头显走隧道时实际连的就是它）：健康检查和只读请求一律经它（规格 v3 P3）
 $MinFeaHz = 25                           # 开始前检查 fea_hz 门槛（约定 2.3，后端 MIN_FEA_HZ）
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -66,6 +87,12 @@ $DefaultLogDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Logs')   # up �
 # prox off|on 记下的状态（接口约定 §5）：{"state":"off"|"on","serial":…,"ts_ms":…}；后端开始前检查的 prox 项读它
 $ProxStateFile = [IO.Path]::Combine($DefaultLogDir, 'prox_state.json')
 $UnityHubEditor = [IO.Path]::Combine($env:ProgramFiles, 'Unity', 'Hub', 'Editor')
+$ArchiveDir = [IO.Path]::Combine($BuildDir, 'archive')                   # build 成功后的 APK 存档（.gitignore 的 QuestProScene/Builds/ 已忽略）
+# 本机令牌（规格 v3 B3）：后端每次启动重新生成；请求头 X-Local-Token 与它一致视同已登录。只发给本机后端，不出本机
+$LocalTokenFile = [IO.Path]::Combine($RepoRoot, 'CoreCode', 'backend', 'runtime', 'local_token.txt')
+$RelaunchMax = 3                         # watch -AutoRelaunch：10 分钟内最多自动重启几次
+$RelaunchWindowMin = 10
+$RelaunchGapSec = 30                     # 两次自动重启之间至少隔多久（失败后不要每 2 秒重试一次）
 
 $script:Adb = $null
 $script:Serial = $Serial
@@ -76,6 +103,12 @@ $script:CheckErr = 0
 $script:CheckWarn = 0
 $script:DoctorErrKeys = @()
 $script:DoctorNeedGrant = $false
+$script:WatchAutoRelaunch = [bool]$AutoRelaunch   # up 默认打开（-NoAutoRelaunch 关）
+$script:WatchBeOk = $false                         # watch 上一轮后端是否可达：不可达时不发 watch note（免得每条事件都卡 1.5 秒）
+$script:NoteState = ''                             # '' 正常；'missing' 后端没有 watch/note 接口（旧后端），本次不再发
+$script:NoteAuthWarned = $false
+$script:WebMode = ''                               # Resolve-WebMode：'' 未判断；'local' 本机有后端；'relay' 中继；'unknown' 判断不了
+$script:WebTarget = ''                             # 本机网页 /api 的反代目标 host（/m1web.json 的 target）
 
 # ── 输出 ─────────────────────────────────────────────────────────────
 function Show-Msg {
@@ -482,7 +515,8 @@ function Connect-Backend {
     if ($env:M1_USER) { $user = $env:M1_USER }
     try {
         $body = [System.Text.Encoding]::UTF8.GetBytes((@{ username = $user; password = $env:M1_PASSWORD } | ConvertTo-Json -Compress))
-        $req = [System.Net.HttpWebRequest]::Create("$BackendLocal/api/auth/login")
+        # 中继模式下经本机网页登录到服务器后端（Cookie 记在 127.0.0.1 上，之后经 9500 的请求都带）
+        $req = [System.Net.HttpWebRequest]::Create((Get-ApiBase) + '/api/auth/login')
         $req.Method = 'POST'
         $req.ContentType = 'application/json'
         $req.Timeout = 5000
@@ -498,17 +532,90 @@ function Connect-Backend {
     } catch { return $false }
 }
 
+function Get-LocalToken {
+    # 读本机令牌（规格 v3 B3）。每次都重读：后端重启会换令牌；没有文件（旧后端 / 后端没起）返回空串
+    try {
+        if (-not (Test-Path -LiteralPath $LocalTokenFile)) { return '' }
+        return ([IO.File]::ReadAllText($LocalTokenFile)).Trim()
+    } catch { return '' }
+}
+
+function Resolve-WebMode {
+    # 本机网页模式（规格 v3 P）：
+    #   'relay'   本机网页 9500 的 /m1web.json 报 relay=true（start_relay.bat）：本机没有后端，/api 反代到服务器网页；
+    #             或者没有 /m1web.json（旧前端）、本机 9501 不通，9500/health 却通（网页反代到了别处）
+    #   'local'   /m1web.json 报 relay=false，或本机 9501 有后端（start.bat；服务器本机就是这种）
+    #   'unknown' 网页和后端都不通
+    # 结果缓存；-Force 重新判断（watch 在 unknown 时网页恢复后会重判）
+    param([switch]$Force)
+    if ($script:WebMode -and $script:WebMode -ne 'unknown' -and -not $Force) { return $script:WebMode }
+    $mode = 'unknown'
+    $target = ''
+    $w = Get-Http "$ViteLocal/m1web.json" 2000
+    if ($w.ok -and $null -ne $w.data -and $null -ne (Get-Prop $w.data 'm1web')) {
+        $target = [string](Get-Prop $w.data 'target')
+        if ((Get-Prop $w.data 'relay') -eq $true) { $mode = 'relay' } else { $mode = 'local' }
+    } elseif ((Get-Http "$BackendLocal/health" 1500).ok) {
+        $mode = 'local'
+    } elseif ((Get-Http "$ViteLocal/health" 5000).ok) {
+        $mode = 'relay'
+    }
+    $script:WebMode = $mode
+    $script:WebTarget = $target
+    return $mode
+}
+
+function Get-ApiBase {
+    # 需要登录的请求（preflight 的完整结果、登录本身）发到哪：中继模式经本机网页 9500（没有本机令牌，靠 M1_USER / M1_PASSWORD）；
+    # 否则直连本机后端 9501（带本机令牌，令牌不出本机）
+    if ((Resolve-WebMode) -eq 'relay') { return $ViteLocal }
+    return $BackendLocal
+}
+
+function Get-WebModeText {
+    # doctor / watch / status 打印的一行网页模式说明
+    switch ($script:WebMode) {
+        'relay' {
+            $t = $script:WebTarget
+            if (-not $t) { $t = '（目标未知：旧前端没有 /m1web.json）' }
+            return ('中继模式：本机只跑网页，{0} 的 /api 反代到 {1}（start_relay.bat），本机没有后端' -f $ViteLocal, $t)
+        }
+        'local' { return ('本机后端模式：网页 {0} 反代到本机后端 {1}（start.bat）' -f $ViteLocal, $BackendLocal) }
+        default { return ('判断不了：本机网页 {0} 和后端 {1} 都不通（先运行 start.bat 或 start_relay.bat）' -f $ViteLocal, $BackendLocal) }
+    }
+}
+
 function Get-Http {
     param([string]$Url, [int]$TimeoutMs = 3000)
+    return (Invoke-Http -Url $Url -Method 'GET' -TimeoutMs $TimeoutMs)
+}
+
+function Invoke-Http {
+    # GET / POST（JSON body）。发往本机后端（$BackendLocal）的请求带 X-Local-Token；
+    # 读不到令牌又遇到 401 时，退回 M1_USER / M1_PASSWORD 登录一次再试
+    param([string]$Url, [string]$Method = 'GET', $Body = $null, [int]$TimeoutMs = 3000)
     $res = [ordered]@{ ok = $false; status = 0; data = $null; error = ''; body = '' }
+    $bytes = $null
+    if ($null -ne $Body) { $bytes = [System.Text.Encoding]::UTF8.GetBytes((ConvertTo-Json -InputObject $Body -Compress -Depth 6)) }
     for ($attempt = 0; $attempt -lt 2; $attempt++) {
         try {
             $req = [System.Net.HttpWebRequest]::Create($Url)
-            $req.Method = 'GET'
+            $req.Method = $Method
             $req.Timeout = $TimeoutMs
             $req.ReadWriteTimeout = $TimeoutMs
             $req.Proxy = $null
             $req.CookieContainer = $script:Cookies
+            if ($Url.StartsWith($BackendLocal)) {
+                $tok = Get-LocalToken
+                if ($tok) { $req.Headers.Add('X-Local-Token', $tok) }
+            }
+            if ($null -ne $bytes) {
+                $req.ContentType = 'application/json'
+                $req.ContentLength = $bytes.Length
+                $rs = $req.GetRequestStream()
+                $rs.Write($bytes, 0, $bytes.Length)
+                $rs.Close()
+            }
             $resp = $req.GetResponse()
             $res.status = [int]$resp.StatusCode
             $sr = New-Object System.IO.StreamReader($resp.GetResponseStream(), [System.Text.Encoding]::UTF8)
@@ -533,6 +640,8 @@ function Get-Http {
                     $sr.Close()
                 } catch { }
                 $ex.Response.Close()
+                # 错误响应也解析一下 JSON（{ok:false, error:"…"} / {detail:"…"}），调用方好打印原因
+                if ($res.body) { try { $res.data = $res.body | ConvertFrom-Json } catch { $res.data = $null } }
             }
             if ($res.status -eq 401 -and $attempt -eq 0 -and (Connect-Backend)) { continue }
             break
@@ -541,11 +650,30 @@ function Get-Http {
     return [pscustomobject]$res
 }
 
+function Get-HttpErrDetail {
+    # 后端错误响应里的原因：_stimlib_call 的 {error} 或 FastAPI 的 {detail}
+    param($H)
+    if ($null -eq $H -or $null -eq $H.data) { return '' }
+    $e = Get-Prop $H.data 'error'
+    if (-not $e) { $e = Get-Prop $H.data 'detail' }
+    if ($null -eq $e) { return '' }
+    if ($e -is [string]) { return $e }
+    return (Format-Val $e)
+}
+
 function Get-HttpFailText {
     param($H, [string]$What)
-    if ($H.status -eq 401) { return ('{0} 需要登录：后端开启了 conf.ini [auth]，请设置环境变量 M1_USER / M1_PASSWORD' -f $What) }
+    if ($H.status -eq 401) {
+        if ($script:WebMode -eq 'relay') { return ('{0} 需要登录：中继模式下本机没有后端令牌（令牌只在服务器上），请设置环境变量 M1_USER / M1_PASSWORD（服务器网页的登录账号）' -f $What) }
+        if (Get-LocalToken) { return ('{0} 需要登录：带了本机令牌仍被拒（后端是旧版、不认 X-Local-Token？），请设置环境变量 M1_USER / M1_PASSWORD' -f $What) }
+        return ('{0} 需要登录：后端开启了 conf.ini [auth]，又读不到本机令牌 {1}（旧后端或后端没起），请设置环境变量 M1_USER / M1_PASSWORD' -f $What, $LocalTokenFile)
+    }
     if ($H.ok -and $H.error) { return ('{0} 返回的内容解析失败：{1}' -f $What, $H.error) }
-    if ($H.status -gt 0) { return ('{0} 返回 HTTP {1}' -f $What, $H.status) }
+    if ($H.status -gt 0) {
+        $d = Get-HttpErrDetail $H
+        if ($d) { return ('{0} 返回 HTTP {1}：{2}' -f $What, $H.status, $d) }
+        return ('{0} 返回 HTTP {1}' -f $What, $H.status)
+    }
     return ('{0} 不通：{1}' -f $What, $H.error)
 }
 
@@ -643,6 +771,84 @@ function Get-ApkInfo {
     return [pscustomobject]@{ Package = $n.Groups[1].Value; VersionCode = $code; VersionName = $name }
 }
 
+# ── 电脑（本机）电源与重启 ───────────────────────────────────────────
+function Get-PowerIndex {
+    # powercfg /q 当前电源方案的一项设置 → {ac, dc}（数值）；设置被隐藏 / 不存在（台式机没有合盖）时返回 $null。
+    # 输出的文字随系统语言变化，只认行尾的 0x 值：最后两个依次是「交流（接电源）」「直流（电池）」
+    param([string]$Sub, [string]$Setting)
+    $r = Invoke-Exe -File 'powercfg.exe' -ArgList @('/q', 'SCHEME_CURRENT', $Sub, $Setting) -TimeoutMs 8000
+    $ms = [regex]::Matches($r.Out, '(?m):\s*0x([0-9a-fA-F]{8})\s*$')
+    if ($ms.Count -lt 2) { return $null }
+    $ac = [Convert]::ToInt64($ms[$ms.Count - 2].Groups[1].Value, 16)
+    $dc = [Convert]::ToInt64($ms[$ms.Count - 1].Groups[1].Value, 16)
+    return [pscustomobject]@{ ac = $ac; dc = $dc }
+}
+
+function Format-IdleSec {
+    param([int64]$Sec)
+    if ($Sec -le 0) { return '从不' }
+    if ($Sec % 60 -eq 0) { return ('{0} 分钟' -f ($Sec / 60)) }
+    return ('{0} 秒' -f $Sec)
+}
+
+function Test-HasBattery {
+    try { return (@(Get-CimInstance Win32_Battery -ErrorAction Stop).Count -gt 0) } catch { return $false }
+}
+
+function Get-PendingRebootReasons {
+    # Windows 待重启：组件更新（CBS）/ Windows 更新要求重启。只看这两项：PendingFileRenameOperations 装软件后常年挂着，误报太多
+    $why = @()
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending') { $why += '组件更新（CBS RebootPending）' }
+    if (Test-Path 'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired') { $why += 'Windows 更新（RebootRequired）' }
+    return $why
+}
+
+function Invoke-PcChecks {
+    # 电脑睡眠 / 休眠 / 合盖 / 待重启（规格 v3 N）：只给警告。watch / up 运行时会用 SetThreadExecutionState 阻止空闲睡眠，
+    # 但只开着 start.bat（后端 / 网页）时没有保护；合上笔记本盖子、Windows 更新自动重启这两种它都拦不住
+    $bat = Test-HasBattery
+    $sl = Get-PowerIndex 'SUB_SLEEP' 'STANDBYIDLE'
+    if ($null -eq $sl) {
+        Add-Check 'info' '电脑睡眠' 'powercfg 读不到当前电源方案的「在此时间后睡眠」'
+    } else {
+        $t = '接电源时 {0}' -f (Format-IdleSec $sl.ac)
+        if ($bat) { $t += ('，用电池时 {0}' -f (Format-IdleSec $sl.dc)) }
+        if ($sl.ac -gt 0) {
+            Add-Check 'warn' '电脑睡眠' ($t + '无操作后睡眠：watch / up 运行时会阻止，但只开着后端时电脑一睡，后端、隧道全断 → 设置 → 系统 → 电源 → 接通电源时睡眠：从不')
+        } elseif ($bat -and $sl.dc -gt 0) {
+            Add-Check 'warn' '电脑睡眠' ($t + '：采集时请接电源（用电池时会按上面的时间睡眠）')
+        } else {
+            Add-Check 'ok' '电脑睡眠' ($t + '（不会自动睡眠）')
+        }
+    }
+    $hi = Get-PowerIndex 'SUB_SLEEP' 'HIBERNATEIDLE'
+    if ($null -ne $hi -and ($hi.ac -gt 0 -or ($bat -and $hi.dc -gt 0))) {
+        $t = '接电源时 {0}' -f (Format-IdleSec $hi.ac)
+        if ($bat) { $t += ('，用电池时 {0}' -f (Format-IdleSec $hi.dc)) }
+        $lv = 'info'
+        if ($hi.ac -gt 0) { $lv = 'warn' }
+        Add-Check $lv '电脑休眠' ($t + '后休眠（Hibernate）')
+    }
+    if ($bat) {
+        $lid = Get-PowerIndex 'SUB_BUTTONS' 'LIDACTION'
+        if ($null -ne $lid) {
+            $names = @('不采取任何操作', '睡眠', '休眠', '关机')
+            $an = '未知'; $dn = '未知'
+            if ($lid.ac -ge 0 -and $lid.ac -lt $names.Count) { $an = $names[[int]$lid.ac] }
+            if ($lid.dc -ge 0 -and $lid.dc -lt $names.Count) { $dn = $names[[int]$lid.dc] }
+            $t = '合上盖子：接电源时{0}，用电池时{1}' -f $an, $dn
+            if ($lid.ac -ne 0) { Add-Check 'warn' '电脑合盖' ($t + '。SetThreadExecutionState 拦不住合盖 → 控制面板 → 电源选项 → 选择关闭盖子的功能：接通电源时「不采取任何操作」') }
+            else { Add-Check 'ok' '电脑合盖' $t }
+        }
+    }
+    $rb = @(Get-PendingRebootReasons)
+    if ($rb.Count -gt 0) {
+        Add-Check 'warn' '电脑重启' ('Windows 有待重启的更新（{0}）：可能在采集中途被自动重启 → 采集前先手动重启一次，或在 Windows 更新里暂停更新' -f ($rb -join '、'))
+    } else {
+        Add-Check 'ok' '电脑重启' '没有待重启的 Windows 更新'
+    }
+}
+
 # ── 子命令：doctor ───────────────────────────────────────────────────
 function Invoke-Doctor {
     $script:CheckErr = 0
@@ -650,6 +856,9 @@ function Invoke-Doctor {
     $script:DoctorErrKeys = @()
     $script:DoctorNeedGrant = $false
     Show-Msg '== doctor：头显与采集链路检查 ==' 'title'
+
+    # 电脑（不依赖设备，放最前：没连头显时也能看到）
+    Invoke-PcChecks
 
     # adb
     if (-not $script:Adb) {
@@ -772,13 +981,33 @@ function Invoke-Doctor {
     if ($rev) { Add-Check 'ok' '隧道' ('adb reverse tcp:{0} → 本机 tcp:{0}' -f $TunnelPort) }
     else { Add-Check 'warn' '隧道' ('未建立 adb reverse tcp:{0} → quest.ps1 tunnel（launch -Usb / up 会自动建）' -f $TunnelPort) }
 
-    # 后端健康（本机侧）
-    $h1 = Get-Http "$BackendLocal/health" 3000
-    if ($h1.ok) { Add-Check 'ok' '后端' ('{0}/health 正常（{1}）' -f $BackendLocal, (Get-Prop $h1.data 'device')) }
-    else { Add-Check 'error' '后端' (Get-HttpFailText $h1 "$BackendLocal/health") 'backend' }
-    $h2 = Get-Http "$ViteLocal/health" 3000
-    if ($h2.ok) { Add-Check 'ok' '网页端口' ('{0}/health 正常（Vite 反代到后端）' -f $ViteLocal) }
-    else { Add-Check 'error' '网页端口' ((Get-HttpFailText $h2 "$ViteLocal/health") + '：头显所有路径都经 9500，先运行 start.bat') 'vite' }
+    # 后端健康（规格 v3 P3）：一律经本机网页 9500 检查——头显所有路径都经 9500；中继模式下这一项就证明了
+    # 本机网页 → 服务器网页 → 后端 整条链。本机没有 9501 不算错误
+    $mode = Resolve-WebMode -Force
+    if ($mode -eq 'unknown') { Add-Check 'info' '网页模式' (Get-WebModeText) } else { Add-Check 'ok' '网页模式' (Get-WebModeText) }
+    $h2 = Get-Http "$ViteLocal/health" 5000
+    if ($h2.ok) {
+        $via = '本机网页 → 本机后端'
+        if ($mode -eq 'relay') { $via = '本机网页 → 服务器网页 {0} → 后端' -f $script:WebTarget }
+        Add-Check 'ok' '后端' ('{0}/health 正常（{1}，{2}）' -f $ViteLocal, $via, (Get-Prop $h2.data 'device'))
+    } else {
+        $hint = '：头显所有路径都经 9500，先运行 start.bat（本机后端）或 start_relay.bat（中继到服务器）'
+        if ($mode -eq 'relay') { $hint = '：中继模式下检查本机到服务器网页 {0} 的网络（start_relay.bat 启动时会先测一次）、服务器上的后端' -f $script:WebTarget }
+        Add-Check 'error' '后端' ((Get-HttpFailText $h2 "$ViteLocal/health") + $hint) 'backend'
+    }
+    if ($mode -eq 'relay') {
+        Add-Check 'info' '本机后端' ('中继模式，本机没有 9501 后端和本机令牌（正常）：watch 事件只记本地日志，不写进会话；backup 只能在服务器上运行')
+    } else {
+        $h1 = Get-Http "$BackendLocal/health" 3000
+        if ($h1.ok) {
+            Add-Check 'ok' '本机后端' ('{0}/health 正常' -f $BackendLocal)
+            # 本机令牌：watch 把事件写进会话、backup 子命令（开了登录时）都靠它
+            if (Get-LocalToken) { Add-Check 'ok' '本机令牌' ('{0} 存在（watch 事件可写进会话 events.csv）' -f $LocalTokenFile) }
+            else { Add-Check 'info' '本机令牌' ('没有 {0}：后端是旧版。watch 事件只记在本地日志；开了登录时 backup / status 要设 M1_USER / M1_PASSWORD' -f $LocalTokenFile) }
+        } else {
+            Add-Check 'info' '本机后端' ('{0} 不通（不算错误：头显和本脚本的检查都经 9500）。{1}' -f $BackendLocal, (Get-HttpFailText $h1 "$BackendLocal/health"))
+        }
+    }
 
     # 头显侧到后端的三条路径
     $targets = @()
@@ -797,26 +1026,29 @@ function Invoke-Doctor {
         else {
             $why = $resp
             if (-not $why) { $why = '无响应' }
-            Add-Check 'warn' '头显→后端' ('{0} 不通（{1}）' -f $name, $why)
+            $more = ''
+            # 局域网直连本机网页不通：多半是 Windows 防火墙（node.exe 入站 9500，会场 Wi-Fi 常被归为「公用网络」）或会场 Wi-Fi 禁止终端间通信
+            if ($t.Label -eq 'lan' -and $h2.ok) { $more = '：本机网页正常，检查 Windows 防火墙是否允许 node.exe 入站 TCP 9500（公用网络也要允许），或 Wi-Fi 是否禁止终端间通信（AP 隔离）——不通就用 USB' }
+            Add-Check 'warn' '头显→后端' ('{0} 不通（{1}）{2}' -f $name, $why, $more)
         }
     }
     if (-not $rev) { Add-Check 'info' '头显→后端' 'usb 路径未测：隧道还没建' }
     if (-not $anyOk -and $targets.Count -gt 0) { Add-Check 'error' '头显→后端' '头显到后端没有一条路径是通的' 'reach' }
 
-    # 头显 App 的回报（经后端）
-    $hs = Get-Http "$BackendLocal/api/stimlib/playback/headset" 3000
+    # 头显 App 的回报（经本机网页 → 后端；只读接口不需要登录）
+    $hs = Get-Http "$ViteLocal/api/stimlib/playback/headset" 5000
     if ($hs.ok) {
         $age = Get-Prop $hs.data 'age_s'
         if ($null -eq $age) { Add-Check 'info' '头显回报' '后端还没收到过 App 的状态回报' }
         else {
             $t = '{0} 秒前' -f $age
-            foreach ($k in @('app_version', 'instance_id', 'transport', 'backend_url', 'ft_src', 'fea_hz', 'battery', 'user_present')) {
+            foreach ($k in @('app_version', 'instance_id', 'transport', 'conn_mode', 'backend_url', 'ft_src', 'fea_hz', 'battery', 'user_present')) {
                 $v = Get-Prop $hs.data $k
                 if ($null -ne $v -and "$v" -ne '') { $t += ('  {0}={1}' -f $k, (Format-Val $v)) }
             }
             if ([double]$age -lt 3) { Add-Check 'ok' '头显回报' $t } else { Add-Check 'info' '头显回报' $t }
         }
-    } elseif ($h1.ok) {
+    } elseif ($h2.ok) {
         Add-Check 'warn' '头显回报' (Get-HttpFailText $hs '/api/stimlib/playback/headset')
     }
 
@@ -876,6 +1108,39 @@ function Get-FileTail {
         if ($all.Count -le $Lines) { return $all }
         return $all[($all.Count - $Lines)..($all.Count - 1)]
     } catch { return @() }
+}
+
+function Save-ApkArchive {
+    # 构建成功后存一份 APK：Builds\archive\m1collect_<versionName>.apk，旁边写 m1collect_<versionName>.sha256
+    # （sha256sum 格式「<hex>  <文件名>」）。事后按会话 meta.json 的 app_version 找回当时装在头显上的那个 APK。
+    # 拿不到 versionName（找不到 aapt）时用 APK 的修改时间 build<yyyyMMddHHmm> 代替。返回存档路径，失败返回空串
+    param([string]$Path, $Info)
+    try {
+        $ver = ''
+        if ($null -ne $Info -and $Info.VersionName) { $ver = [string]$Info.VersionName }
+        if (-not $ver) { $ver = 'build' + (Get-Item -LiteralPath $Path).LastWriteTime.ToString('yyyyMMddHHmm') }
+        $ver = $ver -replace '[^\w\.\-]', '_'
+        if (-not (Test-Path $ArchiveDir)) { [void](New-Item -ItemType Directory -Force -Path $ArchiveDir) }
+        $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLower()
+        $base = 'm1collect_{0}' -f $ver
+        $dst = Join-Path $ArchiveDir ($base + '.apk')
+        if (Test-Path -LiteralPath $dst) {
+            $old = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLower()
+            if ($old -ne $hash) {
+                # 同一 versionName 却是不同的包（versionName 精确到分钟，一分钟内打了两次）：不覆盖旧存档
+                $base = 'm1collect_{0}_{1}' -f $ver, (Get-Date).ToString('HHmmss')
+                $dst = Join-Path $ArchiveDir ($base + '.apk')
+            }
+        }
+        Copy-Item -LiteralPath $Path -Destination $dst -Force
+        $line = '{0}  {1}' -f $hash, ($base + '.apk')
+        [IO.File]::WriteAllText((Join-Path $ArchiveDir ($base + '.sha256')), ($line + "`n"), (New-Object Text.UTF8Encoding $false))
+        Show-Msg ('  已存档：{0}  sha256 {1}' -f $dst, $hash) 'dim'
+        return $dst
+    } catch {
+        Show-Msg ('  APK 存档失败（不影响本次构建）：{0}' -f $_.Exception.Message) 'warn'
+        return ''
+    }
 }
 
 function Invoke-Build {
@@ -942,6 +1207,7 @@ function Invoke-Build {
             Show-Msg ('  包名 {0}  versionName {1}  versionCode {2}' -f $ai.Package, $ai.VersionName, $ai.VersionCode)
             if ($ai.Package -ne $Pkg) { Show-Msg ('  警告：包名不是约定的 {0}' -f $Pkg) 'warn' }
         }
+        [void](Save-ApkArchive -Path $DefaultApk -Info $ai)
         Show-Msg '下一步：quest.ps1 install' 'dim'
         return 0
     }
@@ -1086,12 +1352,13 @@ function Invoke-Tunnel {
         }
         Show-Msg ('已建立隧道：头显 127.0.0.1:{0} → 本机 {0}' -f $TunnelPort) 'ok'
     }
-    $v = Get-Http "$ViteLocal/health" 3000
+    # 经本机网页查后端（中继模式下这一步走 本机网页 → 服务器网页 → 后端，可能慢一些）
+    $v = Get-Http "$ViteLocal/health" 5000
     if (-not $v.ok) {
-        Show-Msg ((Get-HttpFailText $v "本机 $ViteLocal/health") + '：隧道另一头没有服务，先运行 start.bat。') 'error'
+        Show-Msg ((Get-HttpFailText $v "本机 $ViteLocal/health") + '：隧道另一头的网页 / 后端不通，先运行 start.bat（本机后端）或 start_relay.bat（中继到服务器）。') 'error'
         return 1
     }
-    $res = Test-DeviceHttp -Targets @(@{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort }) -WaitSec 1
+    $res = Test-DeviceHttp -Targets @(@{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort }) -WaitSec 2
     $resp = [string]$res['usb']
     if ($resp -match '\s200\s') {
         Show-Msg ('头显经隧道访问 http://127.0.0.1:{0}/health 正常。' -f $TunnelPort) 'ok'
@@ -1143,13 +1410,16 @@ function Invoke-Launch {
     # 启动前记下旧实例：旧进程在 am start -S 杀掉它之前还会每秒回报，不能拿它的回报当成新实例的确认。
     # $prevInst：$null = 后端读不到（不知道）；'' = 还没有带 instance_id 的回报（旧版 App 或从没回报过）
     $prevInst = $null
-    $pre = Get-Http "$BackendLocal/api/stimlib/playback/headset" 2000
+    $pre = Get-Http "$ViteLocal/api/stimlib/playback/headset" 3000
     if ($pre.ok -and $pre.data) { $prevInst = [string](Get-Prop $pre.data 'instance_id') }
     $oldPid = Get-AppPid
     # 头显时钟的启动时刻：失败时只在这之后的 logcat 里找原因（系统日志刷得很快，按行数回看不够）
     $devTs = (Invoke-Shell -Cmd "date '+%m-%d %H:%M:%S.000'" -TimeoutMs 8000).Out.Trim()
     $cmd = "am start -S -n $Pkg/$Activity"
     if ($backend) { $cmd += " --es backend_url '$backend'" }
+    # 规格 v3 P3：不再默认禁止 failover——USB / 局域网（本机网页）和服务器默认地址最终都到同一个后端，隧道断了切到服务器无害。
+    # 只有 -NoFailover 时才传 failover off（规格 v3 K7：只用覆盖地址，不切到默认地址；旧版 App 不认这个 extra，照旧会切）
+    if ($NoFailover) { $cmd += ' --es failover off' }
     Show-Msg ('adb shell {0}' -f $cmd) 'dim'
     $r = Invoke-Shell -Cmd $cmd -TimeoutMs 30000
     foreach ($l in ($r.Text -split "`r?`n")) { if ($l.Trim()) { Show-Msg ('  ' + $l.Trim()) 'dim' } }
@@ -1192,7 +1462,7 @@ function Invoke-Launch {
     $sawOld = $false
     $deadline = (Get-Date).AddSeconds(12)
     while ((Get-Date) -lt $deadline) {
-        $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 2000
+        $h = Get-Http "$ViteLocal/api/stimlib/playback/headset" 3000
         if ($h.ok -and $h.data) {
             $ts = Get-Prop $h.data 'ts_ms'
             $fresh = ($null -ne $ts -and [int64]$ts -gt $t0ms)
@@ -1216,7 +1486,11 @@ function Invoke-Launch {
                 $tr = [string](Get-Prop $h.data 'transport')
                 $bu = [string](Get-Prop $h.data 'backend_url')
                 if ($Mode -eq 'usb' -and $tr -and $tr -ne 'usb') {
-                    Show-Msg ('  要求走 USB 隧道，但 App 回报 transport={0}：backend_url 没生效或隧道对 App 不通，App 已切到 {1}。' -f $tr, $bu) 'warn'
+                    if ($NoFailover) {
+                        Show-Msg ('  要求走 USB 隧道（failover off），但 App 回报 transport={0}：backend_url 没生效、隧道对 App 不通，或 App 是不认 failover 的旧版，已切到 {1}。' -f $tr, $bu) 'warn'
+                    } else {
+                        Show-Msg ('  要求走 USB 隧道，但 App 回报 transport={0}、backend_url={1}：隧道 / 本机网页对 App 不通，App 已切到服务器默认地址。数据照样到同一个后端，只是不经本机；修好隧道后重新 launch -Usb，或加 -NoFailover 禁止切换。' -f $tr, $bu) 'warn'
+                    }
                 } elseif ($backend -and $backend -ne 'default' -and $bu -and ($bu.TrimEnd('/') -ne $backend.TrimEnd('/'))) {
                     Show-Msg ('  传入的 backend_url={0}，但 App 当前用的是 {1}（指定地址连不上时 App 会切到默认地址）。' -f $backend, $bu) 'warn'
                 }
@@ -1320,8 +1594,10 @@ function Write-ObjectLines {
 
 function Invoke-Status {
     $code = 0
+    [void](Resolve-WebMode -Force)
+    Show-Msg ('网页模式：' + (Get-WebModeText)) 'dim'
     Show-Msg '== /api/stimlib/playback/headset ==' 'title'
-    $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 3000
+    $h = Get-Http "$ViteLocal/api/stimlib/playback/headset" 5000
     if ($h.ok -and $h.data) {
         Write-ObjectLines $h.data
         $age = Get-Prop $h.data 'age_s'
@@ -1329,7 +1605,7 @@ function Invoke-Status {
         elseif ($null -ne $age) { Show-Msg ('  → 头显离线（最后回报 {0} 秒前）' -f $age) 'warn' }
         else { Show-Msg '  → 后端还没收到过头显回报' 'warn' }
     } else {
-        Show-Msg ('  ' + (Get-HttpFailText $h "$BackendLocal/api/stimlib/playback/headset")) 'error'
+        Show-Msg ('  ' + (Get-HttpFailText $h "$ViteLocal/api/stimlib/playback/headset")) 'error'
         $code = 1
     }
 
@@ -1337,7 +1613,8 @@ function Invoke-Status {
     Show-Msg '== /api/stimlib/preflight ==' 'title'
     $q = ''
     if ($Subject) { $q = '?subject_id=' + [Uri]::EscapeDataString($Subject) }
-    $pf = Get-Http "$BackendLocal/api/stimlib/preflight$q" 5000
+    # 本机有后端时直连 9501 带本机令牌（完整结果）；中继模式经网页，未登录时后端会去掉受试者数据（设 M1_USER / M1_PASSWORD 可登录）
+    $pf = Get-Http ((Get-ApiBase) + "/api/stimlib/preflight$q") 8000
     if ($pf.status -eq 404) {
         Show-Msg '  后端还没有 /api/stimlib/preflight（新代码要重启后端才生效）。' 'warn'
     } elseif ($pf.ok -and $pf.data) {
@@ -1428,22 +1705,152 @@ function Format-HeadsetLine {
     return ($parts -join ' ')
 }
 
+function Send-WatchNote {
+    # 规格 v3 B3：POST /api/stimlib/watch/note {text, level}（带 X-Local-Token）。实验运行中后端写 events.csv
+    # （event=op_note，detail=kind=watch <text>，src=watch）；没在运行时返回 recorded:false。返回是否已记入会话。
+    # 上一轮后端不可达时不发（免得每条事件卡 1.5 秒）；旧后端没有该接口（404）时本次 watch 不再发
+    param([string]$Text, [string]$Level = 'warn')
+    if ($script:NoteState -eq 'missing' -or -not $script:WatchBeOk) { return $false }
+    # 中继模式（规格 v3 P3）：本机没有后端和本机令牌，事件只记本地（watch 开始时已提示过一次）；令牌绝不经网页发往服务器
+    if ($script:WebMode -eq 'relay') { return $false }
+    $t = $Text
+    if ($t.Length -gt 280) { $t = $t.Substring(0, 280) + '…' }
+    $r = Invoke-Http -Url "$BackendLocal/api/stimlib/watch/note" -Method 'POST' -Body ([ordered]@{ text = $t; level = $Level }) -TimeoutMs 1500
+    if ($r.ok) {
+        $rv = Get-Prop $r.data 'recorded'
+        if ($null -eq $rv) { return $true }
+        return [bool]$rv
+    }
+    if ($r.status -eq 404 -or $r.status -eq 405) {
+        $script:NoteState = 'missing'
+        Show-Msg '  （后端没有 /api/stimlib/watch/note：旧后端，watch 事件只记在本地日志）' 'dim'
+    } elseif (($r.status -eq 401 -or $r.status -eq 403) -and -not $script:NoteAuthWarned) {
+        $script:NoteAuthWarned = $true
+        Show-Msg ('  （watch 事件写不进会话：{0}）' -f (Get-HttpFailText $r 'watch/note')) 'dim'
+    }
+    return $false
+}
+
 function Write-WatchEvent {
-    param([string]$Text)
-    $line = '[{0}] ** {1}' -f (Get-Date).ToString('HH:mm:ss'), $Text
-    Show-Msg $line 'warn'
-    if ($LogFile) { try { Add-Content -Path $LogFile -Value ((Get-Date).ToString('yyyy-MM-dd ') + $line) -Encoding UTF8 } catch { } }
+    # watch 的一条事件：屏幕 + 日志文件。-Note 的重要事件（隧道重建、App 退出 / 重启、掉线、低电量、自动重启）
+    # 同时发给后端写进正在运行的会话，写进去了行尾标「[已记入会话]」
+    param([string]$Text, [switch]$Note, [string]$Level = 'warn')
+    $now = Get-Date
+    $suffix = ''
+    if ($Note) { if (Send-WatchNote $Text $Level) { $suffix = '  [已记入会话]' } }
+    $line = '[{0}] ** {1}{2}' -f $now.ToString('HH:mm:ss'), $Text, $suffix
+    if ($Level -eq 'error') { Show-Msg $line 'error' } else { Show-Msg $line 'warn' }
+    if ($LogFile) { try { Add-Content -Path $LogFile -Value ($now.ToString('yyyy-MM-dd ') + $line) -Encoding UTF8 } catch { } }
 }
 
 function Update-WatchFlag {
     # watch 跟踪一个状态量：第一次看到就异常、或之后值发生变化时写一条事件（异常写 BadText，恢复写 GoodText）
-    param([hashtable]$Prev, [string]$Key, $Value, [bool]$Bad, [string]$BadText, [string]$GoodText = '')
+    param([hashtable]$Prev, [string]$Key, $Value, [bool]$Bad, [string]$BadText, [string]$GoodText = '', [switch]$Note)
     $had = $Prev.ContainsKey($Key)
     $old = $Prev[$Key]
     $Prev[$Key] = $Value
     if ($had -and "$old" -eq "$Value") { return }
-    if ($Bad) { Write-WatchEvent $BadText }
-    elseif ($had -and $GoodText) { Write-WatchEvent $GoodText }
+    if ($Bad) { Write-WatchEvent $BadText -Note:$Note }
+    elseif ($had -and $GoodText) { Write-WatchEvent $GoodText -Note:$Note }
+}
+
+function Set-KeepAwake {
+    # SetThreadExecutionState：On = ES_CONTINUOUS | ES_SYSTEM_REQUIRED（电脑不会因空闲睡眠；屏幕照常可以关），
+    # Off = 只留 ES_CONTINUOUS（撤销）。按线程生效，脚本进程退出时系统自动撤销。合上笔记本盖子它拦不住（doctor 检查合盖设置）
+    param([bool]$On)
+    try {
+        if (-not ('M1Tools.Power' -as [type])) {
+            Add-Type -Namespace M1Tools -Name Power -MemberDefinition '[System.Runtime.InteropServices.DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint esFlags);' -ErrorAction Stop
+        }
+        # 0x80000000 在 PS 5.1 里会被解析成负的 int32，转不成 uint32，所以写十进制
+        $flags = [uint32]2147483648
+        if ($On) { $flags = [uint32]2147483649 }
+        $prev = [M1Tools.Power]::SetThreadExecutionState($flags)
+        return ($prev -ne 0)
+    } catch { return $false }
+}
+
+function Test-AppGone {
+    # 确认 App 进程确实不在：pidof 带退出码。adb 本身出错（拿不到 "rc="）按「不确定」处理、返回 $false，
+    # 免得一次 adb 抖动就 am start -S 把正在跑的 App 杀掉重启
+    $r = Invoke-Shell -Cmd ('pidof ' + $Pkg + '; echo rc=$?') -TimeoutMs 8000
+    if ($r.Out -match '(?m)^\s*\d+') { return $false }
+    return ($r.Out -match 'rc=1\b')
+}
+
+function Save-CrashLogcat {
+    # App 进程消失时把设备的 logcat 环形缓冲（main / system / crash）整段存下来：重启后新日志很快会把崩溃行挤掉。
+    # 文件 QuestProScene\Logs\crash_<yyyyMMdd_HHmmss>.txt（UTF-8 无 BOM），开头几行 # 注释记下当时的后端状态。返回路径，失败返回空串
+    param($Pb, [string]$OldPid)
+    try {
+        if (-not (Test-Path $DefaultLogDir)) { [void](New-Item -ItemType Directory -Force -Path $DefaultLogDir) }
+        $now = Get-Date
+        $f = [IO.Path]::Combine($DefaultLogDir, ('crash_{0}.txt' -f $now.ToString('yyyyMMdd_HHmmss')))
+        for ($k = 2; (Test-Path -LiteralPath $f) -and $k -lt 100; $k++) {
+            $f = [IO.Path]::Combine($DefaultLogDir, ('crash_{0}_{1}.txt' -f $now.ToString('yyyyMMdd_HHmmss'), $k))
+        }
+        $r = Invoke-Adb -AdbArgs @('logcat', '-d', '-v', 'threadtime', '-b', 'main', '-b', 'system', '-b', 'crash') -TimeoutMs 30000
+        $hdr = New-Object System.Collections.ArrayList
+        [void]$hdr.Add(('# quest.ps1 watch -AutoRelaunch：App 进程消失时自动保存  {0}' -f $now.ToString('yyyy-MM-dd HH:mm:ss')))
+        [void]$hdr.Add(('# 设备 {0}  包 {1}  原 pid {2}' -f $script:Serial, $Pkg, $OldPid))
+        if ($null -ne $Pb) {
+            $run = Get-Prop $Pb 'run'
+            $stim = Get-Prop $Pb 'stimulus'
+            $vals = @((Get-Prop $Pb 'mode'), (Get-Prop $Pb 'phase'), (Format-Val (Get-Prop $Pb 'paused')), (Get-Prop $Pb 'auto_pause_reason'),
+                (Get-Prop $run 'session_id'), (Get-Prop $run 'subject_id'), (Get-Prop $run 'index'), (Get-Prop $run 'total'), (Get-Prop $stim 'id'))
+            $fmt = '# 后端：mode={0} phase={1} paused={2} auto_pause_reason={3} session={4} subject={5} index={6}/{7} stimulus={8}'
+            [void]$hdr.Add(($fmt -f $vals))
+        }
+        if ($r.Code -ne 0 -or -not $r.Out) { [void]$hdr.Add(('# logcat -d 失败或为空：{0}' -f $r.Err.Trim())) }
+        [void]$hdr.Add('')
+        [IO.File]::WriteAllText($f, (($hdr -join "`r`n") + "`r`n" + $r.Out), (New-Object Text.UTF8Encoding $false))
+        return $f
+    } catch {
+        Show-Msg ('  存 logcat 失败：{0}' -f $_.Exception.Message) 'warn'
+        return ''
+    }
+}
+
+function Invoke-AutoRelaunch {
+    # watch -AutoRelaunch（规格 v3 N）：App 进程消失、且后端 /api/stimlib/playback 显示 mode=sequence（实验在跑）时，
+    # 存 logcat → 以 -Usb 方式重启 App。10 分钟内最多 $RelaunchMax 次，两次之间至少隔 $RelaunchGapSec 秒。
+    # $S 是 watch 里跨轮次保留的状态：times（尝试时刻）、last、limitWarned、idleNoted
+    param([hashtable]$S, [string]$OldPid)
+    $now = Get-Date
+    if ($null -ne $S.last -and ($now - $S.last).TotalSeconds -lt $RelaunchGapSec) { return }
+    if (-not (Test-AppGone)) { return }
+    $pb = Get-Http "$ViteLocal/api/stimlib/playback" 3000
+    if (-not ($pb.ok -and $pb.data)) { return }
+    $mode = [string](Get-Prop $pb.data 'mode')
+    if ($mode -ne 'sequence') {
+        if (-not $S.idleNoted) {
+            $S.idleNoted = $true
+            Write-WatchEvent ('App 进程不在，但后端没有正在运行的实验（mode={0}），不自动重启；需要时手动 launch -Usb' -f $mode)
+        }
+        return
+    }
+    $keep = New-Object System.Collections.ArrayList
+    foreach ($t in $S.times) { if (($now - $t).TotalMinutes -lt $RelaunchWindowMin) { [void]$keep.Add($t) } }
+    $S.times = $keep
+    if ($S.times.Count -ge $RelaunchMax) {
+        if (-not $S.limitWarned) {
+            $S.limitWarned = $true
+            Write-WatchEvent ('{0} 分钟内已自动重启 {1} 次，不再自动重启：查看 QuestProScene\Logs\crash_*.txt / logs，处理后手动 launch -Usb' -f $RelaunchWindowMin, $S.times.Count) -Note -Level 'error'
+        }
+        return
+    }
+    $S.limitWarned = $false
+    $S.last = $now
+    [void]$S.times.Add($now)
+    $dump = Save-CrashLogcat $pb.data $OldPid
+    $where = '（logcat 没存下来）'
+    if ($dump) { $where = '，logcat 已存 ' + [IO.Path]::GetFileName($dump) }
+    Write-WatchEvent ('实验运行中 App 进程消失（phase={0}）{1}；自动以 USB 方式重启 App（{2} 分钟内第 {3} 次）' -f (Get-Prop $pb.data 'phase'), $where, $RelaunchWindowMin, $S.times.Count) -Note -Level 'error'
+    $lr = @(Invoke-Launch -Mode 'usb') | Select-Object -Last 1
+    $ok = $false
+    try { $ok = ([int]$lr -eq 0) } catch { $ok = $false }
+    if ($ok) { Write-WatchEvent ('自动重启成功：App pid {0}' -f (Get-AppPid)) -Note }
+    else { Write-WatchEvent ('自动重启失败（见上面 launch 的输出），{0} 秒后再试' -f $RelaunchGapSec) -Note -Level 'error' }
 }
 
 function Invoke-Watch {
@@ -1463,6 +1870,25 @@ function Invoke-Watch {
     }
     $pxw = Get-ProxWarnText
     if ($pxw) { Write-WatchEvent $pxw }
+    if ($script:WatchAutoRelaunch) {
+        Show-Msg ('自动重启已开启：实验运行中 App 进程消失时，先把 logcat 存到 {0}\crash_*.txt，再以 -Usb 方式重启 App（{1} 分钟内最多 {2} 次）' -f $DefaultLogDir, $RelaunchWindowMin, $RelaunchMax) 'dim'
+    }
+    # 阻止电脑睡眠（规格 v3 N）：watch 一停（Ctrl+C / 关窗口）就撤销
+    if (Set-KeepAwake $true) { Show-Msg '已阻止电脑空闲睡眠（SetThreadExecutionState），watch 退出后恢复；合上笔记本盖子仍会睡眠' 'dim' }
+    else { Show-Msg '阻止电脑睡眠失败（SetThreadExecutionState）：采集期间注意电脑不要睡眠' 'warn' }
+    # 后端检查经本机网页（规格 v3 P3）：中继模式下就是 本机网页 → 服务器网页 → 后端 整条链；本机没有 9501 不算错误
+    $mode = Resolve-WebMode -Force
+    Show-Msg ('网页模式：' + (Get-WebModeText)) 'dim'
+    if ($mode -eq 'relay') {
+        Show-Msg ('中继模式：本机没有后端令牌 {0}（只在服务器上），watch 事件只记在屏幕和本地日志，不写进会话 events.csv' -f $LocalTokenFile) 'warn'
+    }
+    # 中继模式下请求要经外网到服务器，超时放宽
+    $hsTimeout = 1500
+    if ($mode -ne 'local') { $hsTimeout = 3000 }
+    # 后端可达时，重要事件同时写进正在运行的会话（Send-WatchNote）
+    $script:WatchBeOk = [bool](Get-Http "$ViteLocal/health" $hsTimeout).ok
+    $script:NoteState = ''
+    $modeAt = Get-Date
     $t0 = Get-Date
     $prevDev = $null
     $prevPid = $null
@@ -1474,6 +1900,10 @@ function Invoke-Watch {
     $batText = ''
     $batLow = $null
     $batAt = [datetime]::MinValue
+    $appPid = ''
+    $lastPid = ''         # 最近一次看到的 App pid（存崩溃日志时写进文件头）
+    $missN = 0            # App 进程连续几轮不在：至少 2 轮（约 2–4 秒）才考虑自动重启
+    $relaunch = @{ times = (New-Object System.Collections.ArrayList); last = $null; limitWarned = $false; idleNoted = $false }
     try {
         while ($true) {
             $loop = Get-Date
@@ -1483,7 +1913,7 @@ function Invoke-Watch {
             $st = Invoke-Adb -AdbArgs @('get-state') -TimeoutMs 5000
             $devOk = ($st.Out.Trim() -eq 'device')
             if ($null -ne $prevDev -and $devOk -ne $prevDev) {
-                if ($devOk) { Write-WatchEvent '设备恢复连接' } else { Write-WatchEvent ('设备断开（数据线 / adb 服务）：{0}' -f $st.Text) }
+                if ($devOk) { Write-WatchEvent '设备恢复连接（adb）' -Note } else { Write-WatchEvent ('设备断开（数据线 / adb 服务）：{0}' -f $st.Text) -Note }
             }
             $prevDev = $devOk
             if ($devOk) {
@@ -1491,36 +1921,57 @@ function Invoke-Watch {
                 if (Test-Reverse) {
                     $seg += '隧道ok'
                 } elseif (Add-Reverse) {
-                    Write-WatchEvent ('隧道 tcp:{0} 丢失，已重建' -f $TunnelPort)
+                    Write-WatchEvent ('隧道 tcp:{0} 丢失，已重建' -f $TunnelPort) -Note
                     $seg += '隧道重建'
                 } else {
-                    Write-WatchEvent ('隧道 tcp:{0} 丢失，重建失败' -f $TunnelPort)
+                    Write-WatchEvent ('隧道 tcp:{0} 丢失，重建失败' -f $TunnelPort) -Note -Level 'error'
                     $seg += '隧道--'
                 }
                 $appPid = Get-AppPid
                 if ($null -ne $prevPid -and $appPid -ne $prevPid) {
-                    if (-not $appPid) { Write-WatchEvent ('App 进程退出（原 pid {0}）' -f $prevPid) }
-                    elseif (-not $prevPid) { Write-WatchEvent ('App 已启动 pid {0}' -f $appPid) }
-                    else { Write-WatchEvent ('App 重启 pid {0} → {1}' -f $prevPid, $appPid) }
+                    if (-not $appPid) { Write-WatchEvent ('App 进程退出（原 pid {0}）' -f $prevPid) -Note }
+                    elseif (-not $prevPid) { Write-WatchEvent ('App 已启动 pid {0}' -f $appPid) -Note }
+                    else { Write-WatchEvent ('App 重启 pid {0} → {1}' -f $prevPid, $appPid) -Note }
                 }
                 $prevPid = $appPid
-                if ($appPid) { $seg += ('App:' + $appPid) } else { $seg += 'App--' }
+                if ($appPid) {
+                    $missN = 0
+                    $lastPid = $appPid
+                    $relaunch.idleNoted = $false
+                    $seg += ('App:' + $appPid)
+                } else {
+                    $missN++
+                    $seg += 'App--'
+                }
             } else {
                 $seg += '设备--'
             }
 
-            $h = Get-Http "$BackendLocal/api/stimlib/playback/headset" 1500
+            # 经本机网页读头显回报（与头显走同一个 9500；只读接口不需要登录）
+            $h = Get-Http "$ViteLocal/api/stimlib/playback/headset" $hsTimeout
             $beOk = [bool]($h.ok -and $h.data)
+            # 先 watch 后开网页时模式还判断不了：网页通了（最多每 10 秒）重判一次，决定 watch 事件能不能写进会话
+            if ($beOk -and $script:WebMode -eq 'unknown' -and ((Get-Date) - $modeAt).TotalSeconds -ge 10) {
+                $modeAt = Get-Date
+                $mode = Resolve-WebMode -Force
+                if ($mode -ne 'unknown') {
+                    Write-WatchEvent ('网页模式：' + (Get-WebModeText))
+                    if ($mode -eq 'local') { $hsTimeout = 1500 }
+                }
+            }
             # 后端自己请求失败（例如重启后端那几秒）单独报，不算成头显回报中断
             if ($null -eq $prevBe -or $beOk -ne $prevBe) {
                 if (-not $beOk) {
-                    Write-WatchEvent ('后端请求失败（{0}）：这段时间看不到头显回报，不代表头显掉线' -f (Get-HttpFailText $h "$BackendLocal/api/stimlib/playback/headset"))
+                    $why = '：这段时间看不到头显回报，不代表头显掉线'
+                    if ($script:WebMode -eq 'relay') { $why = '：中继模式下可能是本机到服务器的网络断了；这段时间看不到头显回报，不代表头显掉线' }
+                    Write-WatchEvent ('后端请求失败（{0}）{1}' -f (Get-HttpFailText $h "$ViteLocal/api/stimlib/playback/headset"), $why)
                 } elseif ($null -ne $prevBe) {
                     Write-WatchEvent '后端恢复可达'
                     $beGraceUntil = (Get-Date).AddSeconds(3)
                 }
             }
             $prevBe = $beOk
+            $script:WatchBeOk = $beOk
             $online = $false
             $hsText = ''
             $D = $null
@@ -1532,8 +1983,8 @@ function Invoke-Watch {
                 # 后端刚恢复的几秒里 App 可能还没来得及回报（后端重启后 age_s 为空），先不判断在线变化
                 if ((Get-Date) -ge $beGraceUntil) {
                     if ($null -ne $prevOnline -and $online -ne $prevOnline) {
-                        if ($online) { Write-WatchEvent '头显回报恢复' }
-                        else { Write-WatchEvent '头显回报中断（后端正常，但 >3 秒没收到 playback/status：App 退出 / 隧道或网络断 / 头显休眠）' }
+                        if ($online) { Write-WatchEvent '头显回报恢复' -Note }
+                        else { Write-WatchEvent '头显回报中断（后端正常，但 >3 秒没收到 playback/status：App 退出 / 隧道或网络断 / 头显休眠）' -Note }
                     }
                     $prevOnline = $online
                 }
@@ -1562,7 +2013,7 @@ function Invoke-Watch {
                 $tr = [string](Get-Prop $D 'transport')
                 if ($tr) {
                     $oldTr = [string]$flags['transport']
-                    Update-WatchFlag $flags 'transport' $tr $false '' ('连接方式 {0} → {1}（backend_url={2}）' -f $oldTr, $tr, (Get-Prop $D 'backend_url'))
+                    Update-WatchFlag $flags 'transport' $tr $false '' ('连接方式 {0} → {1}（backend_url={2}）' -f $oldTr, $tr, (Get-Prop $D 'backend_url')) -Note
                 }
                 if ($up -eq $false) {
                     # 没戴时面部数据本来就没有：不判断 ft_src / fea_ok / fea_hz，免得一摘头显刷出一串事件
@@ -1609,17 +2060,23 @@ function Invoke-Watch {
                 }
                 if ($batText) { $hsText += (' ' + $batText) }
             }
-            if ($null -ne $batLow) { Update-WatchFlag $flags 'battery_low' $batLow $batLow '电量低于 30% 且没在充电' '电量已回到 30% 以上或开始充电' }
+            if ($null -ne $batLow) { Update-WatchFlag $flags 'battery_low' $batLow $batLow '电量低于 30% 且没在充电' '电量已回到 30% 以上或开始充电' -Note }
 
             $line = '{0} {1} | {2}' -f $loop.ToString('HH:mm:ss'), ($seg -join ' '), $hsText
             if ($online -and $devOk) { Show-Msg $line 'ok' } elseif ($devOk) { Show-Msg $line 'warn' } else { Show-Msg $line 'error' }
             if ($LogFile) { try { Add-Content -Path $LogFile -Value ($loop.ToString('yyyy-MM-dd ') + $line) -Encoding UTF8 } catch { } }
 
+            # 自动重启：设备在、App 进程连续 2 轮不在、后端可达且 3 秒没收到回报（还在回报说明进程其实活着）
+            if ($script:WatchAutoRelaunch -and $devOk -and (-not $appPid) -and $missN -ge 2 -and $beOk -and (-not $online)) {
+                Invoke-AutoRelaunch -S $relaunch -OldPid $lastPid
+            }
+
             $left = 2000 - [int]((Get-Date) - $loop).TotalMilliseconds
             if ($left -gt 0) { Start-Sleep -Milliseconds $left }
         }
     } finally {
-        Show-Msg 'watch 已退出。' 'dim'
+        [void](Set-KeepAwake $false)
+        Show-Msg 'watch 已退出（已撤销阻止睡眠）。' 'dim'
     }
     return 0
 }
@@ -1767,7 +2224,176 @@ function Invoke-Up {
     # up 是每场采集的入口：没给 -LogFile 时默认按天写到 QuestProScene\Logs（已被 .gitignore 忽略），
     # 事后对照 events.csv 解释掉线 / 隧道重建 / FEA 异常的空档
     if (-not $LogFile) { $script:LogFile = [IO.Path]::Combine($DefaultLogDir, ('watch_{0}.log' -f (Get-Date).ToString('yyyyMMdd'))) }
+    # up 默认 watch -AutoRelaunch（规格 v3 N）：实验运行中 App 崩了自动存 logcat 并重启；-NoAutoRelaunch 关掉
+    $script:WatchAutoRelaunch = -not $NoAutoRelaunch
     return (Invoke-Watch)
+}
+
+# ── 子命令：backup ───────────────────────────────────────────────────
+function Format-Bytes {
+    param($N)
+    try { $n = [double]$N } catch { return [string]$N }
+    if ($n -ge 1GB) { return ('{0:N2} GB' -f ($n / 1GB)) }
+    if ($n -ge 1MB) { return ('{0:N1} MB' -f ($n / 1MB)) }
+    if ($n -ge 1KB) { return ('{0:N0} KB' -f ($n / 1KB)) }
+    return ('{0} B' -f $n)
+}
+
+function Format-BackupLine {
+    # 进度行（use_stimlib/backup.py status()：state / phase / current_target / files_* / bytes_* / sessions_* / n_errors …）。
+    # 只列存在的字段，后端改了字段名也不会报错
+    param($D)
+    $parts = @()
+    foreach ($k in @('state', 'phase', 'current_target')) {
+        $v = Get-Prop $D $k
+        if ($null -ne $v -and "$v" -ne '' -and -not ($v -is [System.Management.Automation.PSCustomObject]) -and -not ($v -is [array])) { $parts += ('{0}={1}' -f $k, $v) }
+    }
+    $fd = Get-Prop $D 'files_done'
+    $ft = Get-Prop $D 'files_total'
+    if ($null -ne $fd -and $null -ne $ft) { $parts += ('文件 {0}/{1}' -f $fd, $ft) }
+    elseif ($null -ne $ft) { $parts += ('文件共 {0}' -f $ft) }
+    $bd = Get-Prop $D 'bytes_done'
+    $bt = Get-Prop $D 'bytes_total'
+    if ($null -ne $bd -and $null -ne $bt) { $parts += ('{0} / {1}' -f (Format-Bytes $bd), (Format-Bytes $bt)) }
+    elseif ($null -ne $bd) { $parts += (Format-Bytes $bd) }
+    $fc = Get-Prop $D 'files_copied'; if ($null -ne $fc) { $parts += ('新复制 {0}' -f $fc) }
+    $fs = Get-Prop $D 'files_skipped'; if ($null -ne $fs) { $parts += ('未变跳过 {0}' -f $fs) }
+    $sv = Get-Prop $D 'sessions_verified'
+    $st = Get-Prop $D 'sessions_total'
+    if ($null -ne $sv -and $null -ne $st) { $parts += ('会话校验 {0}/{1}' -f $sv, $st) }
+    $ne = Get-Prop $D 'n_errors'; if ($null -ne $ne -and [int]$ne -gt 0) { $parts += ('错误 {0}' -f $ne) }
+    $nf = Get-Prop $D 'n_sessions_failed'; if ($null -ne $nf -and [int]$nf -gt 0) { $parts += ('会话校验失败 {0}' -f $nf) }
+    if ($parts.Count -eq 0) { return (Format-Val $D) }
+    return ($parts -join '  ')
+}
+
+function Test-BackupRunning {
+    param($D)
+    if ($null -eq $D) { return $false }
+    if ((Get-Prop $D 'running') -eq $true) { return $true }
+    $s = [string](Get-Prop $D 'state')
+    if (-not $s) { $s = [string](Get-Prop $D 'status') }
+    return (@('running', 'copying', 'verifying', 'starting', 'queued') -contains $s.ToLower())
+}
+
+function Invoke-Backup {
+    # 规格 v3 G / N：让后端备份采集数据（POST /api/stimlib/backup，带 X-Local-Token），再轮询 /api/stimlib/backup/status。
+    # 备份在后端线程里跑：Ctrl+C 只停止本脚本的进度显示，备份照常继续（网页 ⑥ 也能看状态）
+    Show-Msg '== backup：备份采集数据（后端 /api/stimlib/backup） ==' 'title'
+    # 中继模式（规格 v3 P3）：数据和本机令牌都只在服务器上，笔记本上不能备份；本机令牌也绝不经网页发往服务器
+    if ((Resolve-WebMode -Force) -eq 'relay') {
+        Show-Msg ('跳过：{0}。' -f (Get-WebModeText)) 'warn'
+        Show-Msg ('backup 只能在服务器上运行（采集数据和本机令牌 {0} 都在服务器上）：到服务器上运行 quest.ps1 backup，或在网页 ⑥ 点「备份」（经本机网页登录后照样能用）。' -f $LocalTokenFile) 'warn'
+        return 1
+    }
+    $stUrl = "$BackendLocal/api/stimlib/backup/status"
+    $st = Get-Http $stUrl 5000
+    if ($st.status -eq 404) {
+        Show-Msg '后端没有 /api/stimlib/backup：旧后端（新代码要重启后端才生效）。' 'error'
+        return 1
+    }
+    if ($st.ok -and (Test-BackupRunning $st.data)) {
+        Show-Msg '已有一次备份在进行，接着显示它的进度。' 'warn'
+    } else {
+        if (-not $st.ok -and $st.status -eq 0) {
+            Show-Msg ((Get-HttpFailText $st $stUrl) + '：先运行 start.bat。') 'error'
+            return 1
+        }
+        $body = @{}
+        $conf = @()
+        if ($st.ok -and $st.data) { $conf = @(Get-Prop $st.data 'configured_targets' | Where-Object { $_ }) }
+        if ($Arg) {
+            # 后端只接受 conf.ini [backup] targets 里已配置的目标（只备份这一个）
+            $body = @{ targets = @($Arg) }
+            Show-Msg ('目标：{0}（必须是 conf.ini [backup] targets 里配置的一个）' -f $Arg)
+        } elseif ($conf.Count -gt 0) {
+            Show-Msg ('目标：{0}（conf.ini [backup] targets）' -f ($conf -join '；'))
+        } else {
+            Show-Msg '目标：conf.ini [backup] targets'
+        }
+        $r = Invoke-Http -Url "$BackendLocal/api/stimlib/backup" -Method 'POST' -Body $body -TimeoutMs 15000
+        if (-not $r.ok) {
+            Show-Msg ('备份没有开始：' + (Get-HttpFailText $r 'POST /api/stimlib/backup')) 'error'
+            if ($r.status -eq 409) { Show-Msg '（实验运行中不能备份；或已有备份在跑）' 'dim' }
+            return 1
+        }
+        Show-Msg '后端已开始备份。' 'ok'
+        if ($r.data) { Show-Msg ('  ' + (Format-BackupLine $r.data)) 'dim' }
+    }
+    $awake = Set-KeepAwake $true
+    $t0 = Get-Date
+    $lastLine = ''
+    $final = $null
+    $failN = 0
+    try {
+        while ($true) {
+            Start-Sleep -Seconds 2
+            $s = Get-Http $stUrl 5000
+            if (-not ($s.ok -and $s.data)) {
+                $failN++
+                if ($failN -ge 5) {
+                    Show-Msg ('读不到备份状态：' + (Get-HttpFailText $s $stUrl)) 'error'
+                    return 1
+                }
+                continue
+            }
+            $failN = 0
+            $line = Format-BackupLine $s.data
+            if ($line -ne $lastLine) {
+                Show-Msg ('{0} {1}' -f (Get-Date).ToString('HH:mm:ss'), $line)
+                $lastLine = $line
+            }
+            if (-not (Test-BackupRunning $s.data)) { $final = $s.data; break }
+            if ($Seconds -gt 0 -and ((Get-Date) - $t0).TotalSeconds -ge $Seconds) {
+                Show-Msg ('{0} 秒到了，停止等待；备份仍在后端继续，之后再运行 backup 或在网页 ⑥ 查看。' -f $Seconds) 'warn'
+                return 0
+            }
+        }
+    } finally {
+        if ($awake) { [void](Set-KeepAwake $false) }
+    }
+    Write-Host ''
+    Show-Msg '== 备份结果（/api/stimlib/backup/status） ==' 'title'
+    # 只打印结论相关的字段；last（上一次）/ configured_targets 之类不打印
+    $shown = 0
+    foreach ($k in @('state', 'ok', 'message', 'targets', 'started_ms', 'finished_ms', 'files_total', 'files_copied', 'files_skipped',
+            'bytes_copied', 'sessions_total', 'sessions_verified', 'n_sessions_failed', 'n_errors', 'error', 'verified')) {
+        $v = Get-Prop $final $k
+        if ($null -eq $v) { continue }
+        if ($k -like '*_ms' -and $v) { try { $v = [DateTimeOffset]::FromUnixTimeMilliseconds([int64]$v).LocalDateTime.ToString('yyyy-MM-dd HH:mm:ss') } catch { } }
+        if ($k -like 'bytes_*') { $v = Format-Bytes $v }
+        Write-Host ('  {0} = {1}' -f $k, (Format-Val $v))
+        $shown++
+    }
+    $res = Get-Prop $final 'results'
+    if ($res -is [System.Management.Automation.PSCustomObject]) {
+        foreach ($p in $res.PSObject.Properties) { Write-Host ('  results[{0}] = {1}' -f $p.Name, (Format-Val $p.Value)) }
+    }
+    foreach ($k in @('sessions_failed', 'errors')) {
+        $list = @(Get-Prop $final $k | Where-Object { $null -ne $_ })
+        if ($list.Count -eq 0) { continue }
+        Show-Msg ('  {0}（前 {1} 条）：' -f $k, [math]::Min(10, $list.Count)) 'warn'
+        foreach ($e in ($list | Select-Object -First 10)) { Show-Msg ('    ' + (Format-Val $e)) 'warn' }
+    }
+    if ($shown -eq 0) { Write-ObjectLines $final }
+    $bad = $false
+    if ((Get-Prop $final 'ok') -eq $false) { $bad = $true }
+    $stf = [string](Get-Prop $final 'state')
+    if ($stf -eq 'failed' -or $stf -eq 'aborted') { $bad = $true }
+    if (Get-Prop $final 'error') { $bad = $true }
+    $ne = Get-Prop $final 'n_errors'
+    if ($null -ne $ne -and [int]$ne -gt 0) { $bad = $true }
+    $nf = Get-Prop $final 'n_sessions_failed'
+    if ($null -ne $nf -and [int]$nf -gt 0) { $bad = $true }
+    $errs = Get-Prop $final 'errors'
+    if ($errs -is [array] -and $errs.Count -gt 0) { $bad = $true }
+    if ((Get-Prop $final 'verified') -eq $false) { $bad = $true }
+    if ($bad) {
+        Show-Msg '备份有错误或校验没通过（见上）。' 'error'
+        return 1
+    }
+    Show-Msg '备份完成。' 'ok'
+    return 0
 }
 
 function Show-Help {
@@ -1776,22 +2402,32 @@ Quest Pro 设备脚本（接口约定 2026-11-22 第 5 节）
 
 用法：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> [参数]
 
-  doctor                           全面检查：adb / 授权 / 型号系统 / 电量温度 / App 版本 / 权限 / Wi-Fi / 隧道 / 后端
-  build                            Unity batchmode 构建 → QuestProScene\Builds\m1collect.apk（日志 build.log）
+  doctor                           全面检查：电脑睡眠 / 合盖 / 待重启 / adb / 授权 / 型号系统 / 电量温度 / App 版本 / 权限 / Wi-Fi / 隧道 / 后端
+  build                            Unity batchmode 构建 → QuestProScene\Builds\m1collect.apk（日志 build.log），
+                                   并存档 Builds\archive\m1collect_<versionName>.apk + .sha256
   install [-Apk path] [-Reinstall] adb install -r，装完自动 grant；签名冲突时用 -Reinstall（会清空 App 数据）
   grant                            pm grant FACE_TRACKING、EYE_TRACKING
   tunnel                           adb reverse tcp:$TunnelPort tcp:$TunnelPort，并从头显侧验证
-  launch [-Usb|-Wifi|-Url <u>]     am start -S 启动 App 并传 backend_url；-Usb 先建隧道
-  watch [-Seconds n] [-LogFile f]  守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / App 失焦 / FEA 异常 / 低电量记为带时间戳的事件
+  launch [-Usb|-Wifi|-Url <u>] [-NoFailover]
+                                   am start -S 启动 App 并传 backend_url；-Usb 先建隧道。指定地址不通时 App 会切到服务器默认地址
+                                   （同一个后端）；-NoFailover 传 failover off 禁止切换
+  watch [-Seconds n] [-LogFile f] [-AutoRelaunch]
+                                   守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / App 失焦 / FEA 异常 / 低电量记为带时间戳的事件，
+                                   重要事件在实验运行时写进会话 events.csv；运行期间阻止电脑睡眠；
+                                   -AutoRelaunch：实验运行中 App 进程消失 → 存 logcat（Logs\crash_*.txt）→ 以 -Usb 重启（10 分钟内最多 3 次）
   logs [-Seconds n]                logcat，只看 Unity 与本包（含崩溃；先回放最近 2000 行）
   prox off|on                      停用 / 恢复距离传感器，状态记到 QuestProScene\Logs\prox_state.json（正式采集前要 prox on）
   status [-Subject id]             打印头显状态和开始前检查（preflight）
   stop                             停止 App
-  up [-Seconds n] [-LogFile f] [-Force]
-                                   doctor → grant（需要时）→ tunnel → launch -Usb → watch；
+  backup [目标目录] [-Seconds n]    让后端备份采集数据并显示进度（目标为 conf.ini [backup] targets；给目录时只备份其中这一个；实验运行中不能备份）；
+                                   只在服务器（本机有后端）上运行，中继模式下跳过
+  up [-Seconds n] [-LogFile f] [-Force] [-NoAutoRelaunch] [-NoFailover]
+                                   doctor → grant（需要时）→ tunnel → launch -Usb → watch -AutoRelaunch；
                                    watch 日志默认 QuestProScene\Logs\watch_yyyyMMdd.log
 
 通用：-Serial <序列号>（只连一台设备时可省略）
+网页：后端检查一律经本机网页 http://127.0.0.1:$TunnelPort。本机有后端（start.bat）或只跑中继网页（start_relay.bat，
+      /api 反代到服务器网页）都可以；中继模式下 watch 事件不写进会话、backup 跳过（见 tools\README.md「连接方式」）
 "@
 }
 
@@ -1808,7 +2444,7 @@ try {
 $exitCode = 0
 try {
     $cmd = $Command.ToLower()
-    $known = @('doctor', 'build', 'install', 'grant', 'tunnel', 'launch', 'watch', 'logs', 'prox', 'status', 'stop', 'up', 'help')
+    $known = @('doctor', 'build', 'install', 'grant', 'tunnel', 'launch', 'watch', 'logs', 'prox', 'status', 'stop', 'backup', 'up', 'help')
     if ($known -notcontains $cmd) {
         Show-Msg ('未知子命令：{0}' -f $Command) 'error'
         Show-Help
@@ -1852,6 +2488,7 @@ try {
                     'prox' { $r = Invoke-Prox }
                     'status' { $r = Invoke-Status }
                     'stop' { $r = Invoke-Stop }
+                    'backup' { $r = Invoke-Backup }
                     'up' {
                         if (-not $script:Adb) { $r = Invoke-Doctor } else { Start-AdbServer; $r = Invoke-Up }
                     }

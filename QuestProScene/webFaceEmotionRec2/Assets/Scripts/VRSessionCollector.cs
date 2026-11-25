@@ -473,7 +473,7 @@ public class VRSessionCollector : MonoBehaviour
             {
                 _cjkFont = Font.CreateDynamicFontFromOSFont(new[]
                 {
-                    "Yu Gothic UI", "Yu Gothic", "Meiryo", "MS Gothic",
+                    "Noto Sans CJK JP", "Yu Gothic UI", "Yu Gothic", "Meiryo", "MS Gothic", "Droid Sans Japanese",
                     "Microsoft YaHei", "SimHei", "Noto Sans CJK SC", "Droid Sans Fallback"
                 }, 40);
             }

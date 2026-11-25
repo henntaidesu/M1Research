@@ -1,15 +1,19 @@
 """预实验有效率分析（刺激重建方案 B.4 第 9 步）：按刺激统计「这个刺激值不值得留」。
 
 输入：<root>/<subject>/<session>/{meta.json, review.json, fea.csv, events.csv, stimulus.csv, selfreport.csv, posed.csv}
-（use_stimlib/playback.py 落盘的 Capture 格式）。读取规则见 capture_io.py（约定 §4.2）：默认跳过
-review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot 保留 pilot）；fea.csv 丢弃 ft_src == 2 的行。
+（use_stimlib/playback.py 落盘的 Capture 格式）。读取规则见 capture_io.py（约定 §4.2 + v3 规格 §M）：默认跳过
+withdrawn（撤回同意）/ meta_unreadable / review.json exclude=true / meta.kind=compare / pilot / norming / no_consent 的会话
+（--include-pilot / --include-norming 保留）；fea.csv 丢弃 ft_src == 2 的行。
 没有 trial 列的旧会话不出试次；没有 stimulus.csv 的会话（静息 / 表演阶段就停了）也读 posed.csv（D6）。
+trial_class 为 practice（练习）/ closing（结束时的情绪恢复片段）的试次不进任何统计（只报数量）。
 
 每个试次算：
     rated        有没有同一 trial 的自评
     quality ok   stimulus.csv 有 quality 列时 = (quality == "ok")（与写入端、prepare_trial_dataset 一致，D14）；
                  旧数据没有该列时退回 fea_cov ≥ --min-cov（缺 fea_cov 时按 100 ms 分箱覆盖率重算，约定 §2.2）
-    usable       可用试次（约定 §2.5）：quality == "ok" 且 attempt == 1 且已评分；旧数据沿用 quality != bad
+    usable       可用试次（约定 §2.5 + v3 §M）：quality == "ok" 且 attempt == 1 且已评分，且该受试者更早的会话里
+                 没看过该刺激（prior_exposures == 0；--allow-prior-exposure 放开）；旧数据沿用 quality != bad；
+                 quality == aborted（后端崩溃后补的行）不可用
     onset_src    headset / server / timeout
     rating_ms    自评用时
     V / A        自评效价 / 唤醒（1–9）
@@ -19,7 +23,7 @@ review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot
                  列里若本来就是 7 类名也认）
     reactivity   面部反应度 = 刺激期每帧 Σ|FEA − 注视期均值|（70 维 L1）的均值。注视期取该试次自己的
                  [fixation 开始, 进入 stimulus 阶段)——不含等头显确认首帧的加载期（D15）；找不到时用 onset 前 --fix-s 秒
-事件锁定（events.csv 里头显打点的 evt:*，NON_STIM_EVENTS 里的诊断打点除外）：
+事件锁定（events.csv 里头显打点的 evt:*，NON_STIM_EVENTS 里的诊断 / 控制打点除外）：
     evt_peak     事件后 0–3 s 内 L1(FEA − 事件前 1 s 均值) 的峰值（5 帧滑动平均后）减去事件前 1 s 内同一量的均值，
                  即扣掉噪声底；evt_latency_s 是峰值时刻
 表演段（posed.csv）：每段 Σ|FEA − 静息期均值| 的均值，按提示类别汇总（表演能动到多大，作为自发反应的参照尺度）。
@@ -28,7 +32,8 @@ review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot
             hold 期间暂停过（interrupted / paused_ms 列，旧数据按 events.csv 暂停区间）、长于 posed_hold_s × 1.5 + 0.5 s
             的段不算，按原因计入 dropped。
 
-汇总：按刺激、按 kind / trial_class、按条件、按受试者。另给每种 kind 反应最大的 5 个 blendshape。
+汇总：按刺激、按 kind / trial_class、按条件、按受试者。另给每种 kind 反应最大的 5 个 blendshape；
+条件 × 自评 7 类列联表（已评分的 / 只数可用的）与每条件可用试次（condition 列，旧会话 target_emotion 列）。
 刺激版本：每个试次带 stim_sha（stimulus.csv 的 sha 列，旧会话按 meta.playlist 补）。同一 stimulus_id 在纳入的
 会话里有多个 sha（重新生成过）时打印警告，「按刺激」表按 (id, sha 前 8 位) 分行（写成 "<id>@<sha8>"）。
 淘汰建议（n ≥ --min-n 的刺激）：hit 率 < --drop-hit，或反应度在同 trial_class 的下四分位
@@ -55,27 +60,12 @@ import capture_io as cio                                                      # 
 CLASS_NAMES = ["angry", "disgust", "fear", "happy", "neutral", "sad", "surprise"]
 CONDITION_KEYS = ["HVHA", "HVLA", "LVHA", "LVLA", "NEU"]
 FEA_DIM = 70
-# 头显诊断打点（不是刺激事件）：片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误；与 prepare_trial_dataset 同一集合
-NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error"}
-# 与 prepare_timeline_dataset.py 的 OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2）
-OVR_FACE_EXPRESSIONS = [
-    "Brow_Lowerer_L", "Brow_Lowerer_R", "Cheek_Puff_L", "Cheek_Puff_R", "Cheek_Raiser_L",
-    "Cheek_Raiser_R", "Cheek_Suck_L", "Cheek_Suck_R", "Chin_Raiser_B", "Chin_Raiser_T", "Dimpler_L",
-    "Dimpler_R", "Eyes_Closed_L", "Eyes_Closed_R", "Eyes_Look_Down_L", "Eyes_Look_Down_R",
-    "Eyes_Look_Left_L", "Eyes_Look_Left_R", "Eyes_Look_Right_L", "Eyes_Look_Right_R",
-    "Eyes_Look_Up_L", "Eyes_Look_Up_R", "Inner_Brow_Raiser_L", "Inner_Brow_Raiser_R", "Jaw_Drop",
-    "Jaw_Sideways_Left", "Jaw_Sideways_Right", "Jaw_Thrust", "Lid_Tightener_L", "Lid_Tightener_R",
-    "Lip_Corner_Depressor_L", "Lip_Corner_Depressor_R", "Lip_Corner_Puller_L",
-    "Lip_Corner_Puller_R", "Lip_Funneler_LB", "Lip_Funneler_LT", "Lip_Funneler_RB",
-    "Lip_Funneler_RT", "Lip_Pressor_L", "Lip_Pressor_R", "Lip_Pucker_L", "Lip_Pucker_R",
-    "Lip_Stretcher_L", "Lip_Stretcher_R", "Lip_Suck_LB", "Lip_Suck_LT", "Lip_Suck_RB",
-    "Lip_Suck_RT", "Lip_Tightener_L", "Lip_Tightener_R", "Lips_Toward", "Lower_Lip_Depressor_L",
-    "Lower_Lip_Depressor_R", "Mouth_Left", "Mouth_Right", "Nose_Wrinkler_L", "Nose_Wrinkler_R",
-    "Outer_Brow_Raiser_L", "Outer_Brow_Raiser_R", "Upper_Lid_Raiser_L", "Upper_Lid_Raiser_R",
-    "Upper_Lip_Raiser_L", "Upper_Lip_Raiser_R", "Tongue_Tip_Interdental", "Tongue_Tip_Alveolar",
-    "Tongue_Front_Dorsal_Palate", "Tongue_Mid_Dorsal_Palate", "Tongue_Back_Dorsal_Velar",
-    "Tongue_Out", "Tongue_Retreat",
-]
+# 头显诊断打点（不是刺激事件）：片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误；
+# v3 控制打点：指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause；与 prepare_trial_dataset 同一集合
+NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
+                   "instructions_done", "subject_pause"}
+# 与 prepare_timeline_dataset.py 的 OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2；定义在 capture_io）
+OVR_FACE_EXPRESSIONS = cio.OVR_FACE_EXPRESSIONS
 assert len(OVR_FACE_EXPRESSIONS) == FEA_DIM
 MIN_FRAMES = 5
 
@@ -132,13 +122,7 @@ def _float(v, default=None):
 # ── 判定 ────────────────────────────────────────────────────────────
 def hit(cond, v, a):
     """自评是否落在条件目标区域。高 ≥ 6、低 ≤ 4；NEU：效价 4–6 且唤醒 ≤ 4（与 conditions.hit 一致）。条件未知返回 None。"""
-    if cond not in CONDITION_KEYS or v is None or a is None:
-        return None
-    if cond == "NEU":
-        return 4 <= v <= 6 and a <= 4
-    v_ok = v >= 6 if cond[0] == "H" else v <= 4
-    a_ok = a >= 6 if cond[2] == "H" else a <= 4
-    return v_ok and a_ok
+    return cio.cond_hit(cond, v, a)
 
 
 def fixation_start(phase_rows, onset):
@@ -162,11 +146,18 @@ def smooth(x, k=5):
 
 
 # ── 每个会话 ────────────────────────────────────────────────────────
-def analyze_session(sdir, subject, cat, args, meta=None):
+def analyze_session(sdir, subject, cat, args, meta=None, seen_before=None, nonmain=None):
+    """一场会话 → (trials, evts, posed)。practice / closing 试次不进 trials，只计入 nonmain（Counter）。
+    seen_before = {stimulus_id: 本场之前该受试者已曝光次数}（capture_io.prior_exposure_index）。"""
     session = os.path.basename(sdir)
+    seen_before = seen_before or {}
     stim = read_csv(os.path.join(sdir, "stimulus.csv"))
     if stim and "trial" not in stim[0]:
         stim = []                                      # 旧格式（没有 trial 列）不出试次，表演段照读
+    main = [r for r in stim if cio.is_main_trial(r)]
+    if nonmain is not None:
+        nonmain.update(cio.trial_class_of(r) for r in stim if not cio.is_main_trial(r))
+    stim = main
     ts, feats = load_fea(os.path.join(sdir, "fea.csv"))
     if ts is None and not stim:
         return None
@@ -185,7 +176,7 @@ def analyze_session(sdir, subject, cat, args, meta=None):
         on, off = _int(r.get("onset_ms")), _int(r.get("offset_ms"))
         if on is None or off is None:
             continue
-        raw_cond = r.get("target_emotion") or ""           # 历史原因：这一列存的是条件
+        raw_cond = cio.row_condition(r)                    # condition 列（spec A4）；旧会话是 target_emotion 列
         c = cat.get(sid) or {}
         cond = raw_cond if raw_cond in CONDITION_KEYS else (c.get("condition") or "")
         target = c.get("target_emotion") or (raw_cond if raw_cond in CLASS_NAMES else "")
@@ -207,10 +198,13 @@ def analyze_session(sdir, subject, cat, args, meta=None):
         rep = reports.get(r.get("trial"))
         quality = (r.get("quality") or "").strip()
         quality_ok = (quality == "ok") if has_quality else bool(cov >= args.min_cov)
+        prior = int(seen_before.get(sid, 0))
         if has_quality:
-            usable = cio.trial_usable(r, rep is not None, new_fmt)[0]
+            usable = cio.trial_usable(r, rep is not None, new_fmt, prior=prior,
+                                      allow_prior=args.allow_prior_exposure)[0]
         else:
-            usable = quality_ok and (_int(r.get("attempt"), 1) or 1) == 1 and rep is not None
+            usable = (quality_ok and (_int(r.get("attempt"), 1) or 1) == 1 and rep is not None
+                      and (prior == 0 or args.allow_prior_exposure))
         v = a = None
         l7 = ""
         rms = None
@@ -227,6 +221,7 @@ def analyze_session(sdir, subject, cat, args, meta=None):
             "condition": cond, "target_emotion": target, "onset_src": r.get("onset_src") or "?",
             "onset_ms": on, "dur_s": round((off - on) / 1000, 3), "fea_cov": round(float(cov), 3),
             "quality": quality, "exposed": cio.was_exposed(r), "quality_ok": bool(quality_ok), "usable": bool(usable),
+            "prior_exposures": prior,
             "rating_src": (rep.get("rating_src") or "") if rep else "",
             "rated": rep is not None, "valence": v, "arousal": a,
             "label7": l7, "rating_ms": rms, "rating_mode": mode,
@@ -419,6 +414,9 @@ def main():
     ap.add_argument("--rate-hz", type=float, default=60.0,
                     help="（已不使用，仅为兼容旧命令保留）缺 fea_cov 时改按 100 ms 分箱重算覆盖率")
     ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
+    ap.add_argument("--include-norming", action="store_true", help="保留 norming（常模评定）会话（默认跳过）")
+    ap.add_argument("--allow-prior-exposure", action="store_true",
+                    help="以前的会话里看过的刺激也算可用（默认不算：prior_exposures > 0 → 不可用）")
     ap.add_argument("--fix-s", type=float, default=3.0, help="找不到注视阶段时，用 onset 前多少秒作基线")
     ap.add_argument("--evt-pre-s", type=float, default=1.0)
     ap.add_argument("--evt-post-s", type=float, default=3.0)
@@ -431,8 +429,13 @@ def main():
 
     cat = load_catalog(args.catalog)
     trials, evts, posed, sessions = [], [], [], 0
-    all_sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot, subjects=args.subjects)
+    nonmain = Counter()                                               # practice / closing 试次数（不进统计）
+    all_sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot, subjects=args.subjects,
+                                     include_norming=args.include_norming)
     skipped = cio.report_skipped(all_sessions, file=sys.stderr)       # 标准输出只放 markdown 报告
+    # 以前的曝光：该受试者全部会话都算（含被跳过的；有 ack 无行的曝光也算）
+    prior = cio.prior_exposure_index(cio.list_sessions(args.root, include_pilot=True, include_norming=True,
+                                                       subjects=args.subjects))
     for w in cio.subject_id_warnings(all_sessions):
         print(f"[警告] {w}", file=sys.stderr)
     for s in all_sessions:
@@ -442,7 +445,7 @@ def main():
         # meta / review.json 损坏（review 损坏时其 exclude 标记读不到）、meta.fea_dim / emotion_order 不符（D19）
         for w in s["errors"] + cio.contract_warnings(s):
             print(f"[警告] {subject}/{s['session']}：{w}", file=sys.stderr)
-        res = analyze_session(sdir, subject, cat, args, s["meta"])
+        res = analyze_session(sdir, subject, cat, args, s["meta"], prior.get((subject, s["session"]), {}), nonmain)
         if res is None:
             continue
         sessions += 1
@@ -498,15 +501,34 @@ def main():
                                     if kv[0] in CLASS_NAMES else 99)}
     posed_dropped = dict(sum(pos_drop.values(), Counter()))
     usable_posed = [p for p in posed if p["usable"]]
+    # 条件 × 自评 7 类列联表（已评分的试次；「usable」表只数可用试次），每条件可用试次（spec §M）
+    conds = [c for c in CONDITION_KEYS if any(t["condition"] == c for t in trials)] + sorted(
+        {t["condition"] or "?" for t in trials} - set(CONDITION_KEYS))
+    l7_cols = CLASS_NAMES + ["(未选)"]
+
+    def _l7(t):
+        return t["label7"] if t["label7"] in CLASS_NAMES else "(未选)"
+    cond_l7 = {c: {k: sum(1 for t in trials if t["rated"] and (t["condition"] or "?") == c and _l7(t) == k)
+                   for k in l7_cols} for c in conds}
+    cond_l7_usable = {c: {k: sum(1 for t in trials if t["usable"] and (t["condition"] or "?") == c and _l7(t) == k)
+                          for k in l7_cols} for c in conds}
+    usable_by_cond = {c: {"usable": sum(1 for t in trials if t["usable"] and (t["condition"] or "?") == c),
+                          "n": sum(1 for t in trials if (t["condition"] or "?") == c),
+                          "subjects": len({t["subject"] for t in trials if t["usable"] and (t["condition"] or "?") == c}),
+                          "prior_exposed": sum(1 for t in trials if t["prior_exposures"] and (t["condition"] or "?") == c)}
+                      for c in conds}
 
     # ── markdown ──
     subs = sorted({t["subject"] for t in trials})
     out = [f"# 预实验有效率报告\n",
            f"- 数据：`{args.root}`，{len(subs)} 名受试者 / {sessions} 场 / {len(trials)} 次呈现"
            f"（{'仅 attempt=1' if args.first_attempt_only else '含重看'}）",
-           f"- 跳过的会话：{skipped or '无'}（review exclude / compare / pilot）",
+           f"- 跳过的会话：{skipped or '无'}（withdrawn / meta_unreadable / exclude / compare / pilot / norming / no_consent）",
+           f"- practice / closing 试次不进统计：{dict(nonmain) or '无'}",
            f"- ok = stimulus.csv 的 quality == ok（旧数据无该列时 fea_cov ≥ {args.min_cov}）；"
-           f"usable = ok 且 attempt == 1 且已评分；hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
+           f"usable = ok 且 attempt == 1 且已评分且以前没看过"
+           f"{'（--allow-prior-exposure：以前看过的也算）' if args.allow_prior_exposure else ''}；"
+           f"hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
            f"反应度 = 刺激期 Σ|FEA − 注视基线|（70 维 L1）均值，只算 quality ok 的试次",
            f"- 淘汰建议：n ≥ {args.min_n} 且（hit < {args.drop_hit:.0%} 或反应度 ≤ 同 trial_class 下四分位）"]
     if sha_warns:
@@ -521,6 +543,15 @@ def main():
                                 else r["drop_reason"])]))
     out.append(md_table("按 kind / trial_class", per_kind, "kind / class"))
     out.append(md_table("按条件", per_cond, "condition"))
+    out.append("\n### 每条件可用试次\n")
+    out += ["| condition | usable | n | usable 受试者数 | 以前看过 |", "|---|---|---|---|---|"]
+    out += [f"| {c} | {r['usable']} | {r['n']} | {r['subjects']} | {r['prior_exposed']} |"
+            for c, r in usable_by_cond.items()]
+    for title, tab in (("条件 × 自评 7 类（已评分的试次）", cond_l7), ("条件 × 自评 7 类（只数可用试次）", cond_l7_usable)):
+        out.append(f"\n### {title}\n")
+        out += ["| condition | " + " | ".join(l7_cols) + " | 合计 |", "|---" * (len(l7_cols) + 2) + "|"]
+        for c, r in tab.items():
+            out.append(f"| {c} | " + " | ".join(str(r[k]) for k in l7_cols) + f" | {sum(r.values())} |")
     out.append(md_table("按受试者", per_subj, "subject"))
     out.append("\n### 各 kind 反应最大的 5 个 blendshape（刺激期 |FEA − 注视基线| 均值）\n")
     for kind, lst in tops.items():
@@ -558,6 +589,8 @@ def main():
                 json.dump({"params": vars(args), "skipped_sessions": skipped, "sha_warnings": sha_warns,
                            "per_stimulus": per_stim, "per_kind": per_kind,
                            "per_condition": per_cond, "per_subject": per_subj, "top_blendshapes": tops,
+                           "usable_by_condition": usable_by_cond, "condition_label7": cond_l7,
+                           "condition_label7_usable": cond_l7_usable, "nonmain_trials": dict(nonmain),
                            "events": per_evt, "posed": per_posed, "posed_dropped": posed_dropped,
                            "posed_segments": posed, "trials": rows, "event_trials": evts},
                           f, ensure_ascii=False, indent=1)

@@ -3,17 +3,22 @@
 读 DataSet/MyDataSet/prepare_trial_dataset.py 的输出（trials.npz + meta.json + subjects.json），
 留一受试者交叉验证（LOSO），超参固定、**绝不在留出受试者上挑参数**。
 
-  特征   每个试次、每个 FEA 维度相对注视基线（fix_mean）的 mean / std / max / p90，只用 mask 为真的帧 → 280 维。
+  特征   每个试次、每个 FEA 维度相对注视基线（fix_mean）的 mean / std / max / p90，只用 mask 为真的帧。
+         --channels expr（默认）去掉 Eyes_Look_*（8 维，眼动方向——看哪儿取决于刺激画面，不是表情）与 Tongue_*
+         （7 维，Quest Pro 舌头通道基本无信号）→ 55 维 × 4 = 220 维；--channels all 用全部 70 维 → 280 维。
          fix_ok 为假（该试次没算出注视基线）时退回该受试者静息均值（subjects.json），再没有就不减。
          --no-baseline 不减基线（H4 消融）。
   模型   训练折上标准化 → L2 多项逻辑回归（torch LBFGS，float64，类别按频率反比加权），C 固定（默认 1.0，
          与 sklearn 的 C 同义：损失 = Σ 样本权重 × 交叉熵 + ||W||² / (2C)）。不依赖 sklearn。
   基线   majority：训练折多数类；rule：classify_fea 逐帧判 7 类后多数投票（只有 label7 任务有，
          规则表取自 src/use_model/fea_emotion.py，与在线判定同一份）。
-  任务   label7（自评 7 类，未选的试次不参与）| valence3 | arousal3（1–3 / 4–6 / 7–9 分三档）。
+  任务   label7（自评 7 类，未选的试次不参与）| valence3 | arousal3（1–3 / 4–6 / 7–9 分三档）|
+         valence2 | arousal2（≤ 4 为低、≥ 6 为高，去掉 5 的试次；spec §M）。
+         practice / closing 试次（trial_class）不参与（prepare_trial_dataset 已去掉，这里再防一次）。
   指标   每个留出受试者：accuracy、balanced accuracy、macro-F1——后两者**只对该受试者真值里出现过的类别取平均**
          （D11，src/use_predict/metrics.py）；汇总给各折均值 ± 标准差，以及把所有折预测合在一起的 pooled 指标。
   输出   <out-dir>/trial_loso_<task>.json（汇总 + 各折）与 <out-dir>/trial_loso_<task>_pred.csv（逐试次预测）；
+         --channels all 时文件名加 _all（trial_loso_<task>_all.json），不覆盖默认通道的结果。
          out-dir 默认 CoreCode/backend/Eval。
 
 用法（在仓库根目录运行）：
@@ -39,7 +44,13 @@ from src.use_predict import metrics                                      # noqa:
 
 CLASS_NAMES = list(fea_emotion._EN_ORDER)
 BIN3 = ["low(1-3)", "mid(4-6)", "high(7-9)"]
-TASKS = {"label7": CLASS_NAMES, "valence3": BIN3, "arousal3": BIN3}
+BIN2 = ["low(1-4)", "high(6-9)"]
+TASKS = {"label7": CLASS_NAMES, "valence3": BIN3, "arousal3": BIN3, "valence2": BIN2, "arousal2": BIN2}
+FEA_NAMES = list(fea_emotion.OVR_FACE_EXPRESSIONS)
+EXPR_DROP_PREFIX = ("Eyes_Look_", "Tongue_")             # --channels expr 去掉的通道
+CHANNELS = {"all": list(range(len(FEA_NAMES))),
+            "expr": [i for i, n in enumerate(FEA_NAMES) if not n.startswith(EXPR_DROP_PREFIX)]}
+NON_MAIN_CLASSES = ("practice", "closing")
 STATS = ("mean", "std", "max", "p90")
 MODELS = ("model", "majority", "rule")
 
@@ -82,12 +93,18 @@ def load_dataset(ddir: Path):
 
 
 def task_targets(d, task):
-    """→ (y, keep)；y 为类别下标，keep 标出参与该任务的试次。"""
+    """→ (y, keep)；y 为类别下标，keep 标出参与该任务的试次（practice / closing 试次一律不参与）。"""
+    main = np.ones(len(d["X"]), dtype=bool)
+    if "trial_class" in d:
+        main = ~np.isin(d["trial_class"].astype(str), NON_MAIN_CLASSES)
     if task == "label7":
         y = d["label7"].astype("int64")
-        return y, y >= 0
-    v = d["valence" if task == "valence3" else "arousal"].astype("int64")
-    keep = (v >= 1) & (v <= 9)
+        return y, (y >= 0) & main
+    v = d["valence" if task.startswith("valence") else "arousal"].astype("int64")
+    if task.endswith("2"):                               # ≤ 4 低 / ≥ 6 高，5 不参与
+        keep = (v >= 1) & (v <= 9) & (v != 5) & main
+        return np.where(keep, (v >= 6).astype("int64"), -1), keep
+    keep = (v >= 1) & (v <= 9) & main
     return np.where(keep, (v - 1) // 3, -1), keep
 
 
@@ -230,14 +247,17 @@ def run(args):
     base, base_src = trial_baselines(d, subj_stats, args.no_baseline)
     idx = np.where(keep)[0]
     X, mask = d["X"][idx], d["mask"][idx].astype(bool)
-    feats = trial_features(X, mask, base[idx])
+    ch = CHANNELS[args.channels]
+    if X.shape[2] != len(FEA_NAMES):
+        raise SystemExit(f"[错误] trials.npz 的 X 是 {X.shape[2]} 维，读取端按 {len(FEA_NAMES)} 维的通道名选通道")
+    feats = trial_features(X[:, :, ch], mask, base[idx][:, ch])
     y = y_all[idx]
     subj = d["subj"][idx].astype(str)
     subjects = sorted(set(subj.tolist()))
     if len(subjects) < 2:
         raise SystemExit(f"[错误] LOSO 至少需要 2 名受试者，当前 {len(subjects)} 名")
 
-    rule_pred, rule_vec = (rule_votes(X, mask) if args.task == "label7" else (None, None))
+    rule_pred, rule_vec = (rule_votes(X, mask) if args.task == "label7" else (None, None))   # 规则表用全部 70 维
 
     preds = {m: np.full(len(y), -1, dtype="int64") for m in MODELS}
     p_model = np.full(len(y), np.nan)
@@ -276,6 +296,10 @@ def run(args):
         "task": args.task, "classes": labels, "protocol": "loso", "dataset": str(ddir),
         "created_at": time.strftime("%Y-%m-%d %H:%M:%S"),
         "params": {"C": args.C, "max_iter": args.max_iter, "features": [f"{s}(FEA−基线)" for s in STATS],
+                   "channels": args.channels, "n_channels": len(ch),
+                   "dropped_channels": [FEA_NAMES[i] for i in range(len(FEA_NAMES)) if i not in set(ch)],
+                   "binning": {"valence2": "≤4 → low, ≥6 → high, 5 去掉", "arousal2": "≤4 → low, ≥6 → high, 5 去掉",
+                               "valence3": "1–3 / 4–6 / 7–9", "arousal3": "1–3 / 4–6 / 7–9"}.get(args.task, ""),
                    "baseline": "none" if args.no_baseline else "fixation（缺则静息均值）", "class_weight": "balanced",
                    "standardize": "训练折均值 / 标准差", "hyperparams": "固定，不在留出受试者上选择"},
         "baseline_src": dict(base_src),
@@ -293,9 +317,10 @@ def run(args):
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    jpath = out_dir / f"trial_loso_{args.task}.json"
+    stem = f"trial_loso_{args.task}" + ("" if args.channels == "expr" else f"_{args.channels}")
+    jpath = out_dir / f"{stem}.json"
     jpath.write_text(json.dumps(res, ensure_ascii=False, indent=1), encoding="utf-8")
-    cpath = out_dir / f"trial_loso_{args.task}_pred.csv"
+    cpath = out_dir / f"{stem}_pred.csv"
     cols = ["subj", "session", "trial", "stimulus_id", "condition", "trial_class", "rating_mode", "rating_src",
             "y", "y_name", "pred_model", "pred_model_name", "p_model", "pred_majority", "pred_rule"]
     with open(cpath, "w", encoding="utf-8-sig", newline="") as f:
@@ -313,7 +338,8 @@ def run(args):
 
 def print_report(res):
     names = [n for n in MODELS if n in res["summary"]]
-    print(f"\n# 试次级 LOSO：task={res['task']}（{res['n_subjects']} 名受试者，{res['n_trials']} 个试次）")
+    print(f"\n# 试次级 LOSO：task={res['task']}（{res['n_subjects']} 名受试者，{res['n_trials']} 个试次；"
+          f"通道 {res['params']['channels']} = {res['params']['n_channels']} 维）")
     print("类别分布：" + ", ".join(f"{k}={v}" for k, v in res["class_counts"].items()))
     print(f"基线来源：{res['baseline_src']}；chance（均匀随机）bacc = {res['chance_bacc']}")
     head = ["held_out", "n", "test classes"] + [f"{n} bacc / F1" for n in names]
@@ -340,7 +366,10 @@ def main():
     ap = argparse.ArgumentParser(description="试次级 LOSO：FEA 统计特征 + L2 逻辑回归，对比多数类 / 规则投票基线")
     ap.add_argument("dataset", help="prepare_trial_dataset.py 的输出目录（含 trials.npz）")
     ap.add_argument("--task", choices=sorted(TASKS), default="label7",
-                    help="label7=自评 7 类；valence3 / arousal3 = 1–3 / 4–6 / 7–9 三档")
+                    help="label7=自评 7 类；valence3 / arousal3 = 1–3 / 4–6 / 7–9 三档；"
+                         "valence2 / arousal2 = ≤4 vs ≥6 两档（去掉 5）")
+    ap.add_argument("--channels", choices=sorted(CHANNELS), default="expr",
+                    help="expr（默认）= 去掉 Eyes_Look_* 与 Tongue_* 的 55 维表情通道；all = 全部 70 维")
     ap.add_argument("--loso", action="store_true", help="留一受试者交叉验证（目前唯一的协议，可省略）")
     ap.add_argument("--C", type=float, default=1.0, help="L2 逻辑回归的 C（固定超参，不要在留出受试者上调）")
     ap.add_argument("--max-iter", type=int, default=300, help="LBFGS 最大迭代数")

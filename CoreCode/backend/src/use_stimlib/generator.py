@@ -12,6 +12,10 @@
                       成功后 video.mp4 重写，still/thumb 换成处理后视频同一条链的第 0 帧（两条线保持匹配），
                       旧视频只在新视频完整写好后才被替换（先写临时文件再 replace）。
 
+冻结的刺激集（规格 J）：当前 protocol.stimulus_release 里的对不能再生成 / 替换文件：mode=video 开始时
+有这样的对 → RuntimeError「刺激集已冻结」（app.py 转 409）；开始之后才冻结的，轮到它时跳过、替换文件前再查一次。
+mode=pair 只出新的对（新 pair_id），不受影响。
+
 视频线管线（两种模式相同，2026-11-23 实验裁定，细节见 videoproc.py）：
   wrap_pad → Wan2.2 I2V（同一张上传图，最多 1+qc_retries 次，严格一个接一个）→ unwrap →
   结构漂移质检（不过就换种子 seed + a*100003 重生成，留最好的一次）→ 静态区锁定 →
@@ -164,6 +168,29 @@ def _merge(params: dict) -> dict:
     return p
 
 
+def frozen_release() -> tuple:
+    """(当前 protocol.stimulus_release, 其中的 pair_id 集合)；没设 / 读不出为 ("", set())。懒加载 protocol。"""
+    try:
+        from . import protocol
+        rel = str(protocol.get().get("stimulus_release") or "")
+    except Exception:                       # noqa: BLE001 —— 读流程失败不挡生成（只是冻结检查）
+        logger.exception("读 protocol.stimulus_release 失败")
+        return "", set()
+    return rel, library.release_pairs(rel)
+
+
+def _frozen_msg(rel: str, pids: list) -> str:
+    return (f"刺激集已冻结（{rel}）：{'、'.join(pids[:5])}{'…' if len(pids) > 5 else ''} 属于冻结的刺激集，"
+            "不能重新生成 / 替换文件（要改请先在 ④ 清空 stimulus_release，或冻结一个新版本）")
+
+
+def _check_frozen(pair_id: str) -> None:
+    """替换文件前再查一次（生成期间才冻结的情况）：属于冻结刺激集 → RuntimeError。"""
+    rel, pids = frozen_release()
+    if pair_id in pids:
+        raise RuntimeError(_frozen_msg(rel, [pair_id]))
+
+
 def _check_pair(pair_id) -> str:
     """能否给这一对生成视频：返回空串 = 可以，否则是跳过原因。"""
     try:
@@ -237,6 +264,10 @@ def start(params: dict) -> dict:
     if mode == "video":
         p, skipped = _merge_video(params)
         total = len(p["pair_ids"])
+        rel, frozen = frozen_release()
+        hit = [pid for pid in p["pair_ids"] if pid in frozen]
+        if hit:
+            raise RuntimeError(_frozen_msg(rel, hit))
     else:
         p = _merge(params)
         total = len(p["scene_ids"]) * p["per_scene"]
@@ -336,7 +367,11 @@ def _run_video(p: dict) -> None:
         for n, pair_id in enumerate(plan):
             if _stop.is_set():
                 break
-            why = _check_pair(pair_id)          # 开始后到轮到它之间可能被剔除 / 删除
+            why = _check_pair(pair_id)          # 开始后到轮到它之间可能被剔除 / 删除 / 冻结
+            if not why:
+                rel, frozen = frozen_release()
+                if pair_id in frozen:
+                    why = f"{pair_id}：属于冻结的刺激集 {rel}，跳过"
             if why:
                 _log(why)
                 with _LOCK:
@@ -580,6 +615,7 @@ def _make_video(pair_id: str, seed: int, p: dict) -> dict:
         sha_still = postprocess.file_md5(tmp_still)
         if library.read_meta(pair_id) is None:
             raise ValueError("生成期间该对已被删除，结果丢弃")
+        _check_frozen(pair_id)          # 生成期间被冻结：不能替换冻结刺激集里的文件，结果丢弃
         # 新文件全部写好之后才替换旧的；视频先换（最可能被占用：头显预取 / 网页播放器正在读旧文件，
         # Windows 下文件开着就换不掉）。新视频花了几分钟 GPU，多等一会儿，别因为一次慢下载就整个丢掉。
         postprocess.replace_file(res["tmp"], d / "video.mp4", timeout_s=REPLACE_WAIT_VIDEO_S,

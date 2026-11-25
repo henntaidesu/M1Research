@@ -3,7 +3,7 @@
 //
 // 事件时刻用头显时钟 headset_ms 记（呈现那一帧的时刻），每 0.5 秒批量
 // POST /api/stimlib/events，带上当前时钟偏移 offset_ms，后端写 events.csv 时换算成
-// ts_ms = headset_ms + offset_ms、event = "evt:" + key。
+// ts_ms = headset_ms + offset_ms、event = "evt:" + key。body 顶层带 instance_id（规格 v3 §H 实例绑定）。
 // 失败就放回队首下次重发（同 FeaUploadLoop）；对时还没完成时先攒着不发，免得偏移是 0。
 
 using System.Collections;
@@ -38,7 +38,10 @@ public class EventReporter
             var batch = new List<Ev>(_q);
             _q.Clear();
             var sb = new StringBuilder(64 + batch.Count * 96);
-            sb.Append("{\"offset_ms\":").Append(off.Value).Append(",\"events\":[");
+            // instance_id：实例绑定（规格 v3 §H），与状态回报 / FEA 同一个；后端不写别的实例的打点
+            sb.Append("{\"offset_ms\":").Append(off.Value)
+              .Append(",\"instance_id\":\"").Append(StimulusPlayer.InstanceId).Append('"')
+              .Append(",\"events\":[");
             for (int i = 0; i < batch.Count; i++)
             {
                 var e = batch[i];

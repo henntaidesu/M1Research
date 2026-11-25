@@ -53,6 +53,51 @@ public static class ModernUI
         return _rounded;
     }
 
+    private static readonly System.Collections.Generic.Dictionary<int, Sprite> _rings =
+        new System.Collections.Generic.Dictionary<int, Sprite>();
+
+    /// <summary>
+    /// 空心圆角描边九宫格精灵（与 RoundedSprite 同一外轮廓，描边粗 thicknessPx 个精灵像素）。
+    /// 叠在按钮上表示「选中 / 悬停」，不只靠颜色区分状态。
+    /// </summary>
+    public static Sprite RingSprite(int thicknessPx)
+    {
+        thicknessPx = Mathf.Clamp(thicknessPx, 2, SpriteRadius - 2);
+        if (_rings.TryGetValue(thicknessPx, out var s) && s != null) return s;
+        int size = SpriteRadius * 2 + 4;
+        var tex = new Texture2D(size, size, TextureFormat.RGBA32, true)
+        {
+            wrapMode = TextureWrapMode.Clamp, filterMode = FilterMode.Trilinear, name = "ModernUI_Ring" + thicknessPx,
+        };
+        float half = size / 2f, inner = half - SpriteRadius;
+        var px = new Color32[size * size];
+        for (int y = 0; y < size; y++)
+            for (int x = 0; x < size; x++)
+            {
+                float dx = Mathf.Max(Mathf.Abs(x + 0.5f - half) - inner, 0f);
+                float dy = Mathf.Max(Mathf.Abs(y + 0.5f - half) - inner, 0f);
+                float d = Mathf.Sqrt(dx * dx + dy * dy) - SpriteRadius;          // 外轮廓的有符号距离
+                float a = Mathf.Clamp01(0.5f - d) * Mathf.Clamp01(0.5f + d + thicknessPx);
+                px[y * size + x] = new Color32(255, 255, 255, (byte)(a * 255f));
+            }
+        tex.SetPixels32(px);
+        tex.Apply(true, true);
+        float b = SpriteRadius + 1;
+        s = Sprite.Create(tex, new Rect(0, 0, size, size), new Vector2(0.5f, 0.5f),
+                          100f, 0, SpriteMeshType.FullRect, new Vector4(b, b, b, b));
+        _rings[thicknessPx] = s;
+        return s;
+    }
+
+    /// <summary>套用空心描边；radius 与按钮本体的 Round 一致，描边实际粗细 = thicknessPx × radius / 64 画布单位。</summary>
+    public static void Ring(Image img, float radius, int thicknessPx)
+    {
+        img.sprite = RingSprite(thicknessPx);
+        img.type = Image.Type.Sliced;
+        img.fillCenter = true;
+        img.pixelsPerUnitMultiplier = SpriteRadius / Mathf.Max(radius, 1f);
+    }
+
     /// <summary>套用圆角；radius 是画布单位，超过半高时 Unity 会自动收成药丸/圆形。</summary>
     public static void Round(Image img, float radius = 18f)
     {
@@ -132,6 +177,20 @@ public class ModernButton : MonoBehaviour
         transform.localScale = Vector3.one;
         if (_img != null) _img.color = _target;
     }
+
+#if UNITY_EDITOR
+    /// <summary>
+    /// 编辑器截图钩子（Assets/Editor/M1UiSnapshot.cs）：编辑模式下没有 Update，直接落到目标颜色 / 缩放。
+    /// 只在编辑器里编译，设备上不存在。
+    /// </summary>
+    public void EditorSnap()
+    {
+        if (!_init) return;
+        _scale = _targetScale;
+        transform.localScale = new Vector3(_scale, _scale, 1f);
+        if (_img != null) _img.color = _target;
+    }
+#endif
 
     private void Update()
     {

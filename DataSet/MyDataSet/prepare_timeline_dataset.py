@@ -8,7 +8,8 @@ y（horizon 后的标签）和 y_now（窗末标签）是同一个试后自评�
 meta.json 记 trial_bound 供 train_predict 识别。
 
 读取规则与其他脚本一致（capture_io.py）：默认跳过 review exclude / kind=compare / pilot 会话（--include-pilot 保留），
-丢弃 ft_src == 2 的帧；试次只取 quality 为 ok（旧数据：不是 bad）的，默认只取 attempt == 1（--keep-repeats 放行）；
+丢弃 ft_src == 2 的帧；试次只取 quality 为 ok（旧数据：不是 bad）的，默认只取 attempt == 1（--keep-repeats 放行），
+trial_class 为 practice / closing 的不取；
 块 id = 受试者/会话/t<trial>（续跑会话的 trial 号从 1 重来，不带会话名会撞块，D16）。
 
 输入（时间轴新格式，见 Docs/任务书_VR微情感时序采集与情绪预测.md §5）：
@@ -181,6 +182,7 @@ def load_trial_windows(sess_dir, keep_repeats=True):
     """stimulus.csv + selfreport.csv（都有 trial 列）→ [(onset, offset, label_idx, trial)]；没有 trial 列返回 None。
 
     只取 quality 为 ok 的试次（旧数据只有 ok / bad，空值也放行）；keep_repeats=False 时去掉 attempt > 1 的重看试次。
+    trial_class 为 practice / closing 的试次（练习 / 情绪恢复，v3 规格 §M）不取，即使有自评（cio.is_main_trial）。
     """
     sp, rp = os.path.join(sess_dir, "stimulus.csv"), os.path.join(sess_dir, "selfreport.csv")
     if not (os.path.exists(sp) and os.path.exists(rp)):
@@ -194,6 +196,8 @@ def load_trial_windows(sess_dir, keep_repeats=True):
     lab = {r["trial"]: CLASS_NAMES.index(r["label7"]) for r in reps if r.get("label7") in CLASS_NAMES}
     out = []
     for r in stim:
+        if not cio.is_main_trial(r):             # 练习 / 情绪恢复试次不进数据集（旧数据没有该列 = 正式）
+            continue
         if (r.get("quality") or "ok") != "ok" or r["trial"] not in lab:
             continue
         if not keep_repeats and (cio.to_int(r.get("attempt"), 1) or 1) > 1:

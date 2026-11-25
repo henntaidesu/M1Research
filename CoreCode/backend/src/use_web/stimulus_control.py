@@ -100,9 +100,9 @@ LANGS = ("zh", "ja", "en")
 _LOCK = threading.Lock()
 _state = {
     "running": False,          # 是否要跑生成闭环（网页据此启停）
-    # 界面语言：由网页当前所在的 /cn 或 /jp 决定，头显跟随它。
-    # 受试者面对的是同一套实验，两端语言不一致会造成指导语与选项对不上。
-    "lang": "zh",
+    # 界面语言（只管旧的生成闭环面板 VRStimulusPanel 流程）：由网页当前所在的 /cn 或 /jp 决定，头显跟随它；
+    # 缺省 ja（研究在日本做）。图片 / 视频刺激实验的头显语言是流程字段 protocol.headset_lang，不看这里。
+    "lang": "ja",
     "emotion": "happy",
     "mode": "amplify",
     "target_intensity": 0.6,

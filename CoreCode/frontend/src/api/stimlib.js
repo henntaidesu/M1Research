@@ -68,20 +68,49 @@ export const playbackCmd = (cmd, extra = {}) =>
   call('/api/stimlib/playback/cmd', { method: 'POST', body: { cmd, ...extra } })
 export const prefetch = (ids) => call('/api/stimlib/playback/prefetch', { method: 'POST', body: { ids } })
 /** 开始前检查：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials,
- *  est_minutes（名义）, est_expected_minutes, est_upper_minutes}。 */
-export const preflight = (subjectId = '') =>
-  call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}`)
-/** body：{kind, subject_id, seed, consent_tier2, force, pilot, subject_info, resume_session?, ...}。 */
+ *  est_minutes（名义）, est_expected_minutes, est_upper_minutes}。
+ *  purpose：formal（缺省）/ pilot / norming —— formal 时 consent / screening / prox / battery 等是 error 级（规格 v3 D）。
+ *  旧后端不认识 purpose 参数，忽略即可。 */
+export const preflight = (subjectId = '', purpose = '', resumeSession = '') =>
+  call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}` + (purpose ? `&purpose=${enc(purpose)}` : '')
+    + (resumeSession ? `&resume_session=${enc(resumeSession)}` : ''))
+/** body：{kind, subject_id, seed, consent_tier2, force, purpose, pilot, cb_index?, subject_info, resume_session?, ...}。
+ *  purpose：formal / pilot / norming（pilot 字段照旧发 = purpose != formal，旧后端只认 pilot）。 */
 export const seqStart = (params) => call('/api/stimlib/sequence/start', { method: 'POST', body: params })
 export const seqSkip = () => call('/api/stimlib/sequence/skip', { method: 'POST' })
 export const seqItems = () => call('/api/stimlib/sequence/items')
 /** 操作员代评（受试者手柄失灵时）：{stimulus_id, valence, arousal, label7, src: 'operator', ...}。 */
 export const submitRating = (body) => call('/api/stimlib/rating', { method: 'POST', body })
+/** 运行中标注（规格 v3 B2）：{kind: talk|cough|laugh|adjust|noise|sickness|fms|other, text?, value?}。
+ *  kind=fms 时 value 为 0–20 的整数。没有在运行的实验 → 409；旧后端没有该接口 → 404。返回 {ok, ts_ms}。 */
+export const seqNote = (body) => call('/api/stimlib/sequence/note', { method: 'POST', body })
+/** 停止一场实验并记原因（规格 v3 B1）：reason ∈ participant_request|sickness|distress|technical|operator|other，note ≤ 500 字。
+ *  旧后端忽略 reason / note。 */
+export const stopWithReason = (reason, note = '') => playbackCmd('stop', { reason, note })
 
 // ⑥ 数据
 export const listSessions = () => call('/api/stimlib/sessions')
 export const sessionDetail = (subject, session) => call(`/api/stimlib/sessions/${enc(subject)}/${enc(session)}`)
-/** 会话复核（合并写入 review.json）：{exclude?, exclude_reason?, pilot?, notes?, questionnaires?}。返回合并后的结果。 */
+/** 会话复核（合并写入 review.json）：{exclude?, exclude_reason?, pilot?, notes?, questionnaires?, withdrawn?, withdrawn_reason?}。
+ *  返回合并后的结果。withdrawn = 受试者撤回同意（数据脚本当作 exclude，skip 原因 withdrawn）。 */
 export const saveReview = (subject, session, body) =>
   call(`/api/stimlib/sessions/${enc(subject)}/${enc(session)}/review`, { method: 'POST', body })
 export const compareLines = (includeManual = false) => call(`/api/stimlib/compare?include_manual=${includeManual}`)
+
+// ⑥ 问卷（规格 v3 F：逐题录入 + 自动计分，存 Capture/<受试者>/questionnaires.json）
+/** 量表定义列表：[{id, version, title{ja,zh,en}, note?, scale{min,max,labels}, items[{code,en,ja,zh,sub,reverse}],
+ *  scoring, translation_status?}]（兼容 {instruments: [...]} 包一层的返回）。 */
+export const listInstruments = async () => {
+  const r = await call('/api/stimlib/instruments')
+  return Array.isArray(r) ? r : (r?.instruments || r?.items || [])
+}
+/** {entries: [...], summary: {"pre:ssq": {complete, scores, ts_ms}, ...}} */
+export const getQuestionnaires = (subject) => call(`/api/stimlib/questionnaires/${enc(subject)}`)
+/** body：{phase: pre|post|other, instrument, items: {code: 值}, source?, session_id?, administered_ms?, entered_by?}。
+ *  同一 (phase, instrument, session_id) 再提交 → 旧条目 superseded。越界 400。返回新条目。 */
+export const submitQuestionnaire = (subject, body) =>
+  call(`/api/stimlib/questionnaires/${enc(subject)}`, { method: 'POST', body })
+
+// ⑥ 备份（规格 v3 G）：后台线程复制 Capture / Stimulus / Logs 到 conf.ini [backup] targets，按 manifest 校验
+export const backupStart = () => call('/api/stimlib/backup', { method: 'POST' })
+export const backupStatus = () => call('/api/stimlib/backup/status')

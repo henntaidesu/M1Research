@@ -18,19 +18,74 @@
     受试者按 Meta 键进了系统菜单，这段 FEA 不是静息）。
   - 刺激版本：stimulus.csv 的 sha 列（2026-11-23 追加）；旧会话按 meta.playlist 的同一 trial 补（stim_sha）。
     同一 stimulus_id 在不同会话里 sha 不同 = 重新生成过，是不同的刺激内容（sha_warnings）。
+
+v3 规格（2026-11-25，spec §M）追加的规则：
+  - 跳过原因（skip_reason，按此顺序取第一条）：
+        withdrawn        受试者撤回同意：Capture/_withdrawn.json 里列出的受试者，或该受试者任一会话的
+                         review.json withdrawn == true（撤回是受试者级的，整人跳过）
+        meta_unreadable  meta.json 读不出、meta.json.bak 也读不出
+        exclude / compare（同上）
+        norming          purpose == "norming"（--include-norming 才读）
+        pilot            purpose == "pilot"（--include-pilot 才读）
+        no_consent       正式会话（purpose == "formal"）且 meta.created_ms ≥ 2026-11-25 00:00 JST，
+                         subject_info.consent.general 不为 true（没有 consent 对象的会话看旧字段 consent_general）
+    purpose：meta.purpose（formal / pilot / norming）；没有时按旧字段 meta.pilot（true → pilot，否则 formal）。
+    review.json 的 pilot 覆盖它：pilot=true 把 formal 改成 pilot（norming 保持 norming），pilot=false 改成 formal。
+  - 可用试次另要求：trial_class 不是 practice / closing（练习 / 情绪恢复试次不进数据集）、quality 不是 aborted
+    （后端崩溃后由 ack 事件重建的行）、该受试者更早的会话里没看过该刺激（prior_exposures == 0，
+    --allow-prior-exposure 放开）。
+  - 曝光：stimulus.csv 的 exposed 之外，events.csv 里有 ack / ack_late 事件但没有 stimulus 行的
+    (trial, stimulus_id) 也算曝光（session_exposures / prior_exposure_index）。
+    会话先后按 meta.created_ms；meta 读不出的会话按目录名 stim_YYYYMMDD_HHMMSS 估开始时刻（assign_sort_ms），
+    不当成该受试者最早的一场。
+  - 新格式 fea.csv（表头含 ft_src … sdk_ms 11 个附加列）的行长度必须等于表头列数，否则整行丢弃（n_bad_len）。
+  - stimulus.csv 列尾追加的 condition 列优先，没有时用 target_emotion（row_condition）。
 """
 import csv
+import datetime as _dt
 import glob
+import hashlib
 import json
 import os
 import re
 import sys
+from collections import Counter, defaultdict
 
 import numpy as np
 
 CLASS_NAMES = ["angry", "disgust", "fear", "happy", "neutral", "sad", "surprise"]
+CONDITION_KEYS = ["HVHA", "HVLA", "LVHA", "LVLA", "NEU"]
 FEA_DIM = 70
 LEGACY_FEA_DIM = 63
+# 与后端 use_model/fea_emotion.OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2）
+OVR_FACE_EXPRESSIONS = [
+    "Brow_Lowerer_L", "Brow_Lowerer_R", "Cheek_Puff_L", "Cheek_Puff_R", "Cheek_Raiser_L",
+    "Cheek_Raiser_R", "Cheek_Suck_L", "Cheek_Suck_R", "Chin_Raiser_B", "Chin_Raiser_T", "Dimpler_L",
+    "Dimpler_R", "Eyes_Closed_L", "Eyes_Closed_R", "Eyes_Look_Down_L", "Eyes_Look_Down_R",
+    "Eyes_Look_Left_L", "Eyes_Look_Left_R", "Eyes_Look_Right_L", "Eyes_Look_Right_R",
+    "Eyes_Look_Up_L", "Eyes_Look_Up_R", "Inner_Brow_Raiser_L", "Inner_Brow_Raiser_R", "Jaw_Drop",
+    "Jaw_Sideways_Left", "Jaw_Sideways_Right", "Jaw_Thrust", "Lid_Tightener_L", "Lid_Tightener_R",
+    "Lip_Corner_Depressor_L", "Lip_Corner_Depressor_R", "Lip_Corner_Puller_L",
+    "Lip_Corner_Puller_R", "Lip_Funneler_LB", "Lip_Funneler_LT", "Lip_Funneler_RB",
+    "Lip_Funneler_RT", "Lip_Pressor_L", "Lip_Pressor_R", "Lip_Pucker_L", "Lip_Pucker_R",
+    "Lip_Stretcher_L", "Lip_Stretcher_R", "Lip_Suck_LB", "Lip_Suck_LT", "Lip_Suck_RB",
+    "Lip_Suck_RT", "Lip_Tightener_L", "Lip_Tightener_R", "Lips_Toward", "Lower_Lip_Depressor_L",
+    "Lower_Lip_Depressor_R", "Mouth_Left", "Mouth_Right", "Nose_Wrinkler_L", "Nose_Wrinkler_R",
+    "Outer_Brow_Raiser_L", "Outer_Brow_Raiser_R", "Upper_Lid_Raiser_L", "Upper_Lid_Raiser_R",
+    "Upper_Lip_Raiser_L", "Upper_Lip_Raiser_R", "Tongue_Tip_Interdental", "Tongue_Tip_Alveolar",
+    "Tongue_Front_Dorsal_Palate", "Tongue_Mid_Dorsal_Palate", "Tongue_Back_Dorsal_Velar",
+    "Tongue_Out", "Tongue_Retreat",
+]
+assert len(OVR_FACE_EXPRESSIONS) == FEA_DIM
+EYES_CLOSED_IDX = (OVR_FACE_EXPRESSIONS.index("Eyes_Closed_L"), OVR_FACE_EXPRESSIONS.index("Eyes_Closed_R"))
+
+PURPOSES = ("formal", "pilot", "norming")
+NON_MAIN_CLASSES = ("practice", "closing")      # 练习 / 情绪恢复试次：不评（closing）或不算（practice），不进数据集
+# 2026-11-25 00:00 JST 起开始的正式会话必须有 subject_info.consent.general == true（spec §M）
+CONSENT_REQUIRED_FROM_MS = int(_dt.datetime(2026, 11, 25, tzinfo=_dt.timezone(_dt.timedelta(hours=9))).timestamp()
+                               * 1000)
+WITHDRAWN_FILE = "_withdrawn.json"              # <Capture>/_withdrawn.json：withdraw_subject.py 追加
+EXPOSURE_ACK_EVENTS = ("ack", "ack_late")
 
 # 约定 §2.1：现有 75 列之后追加的 11 列（顺序固定）
 FEA_EXTRA_COLS = ["ft_src", "eye_valid", "gaze_l_yaw", "gaze_l_pitch", "gaze_r_yaw", "gaze_r_pitch", "gaze_conf",
@@ -39,10 +94,11 @@ GAZE_COLS = ["gaze_l_yaw", "gaze_l_pitch", "gaze_r_yaw", "gaze_r_pitch", "gaze_c
 HEAD_COLS = ["head_yaw", "head_pitch", "head_roll"]
 _NUM_COLS = ["headset_ms", "conf_lower", "conf_upper"] + FEA_EXTRA_COLS
 FT_SRC_AUDIO = 2
-QUALITY_VALUES = ["ok", "bad", "not_shown", "skipped", "interrupted"]       # 约定 §2.5
+QUALITY_VALUES = ["ok", "bad", "not_shown", "skipped", "interrupted", "aborted"]   # 约定 §2.5 + spec A4
 SESSION_FILES = ["meta.json", "fea.csv", "events.csv", "stimulus.csv", "selfreport.csv", "posed.csv"]
 
-USABLE_RULE = 'quality == "ok" 且 attempt == 1 且已评分（旧数据无 quality/exposed 列时：quality != "bad" 且 attempt == 1 且已评分）'
+USABLE_RULE = ('quality == "ok" 且 attempt == 1 且已评分 且 trial_class 不是 practice/closing 且该受试者更早的会话里'
+               '没看过该刺激（prior_exposures == 0）（旧数据无 quality/exposed 列时：quality 不是 bad/aborted，其余同）')
 
 
 def _repo_root():
@@ -103,6 +159,40 @@ def read_json(path):
         return {}, f"{os.path.basename(path)} 读取失败：{e}"
 
 
+def _bak_paths(path):
+    """meta.json 的备份：<name>.bak（后端 safe_io.write_json_atomic(keep_bak=True)），兼容 <stem>.bak。"""
+    stem = os.path.splitext(path)[0]
+    return [path + ".bak", stem + ".bak"]
+
+
+def read_json_with_bak(path):
+    """→ (dict, 来源, 错误说明列表, 读不出?)。主文件读不出（损坏 / 不存在但有 .bak）时读 .bak（spec §H）。
+
+    来源："main" / "bak" / ""（都没有）；读不出? = 主文件或 .bak 至少有一个存在，但都读不出来。
+    主文件、.bak 都不存在 → ({}, "", [], False)（旧时间轴数据没有 meta.json，不算读不出）。
+    """
+    d, err = read_json(path)
+    if d and not err:
+        return d, "main", [], False
+    errs = [err] if err else []
+    exists = os.path.exists(path)
+    for bp in _bak_paths(path):
+        if not os.path.exists(bp):
+            continue
+        exists = True
+        b, berr = read_json(bp)
+        if b and not berr:
+            why = errs[0] if errs else f"{os.path.basename(path)} 不存在"
+            return b, "bak", [f"{why}，改用 {os.path.basename(bp)}"], False
+        if berr:
+            errs.append(berr)
+    if not exists:
+        return {}, "", [], False
+    if not err and not d:                         # 存在但是空对象 {}：按读不出处理（后端从不写空 meta）
+        errs.append(f"{os.path.basename(path)} 是空对象")
+    return {}, "", errs, True
+
+
 def to_int(v, default=None):
     try:
         return int(float(v))
@@ -125,53 +215,234 @@ def truthy(v):
 
 
 # ── 会话发现与跳过规则 ───────────────────────────────────────────────
-def session_info(sdir):
-    """一个会话目录 → 元信息（meta.json + review.json）与默认跳过原因（不含 include_pilot 的判断）。"""
+def session_purpose(meta, review=None):
+    """会话用途 formal / pilot / norming（spec §E）：meta.purpose；没有时按旧字段 meta.pilot。
+
+    review.json 的 pilot 覆盖：true → formal 改成 pilot（norming 保持 norming）；false → formal。
+    """
+    p = str((meta or {}).get("purpose") or "").strip().lower()
+    if p not in PURPOSES:
+        p = "pilot" if truthy((meta or {}).get("pilot")) else "formal"
+    review = review or {}
+    if "pilot" in review:
+        if truthy(review["pilot"]):
+            if p == "formal":
+                p = "pilot"
+        else:
+            p = "formal"
+    return p
+
+
+def consent_ok(meta):
+    """subject_info.consent.general 为 true；没有 consent 对象的会话看旧字段 subject_info.consent_general。"""
+    si = (meta or {}).get("subject_info") or {}
+    if not isinstance(si, dict):
+        return False
+    c = si.get("consent")
+    if isinstance(c, dict):
+        return c.get("general") is True or (isinstance(c.get("general"), str) and truthy(c["general"]))
+    return truthy(si.get("consent_general"))
+
+
+def load_withdrawn(root):
+    """<root>/_withdrawn.json → {受试者 ID 小写: 条目}。
+
+    格式（withdraw_subject.py 写）：{"subjects": [{"subject_id", "reason", "ts_ms", ...}, ...]}；
+    也认字符串列表与顶层列表。读不出时返回 {} 并在 "_error" 键里放说明。
+    """
+    p = os.path.join(root or "", WITHDRAWN_FILE)
+    out = {}
+    if not os.path.exists(p):
+        return out
+    try:
+        with open(p, encoding="utf-8") as f:
+            raw = json.load(f)
+    except (OSError, ValueError) as e:
+        out["_error"] = {"error": f"{WITHDRAWN_FILE} 读取失败：{e}"}
+        return out
+    items = raw.get("subjects") if isinstance(raw, dict) else raw
+    for it in items or []:
+        if isinstance(it, str):
+            sid, ent = it, {"subject_id": it}
+        elif isinstance(it, dict):
+            sid, ent = str(it.get("subject_id") or it.get("subject") or ""), it
+        else:
+            continue
+        if sid:
+            out[sid.lower()] = ent
+    return out
+
+
+def _subject_review_withdrawn(sdir):
+    """同一受试者其他会话的 review.json 里有 withdrawn == true → (True, 原因)；否则 (False, "")。
+
+    撤回是受试者级的（spec §M）：复核页只在一场会话上勾 withdrawn，直接调 session_info 的脚本
+    （calibrate_classify_fea、label_microevents）也要把该受试者的其余会话当撤回。
+    """
+    for p in sorted(glob.glob(os.path.join(os.path.dirname(sdir), "*", "review.json"))):
+        if os.path.normcase(os.path.dirname(p)) == os.path.normcase(sdir):
+            continue
+        rv, _err = read_json(p)
+        if truthy(rv.get("withdrawn")):
+            return True, str(rv.get("withdrawn_reason") or "")
+    return False, ""
+
+
+_SESSION_NAME_TIME = re.compile(r"^(?:stim_|s)(\d{8}_\d{6})(?:_\d+)?$")    # 后端 stim_%Y%m%d_%H%M%S[_n] / 路径 B s…
+
+
+def session_name_ms(session):
+    """会话目录名里的开始时刻（后端按服务器本地时间命名）→ 把它当 UTC 读出的毫秒数（「名义毫秒」）；不匹配为 None。
+
+    名义毫秒与真实 epoch 差一个服务器时区偏移，由 assign_sort_ms 用同一批里 meta 可读的会话校准。
+    """
+    m = _SESSION_NAME_TIME.match(session or "")
+    if not m:
+        return None
+    try:
+        t = _dt.datetime.strptime(m.group(1), "%Y%m%d_%H%M%S").replace(tzinfo=_dt.timezone.utc)
+    except ValueError:
+        return None
+    return int(t.timestamp() * 1000)
+
+
+def _earliest_file_ms(sdir):
+    """会话目录里会话文件最早的修改时间（ms）；一个都没有为 0。"""
+    ts = []
+    for n in SESSION_FILES + ["meta.json.bak"]:
+        try:
+            ts.append(os.path.getmtime(os.path.join(sdir, n)))
+        except OSError:
+            pass
+    return int(min(ts) * 1000) if ts else 0
+
+
+def assign_sort_ms(sessions):
+    """给每个会话填 "sort_ms"（会话先后的排序键；prior_exposure_index / list_sessions 用），返回 sessions。
+
+    meta.created_ms 有值 → 用它。没有（meta_unreadable：meta.json 与 .bak 都读不出）→ 按目录名的开始时刻估：
+    名义毫秒 + 时区偏移，偏移取同一批里既有 created_ms 又能从目录名读出时刻的会话的 (created_ms − 名义毫秒)
+    中位数（脚本与后端不在同一时区也对）；没有这样的会话时用本机时区。目录名读不出时刻的 meta_unreadable
+    会话用会话文件最早的修改时间。其余（旧时间轴数据，本来就没有 meta.json）仍为 0，排序与以前一样。
+    不能简单把时间未知的会话排到最后：真正更早的那场就不会给后面的会话算 prior exposure 了。
+    """
+    offs = []
+    for s in sessions:
+        n = session_name_ms(s.get("session"))
+        if s.get("created_ms") and n is not None and abs(s["created_ms"] - n) <= 15 * 3600 * 1000:
+            offs.append(s["created_ms"] - n)
+    if offs:
+        off = int(np.median(offs))
+    else:
+        off = int(_dt.datetime.now().astimezone().utcoffset().total_seconds() * -1000)
+    for s in sessions:
+        if s.get("created_ms"):
+            s["sort_ms"] = s["created_ms"]
+            continue
+        n = session_name_ms(s.get("session"))
+        if n is not None and s.get("meta_unreadable"):
+            s["sort_ms"] = n + off
+        elif s.get("meta_unreadable"):
+            s["sort_ms"] = _earliest_file_ms(s["dir"])
+        else:
+            s["sort_ms"] = 0
+    return sessions
+
+
+def session_info(sdir, withdrawn=None):
+    """一个会话目录 → 元信息（meta.json + review.json）与默认跳过原因的依据（不含 include_pilot 的判断）。
+
+    withdrawn：load_withdrawn(root) 的结果（不给时按 sdir 的上两级目录读）。
+    撤回是受试者级的：本场 review.json 没勾 withdrawn、但同一受试者别的会话勾了，本场也算 withdrawn。
+    """
     subject = os.path.basename(os.path.dirname(sdir))
     session = os.path.basename(sdir)
-    meta, meta_err = read_json(os.path.join(sdir, "meta.json"))
+    meta, meta_src, meta_errs, meta_bad = read_json_with_bak(os.path.join(sdir, "meta.json"))
     review, review_err = read_json(os.path.join(sdir, "review.json"))
-    pilot = truthy(review["pilot"]) if "pilot" in review else truthy(meta.get("pilot"))
+    if withdrawn is None:
+        withdrawn = load_withdrawn(os.path.dirname(os.path.dirname(sdir)))
+    purpose = session_purpose(meta, review)
+    w_ent = withdrawn.get(subject.lower())
+    w_flag = bool(w_ent) or truthy(review.get("withdrawn"))
+    w_reason = str((w_ent or {}).get("reason") or review.get("withdrawn_reason") or "")
+    if not w_flag:
+        w_flag, w_reason = _subject_review_withdrawn(sdir)
     return {
         "dir": sdir, "subject": subject, "session": session, "meta": meta, "review": review,
-        "errors": [e for e in (meta_err, review_err) if e],
+        "errors": [e for e in meta_errs + [review_err] if e],
         "kind": str(meta.get("kind") or ""), "status": str(meta.get("status") or ""),
-        "source": str(meta.get("source") or ""), "pilot": pilot,
+        "source": str(meta.get("source") or ""), "pilot": purpose != "formal", "purpose": purpose,
         "exclude": truthy(review.get("exclude")), "exclude_reason": str(review.get("exclude_reason") or ""),
         "created_ms": to_int(meta.get("created_ms"), 0) or 0,
         "resumed_from": str(meta.get("resumed_from") or ""),
+        "meta_src": meta_src, "meta_unreadable": bool(meta_bad),
+        "withdrawn": w_flag,
+        "withdrawn_reason": w_reason,
+        "consent_ok": consent_ok(meta),
     }
 
 
-def skip_reason(info, include_pilot=False):
-    """约定 §4.2：exclude / compare / pilot 三种默认跳过；其余（含 stopped / error / aborted）照常读取。"""
+def skip_reason(info, include_pilot=False, include_norming=False):
+    """约定 §4.2 + spec §M 的默认跳过（按此顺序取第一条）：withdrawn / meta_unreadable / exclude / compare /
+    norming（--include-norming 才读）/ pilot（--include-pilot 才读）/ no_consent；
+    其余（含 stopped / error / aborted）照常读取。"""
+    if info.get("withdrawn"):
+        return "withdrawn"
+    if info.get("meta_unreadable"):
+        return "meta_unreadable"
     if info["exclude"]:
         return "exclude"
     if info["kind"] == "compare":
         return "compare"
-    if info["pilot"] and not include_pilot:
+    purpose = info.get("purpose") or ("pilot" if info.get("pilot") else "formal")
+    if purpose == "norming" and not include_norming:
+        return "norming"
+    if purpose == "pilot" and not include_pilot:
         return "pilot"
+    if purpose == "formal" and (info.get("created_ms") or 0) >= CONSENT_REQUIRED_FROM_MS \
+            and not info.get("consent_ok", True):
+        return "no_consent"
     return ""
 
 
-def list_sessions(root, include_pilot=False, subjects=None, fallback_fea=False):
+def list_sessions(root, include_pilot=False, subjects=None, fallback_fea=False, include_norming=False):
     """<root>/<subject>/<session>/meta.json → 会话列表（含被跳过的，每项带 "skip" 原因），按受试者、开始时间排序。
 
+    只有 meta.json.bak 的目录也算会话（meta.json 读不出时读 .bak，见 read_json_with_bak）。
+    以 "_" 开头的受试者目录（_withdrawn/ 等）不是受试者，跳过。
+    某受试者任一会话 review.json withdrawn == true → 该受试者全部会话都按 withdrawn 跳过（撤回是受试者级的）。
     fallback_fea=True：一个 meta.json 都没有时，退回按 fea.csv 找会话（旧时间轴数据）。
     """
-    dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(root, "*", "*", "meta.json"))})
+    pats = ("meta.json", "meta.json.bak")
+    dirs = sorted({os.path.dirname(p) for pat in pats for p in glob.glob(os.path.join(root, "*", "*", pat))})
     if not dirs and fallback_fea:
         dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(root, "*", "*", "fea.csv"))})
+    dirs = [d for d in dirs if not os.path.basename(os.path.dirname(d)).startswith("_")]
     want = {str(x).lower() for x in subjects} if subjects else None      # 不分大小写（NTFS 上 P01 / p01 是同一目录）
+    withdrawn = load_withdrawn(root)
     out = []
     for d in dirs:
-        info = session_info(d)
+        info = session_info(d, withdrawn)
         if want is not None and info["subject"].lower() not in want:
             continue
-        info["skip"] = skip_reason(info, include_pilot)
         out.append(info)
-    out.sort(key=lambda s: (s["subject"], s["created_ms"], s["session"]))
+    if "_error" in withdrawn:
+        for info in out:
+            info["errors"].append(withdrawn["_error"]["error"] + "（撤回名单读不出，按没有撤回处理：先修好它）")
+    w_subj = {s["subject"].lower(): s["withdrawn_reason"] for s in out if s["withdrawn"]}
+    for info in out:
+        if info["subject"].lower() in w_subj and not info["withdrawn"]:
+            info["withdrawn"] = True
+            info["withdrawn_reason"] = w_subj[info["subject"].lower()]
+        info["skip"] = skip_reason(info, include_pilot, include_norming)
+    assign_sort_ms(out)
+    out.sort(key=lambda s: (s["subject"], s["sort_ms"], s["session"]))
     return out
+
+
+SKIP_HELP = ("withdrawn = 撤回同意（_withdrawn.json / review withdrawn）；meta_unreadable = meta.json 与 .bak 都读不出；"
+             "exclude = review.json 排除；compare = 对比实验；pilot / norming = 试运行 / 常模评定"
+             "（--include-pilot / --include-norming 保留）；no_consent = 2026-11-25 起的正式会话没有一般同意")
 
 
 def report_skipped(sessions, tag="", file=None):
@@ -182,11 +453,17 @@ def report_skipped(sessions, tag="", file=None):
             counts[s["skip"]] = counts.get(s["skip"], 0) + 1
     if counts:
         print(f"{tag}[跳过] " + "，".join(f"{k}={v}" for k, v in sorted(counts.items()))
-              + "（review.json exclude / kind=compare / pilot；pilot 可用 --include-pilot 保留）", file=file)
+              + f"（{SKIP_HELP}）", file=file)
         for s in sessions:
             if s["skip"]:
-                why = s["skip"] + (f"：{s['exclude_reason']}" if s["skip"] == "exclude" and s["exclude_reason"] else "")
-                print(f"{tag}    {s['subject']}/{s['session']}  {why}", file=file)
+                extra = ""
+                if s["skip"] == "exclude" and s["exclude_reason"]:
+                    extra = f"：{s['exclude_reason']}"
+                elif s["skip"] == "withdrawn" and s.get("withdrawn_reason"):
+                    extra = f"：{s['withdrawn_reason']}"
+                elif s["skip"] == "meta_unreadable" and s["errors"]:
+                    extra = f"：{s['errors'][0]}"
+                print(f"{tag}    {s['subject']}/{s['session']}  {s['skip']}{extra}", file=file)
     return counts
 
 
@@ -287,11 +564,14 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
     """读 fea.csv → Fea；文件不存在或没有有效行返回 None。
 
     f0..f69 按位置读（第 2 列起，旧版 63 维补零），附加列按表头名字读，所以旧文件（75 列或 71 列）照旧可读。
+    新格式（表头含 ft_src … sdk_ms 全部 11 个附加列）的行长度必须等于表头列数，否则整行丢弃（stats n_bad_len：
+    崩溃截断的末行、两次写入拼在一起的行；spec §M）。旧格式只要求至少 64 列。
     drop_audio：丢弃 ft_src == 2 的行（约定 §4.2）。dedupe_api：丢弃与 headset_batch 行相距 ±1 s 内的 api_fea 行（D17）。
     min_conf > 0：丢弃 min(conf_lower, conf_upper) < min_conf 的行（缺置信度的行保留）。
     """
     if not os.path.exists(path):
         return None
+    n_bad_len = 0
     with open(path, encoding="utf-8", newline="") as f:
         r = csv.reader(f)
         header = next(r, None) or []
@@ -306,9 +586,14 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
         idx = {h.strip(): i for i, h in enumerate(header)}
         col_idx = {name: idx[name] for name in _NUM_COLS if name in idx and idx[name] > n_f}
         src_idx = idx.get("source")
+        strict_len = len(header) if all(c in idx for c in FEA_EXTRA_COLS) else None
         # 分块解析：长会话（45 min × 90 Hz ≈ 24 万行 × 86 列）整表留成 Python 字符串要上 GB 内存
         parts, chunk = [], []
         for row in r:
+            if strict_len is not None and len(row) != strict_len:
+                if row:
+                    n_bad_len += 1
+                continue
             if len(row) >= LEGACY_FEA_DIM + 1:
                 chunk.append(row)
                 if len(chunk) >= 20000:
@@ -323,7 +608,8 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
     cols = {k: np.concatenate([p[2][k] for p in parts]) for k in col_idx}
     source = None if src_idx is None else np.concatenate([p[3] for p in parts])
     good = np.concatenate([p[4] for p in parts])
-    stats = {"n_raw": len(ts), "n_bad_row": int((~good).sum()), "n_audio": 0, "n_api_dup": 0, "n_low_conf": 0}
+    stats = {"n_raw": len(ts) + n_bad_len, "n_bad_row": int((~good).sum()), "n_bad_len": n_bad_len,
+             "n_audio": 0, "n_api_dup": 0, "n_low_conf": 0}
     keep = good.copy()
     if drop_audio and "ft_src" in cols:
         audio = cols["ft_src"] == FT_SRC_AUDIO
@@ -465,12 +751,20 @@ def phase_spans(events, phase, end_fallback=None):
     return spans
 
 
-def baseline_window(prows, trial, onset_ms, fix_s):
+def baseline_window(prows, trial, onset_ms, fix_s, tail_s=0.0):
     """试次基线窗（D15）：该试次自己的注视期 [fixation 开始, 进入 stimulus 阶段)。
 
     不取到 onset：stimulus 阶段开始后、头显确认首帧前的等待期里头显还在加载，不是干净的注视基线。
+    tail_s > 0：只取注视期最后 tail_s 秒（spec §M --fix-tail-s：注视刚开始时还在从上一阶段过渡）。
     events.csv 里找不到（旧会话、提前跳过）时退回 [onset − fix_s, onset)。返回 (a, b, "phase" | "fixed")。
     """
+    a, b, src = _baseline_window(prows, trial, onset_ms, fix_s)
+    if src == "phase" and tail_s and tail_s > 0:
+        a = max(a, int(b - tail_s * 1000))
+    return a, b, src
+
+
+def _baseline_window(prows, trial, onset_ms, fix_s):
     trial = str(trial)
     fix_t = stim_t = None
     for t, ph, tr in prows:
@@ -628,18 +922,40 @@ def is_new_stimulus_format(stim_rows):
     return bool(stim_rows) and "quality" in stim_rows[0] and "exposed" in stim_rows[0]
 
 
-def trial_usable(row, rated, new_format, keep_repeats=False):
-    """→ (可用?, 原因)。原因：""、"quality:<取值>"、"repeat"、"no_rating"。"""
+def row_condition(row):
+    """试次的 V/A 条件：stimulus.csv 列尾的 condition（spec A4）优先，没有时用旧名 target_emotion。"""
+    return (row.get("condition") or "").strip() or (row.get("target_emotion") or "").strip()
+
+
+def trial_class_of(row):
+    return (row.get("trial_class") or "").strip()
+
+
+def is_main_trial(row):
+    """正式试次：trial_class 不是 practice / closing（旧数据没有该列 = 正式）。"""
+    return trial_class_of(row) not in NON_MAIN_CLASSES
+
+
+def trial_usable(row, rated, new_format, keep_repeats=False, prior=0, allow_prior=False):
+    """→ (可用?, 原因)。原因：""、"practice" / "closing"、"quality:<取值>"、"repeat"、"no_rating"、"prior_exposure"。
+
+    prior = 该受试者更早的会话里该刺激的曝光次数（prior_exposure_index）；> 0 且 allow_prior 为假 → 不可用。
+    """
+    tc = trial_class_of(row)
+    if tc in NON_MAIN_CLASSES:
+        return False, tc
     q = (row.get("quality") or "").strip()
     if new_format:
         if q != "ok":
             return False, f"quality:{q or '?'}"
-    elif q == "bad":
-        return False, "quality:bad"
+    elif q in ("bad", "aborted"):
+        return False, f"quality:{q}"
     if (to_int(row.get("attempt"), 1) or 1) > 1 and not keep_repeats:
         return False, "repeat"
     if not rated:
         return False, "no_rating"
+    if prior and not allow_prior:
+        return False, "prior_exposure"
     return True, ""
 
 
@@ -648,6 +964,71 @@ def was_exposed(row):
     if "exposed" in row and (row.get("exposed") or "") != "":
         return (to_int(row.get("exposed"), 0) or 0) == 1
     return (row.get("onset_src") or "") != "timeout"
+
+
+def ack_without_row(stim_rows, events):
+    """events.csv 里有 ack / ack_late、stimulus.csv 却没有对应 (trial, stimulus_id) 行的曝光 → [(trial, id, ts_ms)]。
+
+    后端在试次中途死掉时 stimulus.csv 来不及写；重启后 mark_orphaned_sessions 会补一行 quality=aborted，
+    补之前（或补写失败）这些曝光只能从 ack 事件看出来（spec A5）。
+    """
+    have = {(str(r.get("trial") or ""), r.get("image_id") or "") for r in stim_rows}
+    out, seen = [], set()
+    for e in events:
+        if (e.get("event") or "") not in EXPOSURE_ACK_EVENTS:
+            continue
+        key = (str(e.get("trial") or ""), e.get("stimulus_id") or "")
+        if not key[1] or key in have or key in seen:
+            continue
+        seen.add(key)
+        out.append((key[0], key[1], to_int(e.get("ts_ms"))))
+    return out
+
+
+def session_exposures(sdir, stim_rows=None, events=None):
+    """一场会话里各刺激的曝光次数 Counter：stimulus.csv exposed（旧数据按 onset_src）+ 有 ack 无行的曝光。"""
+    if stim_rows is None:
+        stim_rows = read_csv(os.path.join(sdir, "stimulus.csv"))
+    if events is None:
+        events = read_csv(os.path.join(sdir, "events.csv"))
+    c = Counter()
+    for r in stim_rows:
+        if r.get("image_id") and was_exposed(r):
+            c[r["image_id"]] += 1
+    for _tr, sid, _t in ack_without_row(stim_rows, events):
+        c[sid] += 1
+    return c
+
+
+def prior_exposure_index(sessions):
+    """{(subject, session): {stimulus_id: 本场之前该受试者已曝光次数}}。
+
+    按会话开始时间累计，所有会话都算（包括被跳过的 exclude / compare / pilot / norming——人确实看过了），
+    曝光 = session_exposures（含有 ack 无行的曝光）。后端的 attempt 只沿 resumed_from 链计算（2026-11-25 起
+    新会话也计入以前的曝光），这里多查一层「同一 ID 的独立会话」（约定 §2.3 subject_reuse）。
+    先后按 sort_ms（assign_sort_ms：created_ms；meta 读不出的会话按目录名的开始时刻估，不当成最早的一场）。
+    """
+    if any("sort_ms" not in s for s in sessions):
+        assign_sort_ms(sessions)
+    seen = defaultdict(Counter)
+    out = {}
+    for s in sorted(sessions, key=lambda s: (s["subject"].lower(), s["sort_ms"], s["session"])):
+        key_subj = s["subject"].lower()
+        out[(s["subject"], s["session"])] = dict(seen[key_subj])
+        seen[key_subj].update(session_exposures(s["dir"]))
+    return out
+
+
+def cond_hit(cond, v, a):
+    """自评是否落在条件目标区域。高 ≥ 6、低 ≤ 4；NEU：效价 4–6 且唤醒 ≤ 4（与 use_stimlib/conditions.hit 一致）。
+    条件未知或没有评分返回 None。"""
+    if cond not in CONDITION_KEYS or v is None or a is None:
+        return None
+    if cond == "NEU":
+        return 4 <= v <= 6 and a <= 4
+    v_ok = v >= 6 if cond[0] == "H" else v <= 4
+    a_ok = a >= 6 if cond[2] == "H" else a <= 4
+    return v_ok and a_ok
 
 
 # ── posed.csv ───────────────────────────────────────────────────────
@@ -749,3 +1130,186 @@ def reports_by_trial(rows):
         out[str(r.get("trial") or "")] = r
     out.pop("", None)
     return out
+
+
+# ── 会话完整性 / 备份 / 问卷 / 刺激特征（spec §H、§G、§F、§J；qc_sessions 与 prepare_trial_dataset 用）──
+LEFTOVER_SUFFIXES = (".pending.csv", ".tmp", ".merged.json")     # safe_io 的暂存 / 原子写中间文件 / 并回旁注
+
+
+def session_leftovers(sdir):
+    """会话目录里残留的 *.pending.csv / *.tmp / *.merged.json（有暂存行没并回，或写到一半进程死了）。"""
+    try:
+        names = os.listdir(sdir)
+    except OSError:
+        return []
+    return sorted(n for n in names if n.endswith(LEFTOVER_SUFFIXES))
+
+
+def file_digest(path):
+    """→ (sha256 hex, 字节数, 行数)。行数 = 换行符个数（末行没有换行也算一行）。"""
+    h = hashlib.sha256()
+    n_bytes = n_lines = 0
+    last = b""
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+            n_bytes += len(chunk)
+            n_lines += chunk.count(b"\n")
+            last = chunk[-1:]
+    if n_bytes and last != b"\n":
+        n_lines += 1
+    return h.hexdigest(), n_bytes, n_lines
+
+
+def manifest_check(sdir):
+    """manifest.json（后端 safe_io.write_manifest：{created_ms, files: {name: {sha256, bytes, rows}}}）逐个核对。
+
+    → {"has": 有没有 manifest, "error": 读不出的说明, "changed": [name], "missing": [name], "ok": [name]}。
+    sha256 或字节数对不上 = 文件在会话结束后被改过（Excel 另存、手工改行……）；rows 只作参考不判定
+    （sha256 一致时 rows 必然一致）。
+    """
+    p = os.path.join(sdir, "manifest.json")
+    out = {"has": os.path.exists(p), "error": "", "changed": [], "missing": [], "ok": []}
+    if not out["has"]:
+        return out
+    m, err = read_json(p)
+    files = m.get("files") if isinstance(m, dict) else None
+    if err or not isinstance(files, dict):
+        out["error"] = err or "manifest.json 没有 files"
+        return out
+    for name, want in sorted(files.items()):
+        fp = os.path.join(sdir, name)
+        if os.path.basename(name) != name or not os.path.isfile(fp):
+            out["missing"].append(name)
+            continue
+        try:
+            sha, n_bytes, _rows = file_digest(fp)
+        except OSError:
+            out["missing"].append(name)
+            continue
+        want = want if isinstance(want, dict) else {}
+        if (want.get("sha256") and str(want["sha256"]).lower() != sha) or \
+                (want.get("bytes") is not None and to_int(want.get("bytes")) != n_bytes):
+            out["changed"].append(name)
+        else:
+            out["ok"].append(name)
+    return out
+
+
+def backup_status(sdir):
+    """会话目录的 backup.json（spec §G：{"targets": {"<target>": {"ts_ms", "verified"}}}）
+    → {"has", "n_targets", "n_verified", "ts_ms"（最近一次）}。"""
+    d, err = read_json(os.path.join(sdir, "backup.json"))
+    t = d.get("targets") if isinstance(d.get("targets"), dict) else {}
+    ts = [to_int((v or {}).get("ts_ms"), 0) or 0 for v in t.values() if isinstance(v, dict)]
+    return {"has": bool(t), "n_targets": len(t),
+            "n_verified": sum(1 for v in t.values() if isinstance(v, dict) and v.get("verified") is True),
+            "ts_ms": max(ts) if ts else None, "error": err}
+
+
+def read_questionnaires(root, subject):
+    """<root>/<subject>/questionnaires.json（spec §F）→ (entries, summary)。
+
+    summary = {"<phase>:<instrument>": {complete, scores, ts_ms, session_id, version}}：每个 phase:instrument
+    取没被 superseded 的条目里最新的 complete 条目（没有 complete 的取最新的一条）。读不出时返回 ([], {})。
+    """
+    d, _err = read_json(os.path.join(root, subject, "questionnaires.json"))
+    entries = [e for e in (d.get("entries") or []) if isinstance(e, dict)]
+    best = {}
+    for e in entries:
+        if e.get("superseded"):
+            continue
+        key = f"{e.get('phase') or 'other'}:{e.get('instrument') or '?'}"
+        rank = (bool(e.get("complete")), to_int(e.get("ts_ms"), 0) or 0)
+        if key not in best or rank > best[key][0]:
+            best[key] = (rank, e)
+    summary = {k: {"complete": bool(e.get("complete")), "scores": e.get("scores") or {},
+                   "ts_ms": e.get("ts_ms"), "session_id": e.get("session_id") or "",
+                   "version": e.get("version") or ""} for k, (_r, e) in sorted(best.items())}
+    return entries, summary
+
+
+_lib_meta_cache = {}
+_release_cache = {}
+
+
+def _lib_meta(stim_dir, pair_id):
+    key = (stim_dir, pair_id)
+    if key not in _lib_meta_cache:
+        m = {}
+        if pair_id and re.fullmatch(r"[A-Za-z0-9_.\-]+", pair_id):
+            m, _e = read_json(os.path.join(stim_dir, "lib", pair_id, "meta.json"))
+        _lib_meta_cache[key] = m
+    return _lib_meta_cache[key]
+
+
+def release_manifest(stim_dir, release):
+    """Stimulus/releases/<release>/manifest.json（freeze_stimuli.py 写）→ {(stimulus_id, sha): 行}；读不出为 {}。"""
+    key = (stim_dir, release)
+    if key not in _release_cache:
+        rows = {}
+        if release and re.fullmatch(r"[A-Za-z0-9_.\-]+", release):
+            m, _e = read_json(os.path.join(stim_dir, "releases", release, "manifest.json"))
+            for r in m.get("stimuli") or []:
+                if isinstance(r, dict) and r.get("stimulus_id"):
+                    rows[(r["stimulus_id"], str(r.get("sha") or ""))] = r
+        _release_cache[key] = rows
+    return _release_cache[key]
+
+
+STIM_FEATURE_KEYS = ("luminance", "contrast", "colorfulness", "motion")
+
+
+def stimulus_features(stim_dir, stimulus_id, sha="", release=""):
+    """试次所呈现刺激的低层特征 {luminance, contrast, colorfulness, motion, src}。
+
+    先查冻结的刺激集（release manifest，按 (id, sha)）；再查刺激库 lib/<pair>/meta.json 的 features[line]，
+    且只在该对现在的 sha（sha.still / sha.video）与试次的 sha 一致时采用（重新生成过的刺激特征对不上）；
+    试次没有 sha（很旧的会话）时直接采用。都没有返回各项 None、src=""。
+    """
+    out = {k: None for k in STIM_FEATURE_KEYS}
+    out["src"] = ""
+    if release:
+        r = release_manifest(stim_dir, release).get((stimulus_id, sha or ""))
+        if r:
+            for k in STIM_FEATURE_KEYS:
+                out[k] = to_float(r.get(k))
+            out["src"] = "release"
+            return out
+    pid, _, line = (stimulus_id or "").partition(":")
+    if line not in ("image", "video"):
+        return out
+    m = _lib_meta(stim_dir, pid)
+    cur = str(((m.get("sha") or {}).get("still" if line == "image" else "video")) or "")
+    feats = ((m.get("features") or {}).get(line)) or {}
+    if feats and (not sha or sha == cur):
+        for k in STIM_FEATURE_KEYS:
+            out[k] = to_float(feats.get(k))
+        out["src"] = "lib"
+    return out
+
+
+def subtract_intervals(a, b, excluded):
+    """[a, b) 减去 excluded 区间后的子段列表（clean_spans 的单段版）。"""
+    return clean_spans([(a, b)], excluded)
+
+
+def max_gap_outside(ts, lo, hi, excluded):
+    """[lo, hi] 内 FEA 帧（ts 已排序）之间最长的空档（ms），去掉 excluded 区间（暂停 / 休息）后再量。
+
+    首帧之前（lo → 首帧）与末帧之后（末帧 → hi）也算空档。没有帧时整段算一个空档。→ (最长 ms, 起点 ms)。
+    """
+    if lo is None or hi is None or hi <= lo:
+        return 0.0, None
+    t = ts[(ts >= lo) & (ts <= hi)] if ts is not None and len(ts) else np.asarray([], dtype="int64")
+    pts = np.concatenate([[lo], t.astype("float64"), [hi]])
+    d = np.diff(pts)
+    best, at = 0.0, None
+    for k in np.where(d > 1000)[0]:                 # 只细看 > 1 s 的空档（快）
+        for x, y in subtract_intervals(pts[k], pts[k + 1], excluded):
+            if y - x > best:
+                best, at = float(y - x), float(x)
+    small = d[d <= 1000]
+    if len(small) and float(small.max()) > best:
+        best, at = float(small.max()), None
+    return best, at

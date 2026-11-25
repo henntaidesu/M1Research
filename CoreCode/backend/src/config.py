@@ -1,4 +1,5 @@
 """集中配置。支持通过环境变量覆盖关键项。"""
+import configparser
 import os
 from pathlib import Path
 
@@ -96,6 +97,48 @@ STIMLIB_DIR = IMAGE_DIR / "lib"
 STIMLIB_DIR.mkdir(parents=True, exist_ok=True)
 # 后端直连 ComfyUI（批量生成在后端跑，不依赖浏览器开着）
 COMFYUI_URL = os.getenv("COMFYUI_URL", "http://127.0.0.1:8188")
+
+# ── 运行时文件 / 日志（都不进 git，见 .gitignore）────────────────────────
+# runtime/local_token.txt：后端每次启动生成的本机令牌（X-Local-Token，给 tools/quest.ps1 用，见 use_web/auth.py）
+RUNTIME_DIR = Path(os.getenv("RUNTIME_DIR", str(BACKEND_DIR / "runtime")))
+LOCAL_TOKEN_PATH = RUNTIME_DIR / "local_token.txt"
+# logs/backend.log：后端日志（RotatingFileHandler 5 MB × 5，见 use_web/app.py）
+LOG_DIR = Path(os.getenv("LOG_DIR", str(BACKEND_DIR / "logs")))
+LOG_FILE_MAX_BYTES = 5 * 1024 * 1024
+LOG_FILE_BACKUPS = 5
+
+
+# ── 备份（use_stimlib/backup.py）──────────────────────────────────────
+# conf.ini [backup] targets = E:\M1Backup;\\NAS\share\M1   （分号分隔，可空 = 未配置）
+# 每个目标下建 M1Research/<与仓库相同的相对路径>。环境变量 BACKUP_TARGETS（同样分号分隔）优先（测试用）。
+# 这里直接读 conf.ini（settings_store 依赖本模块，不能反过来 import 它）；backup_targets() 每次实时重读。
+def _conf_ini_get(section: str, key: str, default: str = "") -> str:
+    cp = configparser.ConfigParser(interpolation=None)
+    try:
+        cp.read(ROOT / "conf.ini", encoding="utf-8")
+    except (OSError, configparser.Error, UnicodeDecodeError):
+        return default
+    return cp.get(section, key, fallback=default)
+
+
+def _split_targets(raw: str) -> list:
+    out = []
+    for part in str(raw or "").split(";"):
+        s = part.strip().strip('"').strip("'").strip()
+        if s:
+            out.append(Path(s))
+    return out
+
+
+def backup_targets() -> list:
+    """当前配置的备份目标（list[Path]，空 = 未配置）：环境变量 BACKUP_TARGETS 优先，否则 conf.ini [backup] targets。"""
+    env = os.getenv("BACKUP_TARGETS")
+    if env is not None:
+        return _split_targets(env)
+    return _split_targets(_conf_ini_get("backup", "targets", ""))
+
+
+BACKUP_TARGETS = backup_targets()
 
 # 每个训练运行保留的最近权重文件数
 KEEP_CHECKPOINTS = int(os.getenv("KEEP_CHECKPOINTS", "10"))

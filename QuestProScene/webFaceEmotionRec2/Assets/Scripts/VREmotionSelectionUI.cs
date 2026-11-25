@@ -869,8 +869,9 @@ public class VREmotionSelectionUI : MonoBehaviour
                 _cjkFont = Font.CreateDynamicFontFromOSFont(
                     new[]
                     {
-                        "Yu Gothic UI", "Yu Gothic", "Meiryo", "MS Gothic",
-                        "Noto Sans CJK JP", "Droid Sans Japanese",
+                        // 日本字形优先：头显上 /system/fonts/NotoSansCJK-Regular.ttc 的 face 0 就是 Noto Sans CJK JP
+                        "Noto Sans CJK JP", "Yu Gothic UI", "Yu Gothic", "Meiryo", "MS Gothic",
+                        "Droid Sans Japanese",
                         "Microsoft YaHei", "SimHei", "Noto Sans CJK SC",
                         "PingFang SC", "Droid Sans Fallback"
                     },

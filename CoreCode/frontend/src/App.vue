@@ -1,7 +1,7 @@
 <template>
   <div class="app-layout">
     <!-- ── 左侧一级导航（登录页不显示）── -->
-    <aside v-if="!isLogin" class="sidebar">
+    <aside v-if="!isBare" class="sidebar">
       <div class="brand">{{ currentLocale.pageTitle }}</div>
 
       <nav class="nav">
@@ -52,7 +52,7 @@
     </aside>
 
     <!-- ── 主体内容 ── -->
-    <main class="content" :class="{ bare: isLogin }">
+    <main class="content" :class="{ bare: isBare }">
       <RouterView />
     </main>
   </div>
@@ -70,6 +70,8 @@ const router = useRouter()
 
 const isJp = computed(() => route.path.startsWith('/jp'))
 const isLogin = computed(() => route.path.endsWith('/login'))
+// 登录页与演示页（meta.bare）不显示侧边栏、不加内边距
+const isBare = computed(() => isLogin.value || !!route.meta.bare)
 const prefix = computed(() => (isJp.value ? '/jp' : '/cn'))
 const currentLocale = computed(() => (isJp.value ? ja : zh))
 
@@ -81,6 +83,7 @@ const navItems = computed(() => [
   { to: `${prefix.value}/experiment`, label: currentLocale.value.nav.experiment },
   { to: `${prefix.value}/train`, label: currentLocale.value.nav.train },
   { to: `${prefix.value}/eval`, label: currentLocale.value.nav.evaluate },
+  { to: `${prefix.value}/present`, label: currentLocale.value.nav.present },
 ])
 
 // 图像生成一级项及其二级菜单
@@ -247,7 +250,7 @@ watchEffect(() => {
   padding: 24px;
 }
 
-/* 登录页自己居中排版，不要外层的内边距 */
+/* 登录页 / 演示页自己排版，不要外层的内边距 */
 .content.bare {
   padding: 0;
 }

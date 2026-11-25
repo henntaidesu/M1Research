@@ -5,55 +5,79 @@
     qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py
 
 输入：<root>/<subject>/<session>/{meta.json, review.json, fea.csv, events.csv, stimulus.csv, selfreport.csv, posed.csv}
+      <root>/<subject>/questionnaires.json（问卷，spec §F）；刺激特征读 --stimulus-dir（release manifest 或 lib/<pair>/meta.json）
 输出 <out>/：
   trials.npz   每行一个试次
       X (N, T, 70) f32  刺激呈现期 [onset, onset+T) 的 FEA，按 --rate-hz 重采样；T = --max-s × --rate-hz
                         （默认 45 s × 30 Hz = 1350，15 s 的试次只有前 450 帧有效）；超出试次长度或采集空洞处为 0
       mask (N, T) bool  该帧是否有真实观测（空洞 > --max-gap-s 不插值）
-      fix_mean (N, 70)  该试次注视期的均值（试次内基线校准）：取该试次自己的 [fixation 开始, 进入 stimulus 阶段)，
-                        events.csv 里找不到时退回刺激前 --fix-s 秒（D15）；fix_ok (N,) bool 标出是否算出来了
-      valence, arousal (N,) i64（1–9）；label7 (N,) i64（-1 = 未选）；intensity (N,) i64（0 = 未问）
+      fix_mean (N, 70)  该试次注视期的均值（试次内基线校准）：取该试次自己的 [fixation 开始, 进入 stimulus 阶段) 的
+                        最后 --fix-tail-s 秒（默认 3 s；0 = 整个注视期），events.csv 里找不到时退回刺激前 --fix-s 秒（D15）；
+                        fix_ok (N,) bool 标出是否算出来了
+      valence, arousal (N,) i64（1–9）；label7 (N,) i64（-1 = 未选）；intensity (N,) i64（0 = 未问，或 full 面板选了 neutral「特になし」时不问强度）
       subj, session, stimulus_id, condition (N,) str；trial, attempt (N,) i64；fea_cov (N,) f32
+                        condition = stimulus.csv 的 condition 列（spec A4），旧会话用 target_emotion 列（同义）
       kind, trial_class, rating_mode, onset_src, rating_src (N,) str   刺激类型 / 试次模板 / 快评或完整 SAM /
                         onset 来源 / 评分来源 headset|operator（旧会话没有这些列时为空串）
-      prior_exposures (N,) i64  该受试者在更早的会话里（含被跳过的会话）已看过该刺激几次——只用于核对，不参与过滤
+      line, purpose (N,) str  刺激线 image / video / catalog；会话用途 formal / pilot / norming
+      position (N,) i64  该试次在本场正式试次里的呈现序号（按 onset 排，只数真的呈现过的正式试次，从 1 起）
+      eyes_closed_frac, look_away_frac (N,) f32  刺激期闭眼帧比例（Eyes_Closed_L/R 均值 > 0.5）/ 视线离开全景
+                        正前方的帧比例（head_yaw + 双眼 gaze yaw 均值，折到 ±180° 后 |yaw| > 90°；没有头部列为 NaN）
+      prior_exposures (N,) i64  该受试者在更早的会话里（含被跳过的会话；有 ack 无行的曝光也算）已看过该刺激几次。
+                        默认 > 0 的试次不可用（spec §M），--allow-prior-exposure 时才会出现非 0
       stim_sha (N,) str  呈现的刺激文件版本（stimulus.csv 的 sha 列；旧会话按 meta.playlist 补，都没有为空串）。
                         同一 stimulus_id 有多个 sha = 重新生成过，按刺激统计 / 留一刺激时别混在一起（会打印警告）
-      rest_mean (N, 70) f32  最近的前一个静息段（同一会话里、onset 之前开始的 rest 阶段：开头的静息基线或休息后的
-                        after_break 静息）的均值；rest_src (N,) str = "nearest" / "pooled"（该会话没有可用的前一个
-                        静息段时退回该受试者全部静息段的均值，同 subjects.json）/ ""（都没有，rest_mean 为 0）。
-                        静息段都去掉了暂停与 App 失焦区间（capture_io.rest_spans）
+      rest_mean (N, 70) f32  最近的前一个静息段（同一会话里、onset 之前开始的 rest 阶段：开头的静息基线、休息后的
+                        after_break 静息或暂停后的 after_pause 静息）的均值；rest_src (N,) str = "nearest" / "pooled"
+                        （该会话没有可用的前一个静息段时退回该受试者全部静息段的均值，同 subjects.json）/ ""（都没有，
+                        rest_mean 为 0）。静息段都去掉了暂停与 App 失焦区间（capture_io.rest_spans）
       gaze (N, T, 5) f32  [gaze_l_yaw, gaze_l_pitch, gaze_r_yaw, gaze_r_pitch, gaze_conf]，与 X 同一网格，缺失为 NaN
       head (N, T, 3) f32  [head_yaw, head_pitch, head_roll]（度，−180..180）
                         gaze / head 只在至少一个会话的 fea.csv 有这些列时输出
+  trials.csv   与 trials.npz 同序、每个保留试次一行（spec §M）：subject, session, trial, stimulus_id, scene_id, condition,
+               line, lang, position, rating_ms, onset_src, sha, release, purpose, valence, arousal, label7, intensity,
+               eyes_closed_frac, look_away_frac, stim_luminance, stim_colorfulness, stim_motion
+               （stim_* 取冻结刺激集 manifest（meta.stimulus_release）里同 (id, sha) 的行，没有时取 lib/<pair>/meta.json
+               的 features[line]——只在该对现在的 sha 与试次的 sha 一致时；都没有为空）
+  participants.csv  每名受试者一行：subject, n_sessions, n_trials_kept, included, exclude_reason, withdrawn, 人口学协变量
+               （subject_info：age, gender, handedness, glasses, headset_fit, ipd_mm, native_lang, ja_proficiency,
+               vr_experience, eye_makeup, facial_hair）, consent 标志, cb_index, 问卷分数（questionnaires.json 每个
+               phase:instrument 的 scores → q_<phase>_<instrument>_<分量表>；旧会话 review.json 的 questionnaires →
+               review_<键>）。撤回同意的受试者只留 subject 与 withdrawn=1，不写任何协变量
   posed.npz    每行一段表演校准：X, mask, emotion (i64), rep (i64), subj, session（与 trials.npz 同为 --rate-hz 网格，
                补零到最长一段，mask 标出有效帧）。按 capture_io.posed_usable 不收、计入 meta.dropped 的段：
                  posed_short        短于 max(200 ms, posed_hold_s × 0.5)（被停止 / 跳过截断的 hold）
                  posed_interrupted  hold 期间暂停 / 自动暂停过（interrupted / paused_ms 列；旧数据按 events.csv 暂停区间）
                  posed_long         长于 posed_hold_s × 1.5 + 500 ms
                有效帧比例 < --min-valid 或类别名不认识的计入 posed_invalid
-  events.npz   事件锁定窗口（头显打点的 evt:<key>，如巨响时刻；NON_STIM_EVENTS 里的诊断打点不算刺激事件）：
+  events.npz   事件锁定窗口（头显打点的 evt:<key>，如巨响时刻；NON_STIM_EVENTS 里的诊断 / 控制打点不算刺激事件）：
       X (M, E, 70) f32  [事件 − --evt-pre-s, 事件 + --evt-post-s) 的 FEA；mask (M, E) bool
       subj, session, stimulus_id, key (M,) str；trial (M,) i64
   subjects.json 每名受试者静息期的 70 维均值 / 标准差（个人 z 分数用；静息段去掉暂停与 App 失焦区间）
   meta.json    含 build_id（本次运行的标识，三个 npz 里各存一份 0 维 build_id）与 files（本次实际写出的 npz）
-  每次运行先删掉 <out>/ 里旧的三个 npz 再写；某项为空就不生成该文件。没有受试者通过 --min-trials 时
+  每次运行先删掉 <out>/ 里旧的三个 npz 与 trials.csv 再写；某项为空就不生成该文件。没有受试者通过 --min-trials 时
   不生成 trials.npz 且返回 1（即使写出了表演段 / 事件窗口）。train_trial.py 读取时按 build_id / n_trials / subjects
   核对 trials.npz 与 meta.json 是同一次生成的。
 
-读取规则（约定 §4.2，见 capture_io.py）：
-  - 默认跳过 review.json exclude=true、meta.kind=compare、pilot 的会话（--include-pilot 保留 pilot）。
-  - 可用试次：quality == "ok" 且 attempt == 1 且已评分；旧数据（stimulus.csv 无 quality 或 exposed 列）
-    沿用旧规则：quality != "bad" 且 attempt == 1 且已评分。--keep-repeats 放行 attempt > 1。
+读取规则（约定 §4.2 + v3 规格 §M，见 capture_io.py）：
+  - 默认跳过：withdrawn（撤回同意）/ meta_unreadable / review.json exclude=true / meta.kind=compare / pilot / norming /
+    no_consent（2026-11-25 起的正式会话没有一般同意）的会话（--include-pilot / --include-norming 保留）。
+  - 可用试次：quality == "ok" 且 attempt == 1 且已评分，trial_class 不是 practice / closing，且该受试者更早的会话里
+    没看过该刺激；旧数据（stimulus.csv 无 quality 或 exposed 列）沿用旧规则：quality != "bad" 且 attempt == 1 且已评分。
+    --keep-repeats 放行 attempt > 1，--allow-prior-exposure 放行以前看过的。
     另外重算刺激期有效帧比例，< --min-valid 的丢弃（研究设计 §3.7）。
   - 没有 stimulus.csv 的会话（静息 / 表演阶段就停了）照样读静息段和 posed.csv（D6）。
-  - fea.csv 有 ft_src 列时丢弃 ft_src == 2（音频驱动）的行；与批量行重叠的 api_fea 兜底行丢弃（D17）。
-  - 排除受试者之前先打印每名受试者的可用试次表；有效试次 < --min-trials 的受试者整人丢弃。
+  - fea.csv 有 ft_src 列时丢弃 ft_src == 2（音频驱动）的行；与批量行重叠的 api_fea 兜底行丢弃（D17）；
+    新格式 fea.csv 列数与表头不符的行丢弃。
+  - 排除受试者之前先打印每名受试者的可用试次表；有效试次 < --min-trials 的受试者整人丢弃；
+    给了 --ssq-max 时，post SSQ 总分（questionnaires.json 的 post:ssq TS，没有时用 review.json 的 ssq_total）
+    超过它的受试者也整人丢弃（默认不剔除，只在表里报告）。
 
 用法：
     python DataSet/MyDataSet/prepare_trial_dataset.py --root DataSet/MyDataSet/Capture --out DataSet/MyDataSet/trial_dataset
 """
 import argparse
+import csv
 import json
 import os
 import sys
@@ -68,14 +92,27 @@ import capture_io as cio                                                      # 
 
 CLASS_NAMES = cio.CLASS_NAMES
 FEA_DIM = cio.FEA_DIM
-# 头显打点里不是刺激事件的诊断打点（片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误）；
+# 头显打点里不是刺激事件的诊断打点（片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误）
+# 与 v3 控制打点（指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause）；
 # 与 analyze_yield.py 同一集合（接口约定：头显诊断事件）
-NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error"}
+NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
+                   "instructions_done", "subject_pause"}
 OUT_NPZ = ("trials.npz", "posed.npz", "events.npz")   # 每次运行先删再写，本次为空的那项就不存在
+OUT_CSV = ("trials.csv",)                             # 同上（participants.csv 每次都写）
+TRIALS_CSV_COLS = ["subject", "session", "trial", "stimulus_id", "scene_id", "condition", "line", "lang", "position",
+                   "rating_ms", "onset_src", "sha", "release", "purpose", "valence", "arousal", "label7", "intensity",
+                   "eyes_closed_frac", "look_away_frac", "stim_luminance", "stim_colorfulness", "stim_motion"]
+SUBJECT_INFO_COLS = ["age", "gender", "handedness", "glasses", "headset_fit", "ipd_mm", "native_lang", "ja_proficiency",
+                     "vr_experience", "eye_makeup", "facial_hair"]
+CONSENT_COLS = ["general", "version", "date", "share_dataset", "secondary_use", "recontact"]
+REVIEW_Q_KEYS = ("ssq_total", "panas_pre_pos", "panas_pre_neg", "panas_post_pos", "panas_post_neg", "ipq")
+EYES_CLOSED_THR = 0.5
+LOOK_AWAY_DEG = 90.0
 
 # 旧接口（其他脚本可能 import）
 read_csv = cio.read_csv
 grid_window = cio.grid_window
+prior_exposure_index = cio.prior_exposure_index      # 移到 capture_io（qc_sessions / analyze_yield 共用）
 
 
 def load_fea(path):
@@ -92,20 +129,116 @@ def phase_spans(events, phase):
     return cio.phase_spans(events, phase)
 
 
-def prior_exposure_index(sessions):
-    """{(subject, session): {stimulus_id: 本场之前该受试者已曝光次数}}。
+def eyes_closed_frac(x, mk):
+    """刺激期有效帧里 Eyes_Closed_L/R 均值 > 0.5 的比例；没有有效帧为 NaN。"""
+    v = x[mk]
+    if not len(v):
+        return float("nan")
+    i, j = cio.EYES_CLOSED_IDX
+    return float(((v[:, i] + v[:, j]) / 2.0 > EYES_CLOSED_THR).mean())
 
-    按会话开始时间累计，所有会话都算（包括 exclude / compare / pilot——人确实看过了）。
-    后端的 attempt 只沿 resumed_from 链计算，这里多查一层「同一 ID 的独立会话」（约定 §2.3 subject_reuse）。
-    """
-    seen = defaultdict(Counter)
-    out = {}
-    for s in sessions:                       # list_sessions 已按 (subject, created_ms, session) 排序
-        out[(s["subject"], s["session"])] = dict(seen[s["subject"]])
-        for r in cio.read_csv(os.path.join(s["dir"], "stimulus.csv")):
-            if r.get("image_id") and cio.was_exposed(r):
-                seen[s["subject"]][r["image_id"]] += 1
-    return out
+
+def look_away_frac(head, gaze, n):
+    """前 n 帧里视线 yaw（head_yaw + 双眼 gaze yaw 均值；没有 gaze 时只用 head_yaw）折到 ±180° 后 |yaw| > 90° 的比例。
+    全景的正前方 = 头显追踪空间 yaw 0。没有头部列（head is None）或没有有效帧为 NaN。"""
+    if head is None or n <= 0:
+        return float("nan")
+    yaw = head[:n, 0].astype("float64")
+    if gaze is not None:
+        g = gaze[:n][:, [0, 2]].astype("float64")
+        cnt = np.isfinite(g).sum(axis=1)
+        yaw = yaw + np.where(cnt > 0, np.nansum(g, axis=1) / np.maximum(cnt, 1), 0.0)
+    ok = np.isfinite(yaw)
+    if not ok.any():
+        return float("nan")
+    w = (yaw[ok] + 180.0) % 360.0 - 180.0
+    return float((np.abs(w) > LOOK_AWAY_DEG).mean())
+
+
+def positions_of(stim_rows):
+    """本场正式试次的呈现序号：真的呈现过（was_exposed）的正式试次按 onset 排，从 1 起 → {(trial, id): 序号}。"""
+    rows = [r for r in stim_rows if cio.is_main_trial(r) and cio.was_exposed(r)]
+    rows.sort(key=lambda r: (cio.to_int(r.get("onset_ms"), 0) or 0, cio.to_int(r.get("trial"), 0) or 0))
+    return {(str(r.get("trial") or ""), r.get("image_id") or ""): i + 1 for i, r in enumerate(rows)}
+
+
+def _fmt(v, nd=4):
+    if v is None:
+        return ""
+    if isinstance(v, bool):
+        return int(v)
+    if isinstance(v, float):
+        return "" if not np.isfinite(v) else round(v, nd)
+    return v
+
+
+def post_ssq_ts(q_summary, sessions):
+    """post SSQ 总分：questionnaires.json 的 post:ssq scores.TS；没有时用最近一场 review.json 的 ssq_total。"""
+    ts = cio.to_float(((q_summary.get("post:ssq") or {}).get("scores") or {}).get("TS"))
+    if ts is not None:
+        return ts, "questionnaires"
+    for s in sorted(sessions, key=lambda s: s["created_ms"], reverse=True):
+        v = cio.to_float(((s["review"].get("questionnaires") or {}).get("ssq_total")))
+        if v is not None:
+            return v, "review"
+    return None, ""
+
+
+NO_COVARIATE_SKIPS = ("withdrawn", "no_consent", "meta_unreadable")   # 这些会话的协变量 / 问卷不写进 participants.csv
+
+
+def participant_row(subject, sess, q_summary, kept, included, why, withdrawn):
+    """participants.csv 的一行。撤回同意的受试者不写协变量；没有同意（no_consent）/ meta 读不出的会话不当协变量来源，
+    一场可用来源都没有时也不写协变量与问卷分数。"""
+    row = {"subject": subject, "withdrawn": int(bool(withdrawn))}
+    if withdrawn:
+        return row
+    read = [s for s in sess if not s["skip"]]
+    row.update(n_sessions=len(read), purposes=";".join(f"{k}:{v}" for k, v in sorted(
+        Counter(s["purpose"] for s in read).items())), n_trials_kept=kept, included=int(bool(included)),
+        exclude_reason=why)
+    sess = [s for s in sess if s["skip"] not in NO_COVARIATE_SKIPS]
+    if not sess:
+        return row
+    # 协变量：最近一场有 subject_info 的会话（优先正式会话）
+    src = sorted([s for s in sess if isinstance(s["meta"].get("subject_info"), dict) and s["meta"]["subject_info"]],
+                 key=lambda s: (s["purpose"] == "formal", s["created_ms"]))
+    si = src[-1]["meta"]["subject_info"] if src else {}
+    for k in SUBJECT_INFO_COLS:
+        row[k] = _fmt(si.get(k))
+    c = si.get("consent") if isinstance(si.get("consent"), dict) else {}
+    for k in CONSENT_COLS:
+        v = c.get(k)
+        if k == "general" and v is None and "consent_general" in si:
+            v = si.get("consent_general")
+        row[f"consent_{k}"] = _fmt(v)
+    cb = [s["meta"].get("cb_index") for s in sorted(sess, key=lambda s: s["created_ms"])
+          if s["meta"].get("cb_index") is not None]
+    row["cb_index"] = cb[-1] if cb else ""
+    for key, e in q_summary.items():
+        base = "q_" + key.replace(":", "_")
+        row[f"{base}_complete"] = int(bool(e.get("complete")))
+        for sk, sv in (e.get("scores") or {}).items():
+            row[f"{base}_{sk}"] = _fmt(cio.to_float(sv))
+    for k in REVIEW_Q_KEYS:                       # 旧会话：复核里手填的问卷总分（最近一场有值的）
+        for s in sorted(sess, key=lambda s: s["created_ms"], reverse=True):
+            v = cio.to_float((s["review"].get("questionnaires") or {}).get(k))
+            if v is not None:
+                row[f"review_{k}"] = _fmt(v)
+                break
+    return row
+
+
+def write_csv(path, rows, cols=None):
+    if cols is None:
+        cols = []
+        for r in rows:
+            cols += [k for k in r if k not in cols]
+    with open(path, "w", encoding="utf-8-sig", newline="") as f:
+        w = csv.DictWriter(f, fieldnames=cols, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow({k: r.get(k, "") for k in cols})
 
 
 def main():
@@ -113,16 +246,25 @@ def main():
     ap = argparse.ArgumentParser(description="实验会话 → 试次级训练样本（标签按 trial 绑定）")
     ap.add_argument("--root", default="DataSet/MyDataSet/Capture")
     ap.add_argument("--out", default="DataSet/MyDataSet/trial_dataset")
+    ap.add_argument("--stimulus-dir", default="DataSet/MyDataSet/Stimulus",
+                    help="刺激库目录（读 releases/<id>/manifest.json 与 lib/<pair>/meta.json 的低层特征；只读）")
     ap.add_argument("--rate-hz", type=float, default=30.0)
     ap.add_argument("--max-s", type=float, default=45.0, help="每个试次最多取刺激开始后多少秒")
     ap.add_argument("--fix-s", type=float, default=3.0,
                     help="试次基线：找不到该试次注视阶段时，退回取刺激前多少秒")
+    ap.add_argument("--fix-tail-s", type=float, default=3.0,
+                    help="试次基线只取注视阶段的最后多少秒（0 = 整个注视阶段）")
     ap.add_argument("--max-gap-s", type=float, default=0.5)
     ap.add_argument("--min-valid", type=float, default=0.8, help="刺激期有效帧比例下限")
     ap.add_argument("--min-trials", type=int, default=cio.MIN_TRIALS,
                     help=f"受试者有效试次下限（研究设计 §3.7；默认取 protocol.MIN_TRIALS = {cio.MIN_TRIALS}）")
     ap.add_argument("--keep-repeats", action="store_true", help="保留 attempt>1 的重看试次")
+    ap.add_argument("--allow-prior-exposure", action="store_true",
+                    help="保留该受试者以前的会话里看过的刺激的试次（默认丢弃：prior_exposure）")
     ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
+    ap.add_argument("--include-norming", action="store_true", help="保留 norming（常模评定）会话（默认跳过）")
+    ap.add_argument("--ssq-max", type=float, default=None,
+                    help="post SSQ 总分超过此值的受试者整人剔除（默认不剔除，只报告）")
     ap.add_argument("--min-conf", type=float, default=0.0,
                     help="丢弃 min(conf_lower, conf_upper) 低于该值的帧（默认 0 = 不过滤）")
     ap.add_argument("--evt-pre-s", type=float, default=1.0, help="事件锁定窗口：事件前多少秒")
@@ -134,39 +276,42 @@ def main():
     trials = {k: [] for k in ("X", "mask", "fix_mean", "fix_ok", "valence", "arousal", "label7", "intensity", "subj",
                               "session", "stimulus_id", "condition", "trial", "attempt", "fea_cov",
                               "kind", "trial_class", "rating_mode", "onset_src", "rating_src", "prior_exposures",
-                              "stim_sha", "rest_mean", "rest_src", "gaze", "head")}
+                              "stim_sha", "rest_mean", "rest_src", "line", "purpose", "position",
+                              "eyes_closed_frac", "look_away_frac", "gaze", "head")}
+    trial_rows = []                                   # trials.csv（与 trials 同序）
     posed = {k: [] for k in ("X", "mask", "emotion", "rep", "subj", "session")}
     evts = {k: [] for k in ("X", "mask", "subj", "session", "stimulus_id", "key", "trial")}
     E = int(round((args.evt_pre_s + args.evt_post_s) * args.rate_hz))
     subj_stats = {}
     dropped = Counter()
-    per_subj = defaultdict(lambda: Counter())         # 每名受试者：sessions / trials / rated / usable / kept
+    per_subj = defaultdict(lambda: Counter())         # 每名受试者：sessions / trials / rated / usable / kept / nonmain
     fea_stats = Counter()
     any_gaze = any_head = False
-    legacy_sessions, fix_src = [], Counter()
+    legacy_sessions, fix_src, feat_src = [], Counter(), Counter()
     sha_rows = []                                     # (stimulus_id, sha, "subject/session")：同一 id 多版本的警告
 
     if not os.path.isdir(args.root):
         print(f"[错误] 找不到采集根目录：{args.root}")
         raise SystemExit(2)
-    sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot)
+    sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot, include_norming=args.include_norming)
     skipped = cio.report_skipped(sessions)
     for w in cio.subject_id_warnings(sessions):
         print(f"[警告] {w}")
-    prior = prior_exposure_index(sessions)
+    prior = cio.prior_exposure_index(sessions)        # 含被跳过的会话（人确实看过了）
 
     for s in sessions:
         if s["skip"]:
             continue
         sdir, subject, session = s["dir"], s["subject"], s["session"]
+        meta = s["meta"]
         for w in s["errors"] + cio.contract_warnings(s):
             print(f"[警告] {subject}/{session}：{w}")
         fd = cio.load_fea(os.path.join(sdir, "fea.csv"), min_conf=args.min_conf)
         if fd is None:
             print(f"[跳过] {subject}/{session}：没有可用的 fea.csv")
             continue
-        for k in ("n_raw", "n_audio", "n_api_dup", "n_low_conf", "n_bad_row"):
-            fea_stats[k] += fd.stats[k]
+        for k in ("n_raw", "n_audio", "n_api_dup", "n_low_conf", "n_bad_row", "n_bad_len"):
+            fea_stats[k] += fd.stats.get(k, 0)
         ts, feats = fd.ts, fd.feats
         has_gaze, has_head = fd.has(*cio.GAZE_COLS), fd.has(*cio.HEAD_COLS)
         any_gaze |= has_gaze
@@ -194,16 +339,28 @@ def main():
                 legacy_sessions.append(f"{subject}/{session}")
             reports = cio.reports_by_trial(cio.read_csv(os.path.join(sdir, "selfreport.csv")))
             seen_before = prior.get((subject, session), {})
-            pl_sha = cio.playlist_sha_by_trial(s["meta"])
+            pl_sha = cio.playlist_sha_by_trial(meta)
+            pos = positions_of(stim)
+            lang = str(meta.get("lang") or "")
+            release = str(meta.get("stimulus_release") or "")
             for r in stim:
                 sha = cio.stim_sha(r, pl_sha)
                 trial_key = str(r.get("trial") or "")
+                sid = r.get("image_id") or ""
                 rep = reports.get(trial_key)
+                if not cio.is_main_trial(r):              # practice / closing：不进数据集，只计数
+                    per_subj[subject]["nonmain"] += 1
+                    dropped[cio.trial_class_of(r)] += 1
+                    continue
                 per_subj[subject]["trials"] += 1
                 per_subj[subject]["rated"] += int(rep is not None)
-                ok, why = cio.trial_usable(r, rep is not None, new_fmt, args.keep_repeats)
+                n_prior = int(seen_before.get(sid, 0))
+                ok, why = cio.trial_usable(r, rep is not None, new_fmt, args.keep_repeats,
+                                           prior=n_prior, allow_prior=args.allow_prior_exposure)
                 if not ok:
                     dropped[why] += 1
+                    if why == "prior_exposure":
+                        per_subj[subject]["prior"] += 1
                     continue
                 per_subj[subject]["usable"] += 1
                 on, off = cio.to_int(r.get("onset_ms")), cio.to_int(r.get("offset_ms"))
@@ -218,21 +375,28 @@ def main():
                     dropped["invalid"] += 1
                     continue
                 per_subj[subject]["kept"] += 1
-                a, b, src = cio.baseline_window(prows, trial_key, on, args.fix_s)
+                a, b, src = cio.baseline_window(prows, trial_key, on, args.fix_s, tail_s=args.fix_tail_s)
                 fix_src[src] += 1
                 fm = cio.mean_between(ts, feats, a, b)
+                gz = cio.grid_extra(fd, cio.GAZE_COLS, on, T, args.rate_hz, gap_ms, mk) if has_gaze else None
+                hd = (cio.grid_extra(fd, cio.HEAD_COLS, on, T, args.rate_hz, gap_ms, mk, angular=True)
+                      if has_head else None)
+                ecf, laf = eyes_closed_frac(x, mk), look_away_frac(hd, gz, n)
+                cond = cio.row_condition(r)
+                line = r.get("line") or (sid.rpartition(":")[2] if ":" in sid else "")
+                label7 = rep.get("label7") if rep.get("label7") in CLASS_NAMES else ""
                 trials["X"].append(x)
                 trials["mask"].append(mk)
                 trials["fix_mean"].append(fm if fm is not None else np.zeros(FEA_DIM, dtype="float32"))
                 trials["fix_ok"].append(fm is not None)
                 trials["valence"].append(cio.to_int(rep.get("valence"), 0))
                 trials["arousal"].append(cio.to_int(rep.get("arousal"), 0))
-                trials["label7"].append(CLASS_NAMES.index(rep["label7"]) if rep.get("label7") in CLASS_NAMES else -1)
+                trials["label7"].append(CLASS_NAMES.index(label7) if label7 else -1)
                 trials["intensity"].append(cio.to_int(rep.get("intensity"), 0) or 0)
                 trials["subj"].append(subject)
                 trials["session"].append(session)
-                trials["stimulus_id"].append(r.get("image_id") or "")
-                trials["condition"].append(r.get("target_emotion", ""))
+                trials["stimulus_id"].append(sid)
+                trials["condition"].append(cond)
                 trials["trial"].append(cio.to_int(trial_key, 0))
                 trials["attempt"].append(cio.to_int(r.get("attempt"), 1) or 1)
                 trials["fea_cov"].append(cio.to_float(r.get("fea_cov"), float("nan")))
@@ -241,16 +405,31 @@ def main():
                 trials["rating_mode"].append(rep.get("rating_mode") or "")
                 trials["onset_src"].append(r.get("onset_src") or "")
                 trials["rating_src"].append(rep.get("rating_src") or "")
-                trials["prior_exposures"].append(int(seen_before.get(r.get("image_id") or "", 0)))
+                trials["prior_exposures"].append(n_prior)
                 trials["stim_sha"].append(sha)
-                sha_rows.append((r.get("image_id") or "", sha, f"{subject}/{session}"))
+                trials["line"].append(line)
+                trials["purpose"].append(s["purpose"])
+                trials["position"].append(int(pos.get((trial_key, sid), 0)))
+                trials["eyes_closed_frac"].append(ecf)
+                trials["look_away_frac"].append(laf)
+                sha_rows.append((sid, sha, f"{subject}/{session}"))
                 k = int(np.searchsorted(rest_starts, on, side="right")) - 1
                 trials["rest_mean"].append(rest_phases[k][1].astype("float32") if k >= 0 else None)
                 trials["rest_src"].append("nearest" if k >= 0 else "")
-                trials["gaze"].append(cio.grid_extra(fd, cio.GAZE_COLS, on, T, args.rate_hz, gap_ms, mk)
-                                      if has_gaze else None)
-                trials["head"].append(cio.grid_extra(fd, cio.HEAD_COLS, on, T, args.rate_hz, gap_ms, mk, angular=True)
-                                      if has_head else None)
+                trials["gaze"].append(gz)
+                trials["head"].append(hd)
+                sf = cio.stimulus_features(args.stimulus_dir, sid, sha, release)
+                feat_src[sf["src"] or "none"] += 1
+                trial_rows.append({
+                    "subject": subject, "session": session, "trial": cio.to_int(trial_key, 0), "stimulus_id": sid,
+                    "scene_id": r.get("scene_id") or "", "condition": cond, "line": line, "lang": lang,
+                    "position": int(pos.get((trial_key, sid), 0)) or "", "rating_ms": _fmt(cio.to_int(rep.get("rating_ms"))),
+                    "onset_src": r.get("onset_src") or "", "sha": sha, "release": release, "purpose": s["purpose"],
+                    "valence": _fmt(cio.to_int(rep.get("valence"))), "arousal": _fmt(cio.to_int(rep.get("arousal"))),
+                    "label7": label7, "intensity": _fmt(cio.to_int(rep.get("intensity"))),
+                    "eyes_closed_frac": _fmt(ecf), "look_away_frac": _fmt(laf),
+                    "stim_luminance": _fmt(sf["luminance"]), "stim_colorfulness": _fmt(sf["colorfulness"]),
+                    "stim_motion": _fmt(sf["motion"], 6)})
 
         # 事件锁定窗口
         for e in events:
@@ -274,7 +453,7 @@ def main():
 
         # 表演段：没有 stimulus.csv 的会话也读（D6）；按 capture_io.posed_usable 丢弃被截断（posed_short）、
         # 被暂停打断（posed_interrupted）、异常长（posed_long）的段
-        for p, ok, why in cio.posed_rows(sdir, s["meta"], events):
+        for p, ok, why in cio.posed_rows(sdir, meta, events):
             if not ok:
                 dropped[why] += 1
                 continue
@@ -291,25 +470,46 @@ def main():
             posed["subj"].append(subject)
             posed["session"].append(session)
 
+    # 问卷与 SSQ（每名受试者）
+    by_subj_sessions = defaultdict(list)
+    for s in sessions:
+        by_subj_sessions[s["subject"]].append(s)
+    q_sum, ssq = {}, {}
+    for sj, ss in by_subj_sessions.items():
+        _entries, q_sum[sj] = cio.read_questionnaires(args.root, sj)
+        ssq[sj] = post_ssq_ts(q_sum[sj], [s for s in ss if not s["skip"]])
+
     # 每名受试者的可用试次（排除之前先打印，D4）
     print(f"\n受试者可用试次（规则：{cio.USABLE_RULE}；kept = 可用且刺激期有效帧 ≥ {args.min_valid:.0%}）")
-    print(f"| subject | sessions | trials | rated | usable | kept | ≥ {args.min_trials}? | posed | rest |")
-    print("|---|---|---|---|---|---|---|---|---|")
+    print(f"| subject | sessions | trials | rated | usable | kept | ≥ {args.min_trials}? | prior | practice/closing "
+          f"| posed | rest | post SSQ |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     n_posed = Counter(posed["subj"])
     all_subj = sorted(set(per_subj) | set(n_posed))
     for sj in all_subj:
         c = per_subj[sj]
+        sv, ssrc = ssq.get(sj, (None, ""))
         print(f"| {sj} | {c['sessions']} | {c['trials']} | {c['rated']} | {c['usable']} | {c['kept']} | "
-              f"{'是' if c['kept'] >= args.min_trials else '**否**'} | {n_posed.get(sj, 0)} | "
-              f"{'有' if sj in subj_stats else '无'} |")
+              f"{'是' if c['kept'] >= args.min_trials else '**否**'} | {c['prior']} | {c['nonmain']} | "
+              f"{n_posed.get(sj, 0)} | {'有' if sj in subj_stats else '无'} | "
+              f"{'–' if sv is None else f'{sv:g}（{ssrc}）'} |")
 
-    keep_subj = {sj for sj in all_subj if per_subj[sj]["kept"] >= args.min_trials}
+    exclude_why = {}
+    for sj in all_subj:
+        if per_subj[sj]["kept"] < args.min_trials:
+            exclude_why[sj] = f"min_trials（kept {per_subj[sj]['kept']} < {args.min_trials}）"
+        sv = ssq.get(sj, (None, ""))[0]
+        if args.ssq_max is not None and sv is not None and sv > args.ssq_max:
+            exclude_why[sj] = (exclude_why.get(sj, "") + "；" if sj in exclude_why else "") + \
+                f"ssq_max（post SSQ {sv:g} > {args.ssq_max:g}）"
+    ssq_excluded = sorted(sj for sj, w in exclude_why.items() if "ssq_max" in w)
+    keep_subj = {sj for sj in all_subj if sj not in exclude_why}
     excluded = sorted({sj for sj in per_subj if per_subj[sj]["trials"]} - keep_subj)
     sel = [i for i, sj in enumerate(trials["subj"]) if sj in keep_subj]
 
     os.makedirs(args.out, exist_ok=True)
-    # 先删掉上一次留下的 npz：本次某项为空时不写该文件，旧文件若还在，train_trial 会读到与 meta.json 不符的旧数据
-    for fn in OUT_NPZ:
+    # 先删掉上一次留下的 npz / csv：本次某项为空时不写该文件，旧文件若还在，train_trial 会读到与 meta.json 不符的旧数据
+    for fn in OUT_NPZ + OUT_CSV:
         p = os.path.join(args.out, fn)
         if os.path.exists(p):
             os.remove(p)
@@ -328,14 +528,16 @@ def main():
     if sel:
         # 显式 dtype：Windows 上 numpy<2 的 np.asarray(int 列表) 默认是 int32，与文档的 i64 不符
         dtypes = {k: "int64" for k in ("valence", "arousal", "label7", "intensity", "trial", "attempt",
-                                       "prior_exposures")}
-        dtypes.update(fea_cov="float32", fix_mean="float32", rest_mean="float32", X="float32", mask=bool, fix_ok=bool)
+                                       "prior_exposures", "position")}
+        dtypes.update(fea_cov="float32", fix_mean="float32", rest_mean="float32", X="float32", mask=bool, fix_ok=bool,
+                      eyes_closed_frac="float32", look_away_frac="float32")
         out = {k: np.asarray(trials[k], dtype=dtypes.get(k))[sel] for k in out_keys}
         for k, names, flag in (("gaze", cio.GAZE_COLS, any_gaze), ("head", cio.HEAD_COLS, any_head)):
             if flag:
                 blank = np.full((T, len(names)), np.nan, dtype="float32")
                 out[k] = np.stack([trials[k][i] if trials[k][i] is not None else blank for i in sel])
         np.savez_compressed(os.path.join(args.out, "trials.npz"), build_id=np.asarray(build_id), **out)
+        write_csv(os.path.join(args.out, "trials.csv"), [trial_rows[i] for i in sel], TRIALS_CSV_COLS)
     if posed["X"]:
         # 表演段长短不一 → 补零到最长，mask 标出有效帧
         L = max(len(x) for x in posed["X"])
@@ -357,41 +559,76 @@ def main():
                   "n_frames": int(sum(len(x) for x in v))} for sj, v in subj_stats.items()}
     with open(os.path.join(args.out, "subjects.json"), "w", encoding="utf-8") as f:
         json.dump(stats, f)
+
+    # participants.csv：读到数据的受试者 + 被跳过的受试者（撤回同意的只留 ID 与 withdrawn=1）
+    withdrawn = {k: v for k, v in cio.load_withdrawn(args.root).items() if k != "_error"}
+    w_subj = {s["subject"] for s in sessions if s["skip"] == "withdrawn"}
+    kept_n = Counter(trials["subj"][i] for i in sel)
+    prow = []
+    names = sorted(set(by_subj_sessions) | {e.get("subject_id") or k for k, e in withdrawn.items()}, key=str.lower)
+    for sj in names:
+        wd = sj in w_subj or sj.lower() in withdrawn
+        ss = by_subj_sessions.get(sj, [])
+        why = exclude_why.get(sj, "")
+        if not wd and not any(not s["skip"] for s in ss):
+            why = "skipped:" + ",".join(sorted({s["skip"] for s in ss}))
+        prow.append(participant_row(sj, ss, q_sum.get(sj, {}), kept_n.get(sj, 0), sj in keep_subj and kept_n.get(sj, 0),
+                                    why, wd))
+    lead = ["subject", "n_sessions", "purposes", "n_trials_kept", "included", "exclude_reason", "withdrawn"]
+    cols = lead + [f for f in SUBJECT_INFO_COLS] + [f"consent_{k}" for k in CONSENT_COLS] + ["cb_index"]
+    cols += sorted({k for r in prow for k in r if k.startswith("q_")}) + \
+        sorted({k for r in prow for k in r if k.startswith("review_")})
+    write_csv(os.path.join(args.out, "participants.csv"), prow, cols)
+
     n_prior = int(sum(1 for i in sel if trials["prior_exposures"][i] > 0))
     files = [fn for fn, have in zip(OUT_NPZ, (sel, posed["X"], evts["X"])) if have]
-    meta = {"build_id": build_id, "files": files, "classes": CLASS_NAMES, "rate_hz": args.rate_hz, "max_s": args.max_s, "seq_len": T,
-            "fix_s": args.fix_s, "fix_window": "该试次 [fixation 开始, 进入 stimulus 阶段)；找不到退回 [onset − fix_s, onset)",
+    meta = {"build_id": build_id, "files": files, "csv_files": (["trials.csv"] if sel else []) + ["participants.csv"],
+            "classes": CLASS_NAMES, "rate_hz": args.rate_hz, "max_s": args.max_s, "seq_len": T,
+            "fix_s": args.fix_s, "fix_tail_s": args.fix_tail_s,
+            "fix_window": "该试次 [fixation 开始, 进入 stimulus 阶段) 的最后 fix_tail_s 秒（0 = 整段）；"
+                          "找不到退回 [onset − fix_s, onset)",
             "fix_window_src": dict(fix_src), "max_gap_s": args.max_gap_s, "min_valid": args.min_valid,
             "min_trials": args.min_trials, "keep_repeats": args.keep_repeats, "include_pilot": args.include_pilot,
+            "include_norming": args.include_norming, "allow_prior_exposure": args.allow_prior_exposure,
+            "ssq_max": args.ssq_max, "ssq_excluded": ssq_excluded,
             "min_conf": args.min_conf, "usable_rule": cio.USABLE_RULE,
             "evt_pre_s": args.evt_pre_s, "evt_post_s": args.evt_post_s, "n_events": len(evts["X"]),
-            "n_trials": len(sel), "n_posed": len(posed["X"]), "subjects": sorted(keep_subj),
-            "excluded_subjects": excluded, "dropped": dict(dropped), "skipped_sessions": skipped,
+            "n_trials": len(sel), "n_posed": len(posed["X"]), "subjects": sorted(keep_subj & set(trials["subj"])),
+            "excluded_subjects": excluded, "exclude_reasons": {sj: exclude_why[sj] for sj in excluded if sj in exclude_why},
+            "dropped": dict(dropped), "skipped_sessions": skipped,
             "legacy_sessions": legacy_sessions, "fea_rows": dict(fea_stats),
             "per_subject": {sj: dict(per_subj[sj]) for sj in all_subj},
             "gaze_cols": cio.GAZE_COLS if any_gaze else [], "head_cols": cio.HEAD_COLS if any_head else [],
             "n_prior_exposed": n_prior,
             "rest_src": dict(Counter(trials["rest_src"][i] or "none" for i in sel)),
+            "stim_feature_src": dict(feat_src), "stimulus_dir": args.stimulus_dir,
             "stim_sha": {sid: sorted({trials["stim_sha"][i] for i in sel if trials["stimulus_id"][i] == sid})
                          for sid in sorted({trials["stimulus_id"][i] for i in sel})},
             "stim_sha_warnings": sha_warns,
+            "eyes_closed_thr": EYES_CLOSED_THR, "look_away_deg": LOOK_AWAY_DEG,
             "non_stim_events": sorted(NON_STIM_EVENTS)}
     with open(os.path.join(args.out, "meta.json"), "w", encoding="utf-8") as f:
         json.dump(meta, f, ensure_ascii=False, indent=1)
 
-    print(f"\n[完成] {len(sel)} 个试次（{len(keep_subj)} 名受试者），{len(posed['X'])} 段表演，"
+    print(f"\n[完成] {len(sel)} 个试次（{len(meta['subjects'])} 名受试者），{len(posed['X'])} 段表演，"
           f"{len(evts['X'])} 个事件窗口 → {args.out}")
     print(f"  丢弃：{dict(dropped)}")
     posed_drop = {k: v for k, v in dropped.items() if k.startswith("posed_")}
     if posed_drop:
         print("  表演段丢弃（capture_io.posed_usable）：" + "，".join(f"{k}={v}" for k, v in sorted(posed_drop.items())))
     print(f"  fea 行：原始 {fea_stats['n_raw']}，ft_src=2 丢弃 {fea_stats['n_audio']}，"
-          f"api_fea 重叠丢弃 {fea_stats['n_api_dup']}，低置信丢弃 {fea_stats['n_low_conf']}")
-    print(f"  试次基线窗：{dict(fix_src)}（phase = 该试次注视阶段，fixed = 退回 onset 前 {args.fix_s:g} s）")
+          f"api_fea 重叠丢弃 {fea_stats['n_api_dup']}，低置信丢弃 {fea_stats['n_low_conf']}，"
+          f"列数不符丢弃 {fea_stats['n_bad_len']}")
+    print(f"  试次基线窗：{dict(fix_src)}（phase = 该试次注视阶段的最后 {args.fix_tail_s:g} s，"
+          f"fixed = 退回 onset 前 {args.fix_s:g} s）")
+    print(f"  刺激特征来源：{dict(feat_src)}（release = 冻结刺激集 manifest，lib = 刺激库 meta 且 sha 一致，none = 没有）")
     if legacy_sessions:
         print(f"  旧格式会话（无 quality/exposed 列，沿用旧规则）：{legacy_sessions}")
     if excluded:
-        print(f"  有效试次 < {args.min_trials} 被剔除的受试者：{excluded}")
+        print("  被剔除的受试者：" + "；".join(f"{sj}（{exclude_why.get(sj, '')}）" for sj in excluded))
+    if dropped.get("prior_exposure"):
+        print(f"  [提示] {dropped['prior_exposure']} 个试次的刺激在该受试者更早的会话里看过，已丢弃"
+              "（--allow-prior-exposure 保留）")
     if n_prior:
         print(f"  [警告] {n_prior} 个试次的刺激在该受试者更早的会话里已经看过（prior_exposures > 0，attempt 仍为 1）")
     if sel:
@@ -400,6 +637,7 @@ def main():
               + f", 未选={int((lab < 0).sum())}")
         if any_gaze or any_head:
             print(f"  另存 gaze {cio.GAZE_COLS if any_gaze else '—'} / head {cio.HEAD_COLS if any_head else '—'}")
+        print(f"  另存 trials.csv（{len(sel)} 行）与 participants.csv（{len(prow)} 名受试者）")
         print(f"下一步：python CoreCode/backend/train_trial.py {args.out} --task label7 --loso")
     else:
         # 没有受试者通过试次过滤：trials.npz 不生成（旧的已删），正式链路到此为止——即使写出了表演段 / 事件窗口也返回非 0

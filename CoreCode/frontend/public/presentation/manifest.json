@@ -1,0 +1,203 @@
+{
+ "scenes": [
+  {
+   "id": "S01",
+   "condition": "HVLA",
+   "name_zh": "黄昏海滩",
+   "pano": "pano/S01.jpg",
+   "video": {
+    "file": "video/S01.mp4",
+    "seconds": 6.0,
+    "period_s": 3.0
+   }
+  },
+  {
+   "id": "S02",
+   "condition": "HVHA",
+   "name_zh": "夜晚港口烟花大会",
+   "pano": "pano/S02.jpg",
+   "video": {
+    "file": "video/S02.mp4",
+    "seconds": 7.08,
+    "period_s": 3.542
+   }
+  },
+  {
+   "id": "S03",
+   "condition": "NEU",
+   "name_zh": "普通办公室",
+   "pano": "pano/S03.jpg",
+   "video": {
+    "file": "video/S03.mp4",
+    "seconds": 6.0,
+    "period_s": 3.0
+   }
+  },
+  {
+   "id": "S04",
+   "condition": "LVLA",
+   "name_zh": "雨中墓园",
+   "pano": "pano/S04.jpg",
+   "video": {
+    "file": "video/S04.mp4",
+    "seconds": 6.0,
+    "period_s": 3.0
+   }
+  },
+  {
+   "id": "S05",
+   "condition": "LVHA",
+   "name_zh": "雷暴海面",
+   "pano": "pano/S05.jpg",
+   "video": {
+    "file": "video/S05.mp4",
+    "seconds": 6.0,
+    "period_s": 3.0
+   }
+  },
+  {
+   "id": "S06",
+   "condition": "HVLA",
+   "name_zh": "日式庭园锦鲤池",
+   "pano": "pano/S06.jpg",
+   "video": null
+  },
+  {
+   "id": "S07",
+   "condition": "HVHA",
+   "name_zh": "山顶日出云海",
+   "pano": "pano/S07.jpg",
+   "video": null
+  },
+  {
+   "id": "S08",
+   "condition": "NEU",
+   "name_zh": "图书馆阅览室",
+   "pano": "pano/S08.jpg",
+   "video": null
+  },
+  {
+   "id": "S09",
+   "condition": "LVLA",
+   "name_zh": "废弃的游乐场",
+   "pano": "pano/S09.jpg",
+   "video": null
+  },
+  {
+   "id": "S10",
+   "condition": "LVHA",
+   "name_zh": "废弃医院走廊",
+   "pano": "pano/S10.jpg",
+   "video": null
+  },
+  {
+   "id": "S11",
+   "condition": "HVHA",
+   "name_zh": "极光下的雪原",
+   "pano": "pano/S11.jpg",
+   "video": {
+    "file": "video/S11.mp4",
+    "seconds": 6.0,
+    "period_s": 3.0
+   }
+  },
+  {
+   "id": "S12",
+   "condition": "HVHA",
+   "name_zh": "海豚跃出的海面",
+   "pano": "pano/S12.jpg",
+   "video": null
+  },
+  {
+   "id": "S13",
+   "condition": "HVLA",
+   "name_zh": "春日草甸",
+   "pano": "pano/S13.jpg",
+   "video": null
+  },
+  {
+   "id": "S14",
+   "condition": "HVLA",
+   "name_zh": "雪后木屋",
+   "pano": "pano/S14.jpg",
+   "video": null
+  },
+  {
+   "id": "S15",
+   "condition": "LVHA",
+   "name_zh": "森林大火",
+   "pano": "pano/S15.jpg",
+   "video": null
+  },
+  {
+   "id": "S16",
+   "condition": "LVHA",
+   "name_zh": "龙卷风逼近",
+   "pano": "pano/S16.jpg",
+   "video": null
+  },
+  {
+   "id": "S17",
+   "condition": "LVLA",
+   "name_zh": "空荡的病房",
+   "pano": "pano/S17.jpg",
+   "video": null
+  },
+  {
+   "id": "S18",
+   "condition": "LVLA",
+   "name_zh": "冬日荒原",
+   "pano": "pano/S18.jpg",
+   "video": null
+  },
+  {
+   "id": "S19",
+   "condition": "NEU",
+   "name_zh": "白天停车场",
+   "pano": "pano/S19.jpg",
+   "video": null
+  },
+  {
+   "id": "S20",
+   "condition": "NEU",
+   "name_zh": "住宅区街道",
+   "pano": "pano/S20.jpg",
+   "video": null
+  },
+  {
+   "id": "S21",
+   "condition": "NEU",
+   "name_zh": "郊外车站站台（练习用）",
+   "pano": "pano/S21.jpg",
+   "video": null
+  },
+  {
+   "id": "S22",
+   "condition": "HVLA",
+   "name_zh": "清晨高山湖（结尾情绪恢复用）",
+   "pano": "pano/S22.jpg",
+   "video": null
+  }
+ ],
+ "candidates": {
+  "scene": "S01",
+  "items": [
+   {
+    "file": "cand/S01_0.jpg",
+    "selected": false
+   },
+   {
+    "file": "cand/S01_1.jpg",
+    "selected": false
+   },
+   {
+    "file": "cand/S01_2.jpg",
+    "selected": true
+   },
+   {
+    "file": "cand/S01_3.jpg",
+    "selected": false
+   }
+  ]
+ }
+}

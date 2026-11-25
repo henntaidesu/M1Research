@@ -13,6 +13,16 @@
 //   - bundleVersionCode = 当前 Unix 时间（分钟），bundleVersion = 0.2.<yyyyMMddHHmm>（运行时 Application.version，
 //     头显在 playback/status 的 app_version 里回报）；
 //   - 输出 <仓库根>/QuestProScene/Builds/m1collect.apk。
+//   - 规格 v3 §K6（2026-11-25）：打包前写 Assets/Resources/build_info.json
+//       {"git_rev": "<git rev-parse --short HEAD>", "dirty": <Unity 工程（Assets / Packages / ProjectSettings）
+//        有未提交改动>, "built_ms": <UTC 毫秒>, "version": "<bundleVersion>"}
+//     头显在 playback/status 的 build_rev 里回报（git_rev，dirty 时加 -dirty）。dirty 不算 DevAgentSettings.asset
+//     （Meta 编辑器反复改写、打包时被 M1DevAgentScrub 清空，不影响 APK）和 build_info.json 自己。
+//     打包结束（成功或失败）后删掉该文件：它只属于这一个 APK，不留在工作区里（否则 git status 永远不干净）。
+//     git 不可用时 git_rev 为空串（头显报 build_rev ""），照常打包。
+//   - 规格 v3 §P2（2026-11-25）：局域网自动发现要 ACCESS_WIFI_STATE + CHANGE_WIFI_MULTICAST_STATE（WifiManager.MulticastLock）。
+//     它们写在 Assets/Plugins/Android/AndroidManifest.xml（ProjectSettings useCustomMainManifest: 1 = 打包用的主清单）；
+//     M1ManifestGuard 在 Gradle 工程生成后（排在 Meta / Oculus 的清单补丁之后）再检查一遍 unityLibrary 的清单，缺了就补上并写日志。
 // 失败时 batchmode 下 EditorApplication.Exit(1)。
 // Meta DevAgent 的 accessToken / 本机 IP 不会打进 APK：M1DevAgentScrub 在每次打包（不只是这里的入口）时清空，
 // 打完再还原（见 M1DevAgentScrub.cs）。
@@ -131,8 +141,17 @@ public static class M1Build
             targetGroup = BuildTargetGroup.Android,
             options = BuildOptions.None,
         };
-        Debug.Log($"[M1Build] 开始构建 {PackageName} {version}（versionCode {versionCode}）→ {apk}");
-        BuildReport report = BuildPipeline.BuildPlayer(opts);
+        string rev = WriteBuildInfo(version);
+        BuildReport report;
+        try
+        {
+            Debug.Log($"[M1Build] 开始构建 {PackageName} {version}（versionCode {versionCode}，build_rev {rev}）→ {apk}");
+            report = BuildPipeline.BuildPlayer(opts);
+        }
+        finally
+        {
+            DeleteBuildInfo();
+        }
         BuildSummary s = report.summary;
         if (s.result != BuildResult.Succeeded)
         {
@@ -140,7 +159,137 @@ public static class M1Build
             return false;
         }
         msg = $"构建成功：{apk}（{s.totalSize / (1024f * 1024f):0.0} MB，{s.totalTime.TotalSeconds:0} s，"
-              + $"version {version} / code {versionCode}）";
+              + $"version {version} / code {versionCode}，build_rev {rev}）";
         return true;
+    }
+
+    // ── build_info.json ─────────────────────────────────────────────
+    public const string BuildInfoAsset = "Assets/Resources/build_info.json";
+
+    [Serializable] private class BuildInfo { public string git_rev; public bool dirty; public long built_ms; public string version; }
+
+    /// <summary>写 Assets/Resources/build_info.json 并导入，返回 build_rev（git_rev[-dirty]，git 不可用时 "?"）。</summary>
+    public static string WriteBuildInfo(string version)
+    {
+        string proj = Path.GetDirectoryName(Application.dataPath) ?? ".";
+        string rev = (Git(proj, "rev-parse --short HEAD", out bool ok) ?? "").Trim();
+        if (!ok) rev = "";
+        bool dirty = false;
+        string st = Git(proj, "status --porcelain -- Assets Packages ProjectSettings", out bool ok2);
+        if (ok2 && st != null)
+        {
+            foreach (string raw in st.Split('\n'))
+            {
+                string line = raw.Trim().Trim('"');
+                if (line.Length == 0) continue;
+                if (line.EndsWith("DevAgentSettings.asset") || line.Contains("build_info.json")) continue;
+                dirty = true;
+                Debug.Log("[M1Build] 未提交改动：" + line);
+                break;
+            }
+        }
+        var info = new BuildInfo
+        {
+            git_rev = rev, dirty = dirty, built_ms = DateTimeOffset.UtcNow.ToUnixTimeMilliseconds(), version = version,
+        };
+        string full = Path.Combine(proj, BuildInfoAsset);
+        Directory.CreateDirectory(Path.GetDirectoryName(full) ?? ".");
+        File.WriteAllText(full, JsonUtility.ToJson(info));
+        AssetDatabase.ImportAsset(BuildInfoAsset, ImportAssetOptions.ForceSynchronousImport | ImportAssetOptions.ForceUpdate);
+        string buildRev = rev.Length > 0 ? rev + (dirty ? "-dirty" : "") : "?";
+        Debug.Log($"[M1Build] 写入 {BuildInfoAsset}：git_rev={rev} dirty={dirty}" + (ok ? "" : "（git 不可用）"));
+        return buildRev;
+    }
+
+    public static void DeleteBuildInfo()
+    {
+        if (AssetDatabase.DeleteAsset(BuildInfoAsset)) return;
+        try   // 没被导入（异常中断）时直接删文件
+        {
+            string proj = Path.GetDirectoryName(Application.dataPath) ?? ".";
+            foreach (string p in new[] { BuildInfoAsset, BuildInfoAsset + ".meta" })
+            {
+                string full = Path.Combine(proj, p);
+                if (File.Exists(full)) File.Delete(full);
+            }
+        }
+        catch (Exception e) { Debug.LogWarning("[M1Build] 删除 build_info.json 失败：" + e.Message); }
+    }
+
+    // 在 dir 下跑一条 git 命令，返回标准输出（失败 ok = false）
+    private static string Git(string dir, string args, out bool ok)
+    {
+        ok = false;
+        try
+        {
+            var psi = new System.Diagnostics.ProcessStartInfo("git", "-C \"" + dir + "\" " + args)
+            {
+                UseShellExecute = false, RedirectStandardOutput = true, RedirectStandardError = true, CreateNoWindow = true,
+            };
+            using (var p = System.Diagnostics.Process.Start(psi))
+            {
+                if (p == null) return null;
+                string o = p.StandardOutput.ReadToEnd();
+                p.StandardError.ReadToEnd();
+                if (!p.WaitForExit(20000)) { try { p.Kill(); } catch { } return null; }
+                ok = p.ExitCode == 0;
+                return o;
+            }
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning($"[M1Build] git {args} 失败：{e.Message}");
+            return null;
+        }
+    }
+}
+
+/// <summary>
+/// Gradle 工程生成后确认 unityLibrary/src/main/AndroidManifest.xml 里有 App 运行时要用的权限（规格 v3 §P2：局域网发现）。
+/// 正常情况下它们来自 Assets/Plugins/Android/AndroidManifest.xml，这里只是兜底：缺了就补上并写日志（不让打出的 APK 静默缺权限）。
+/// callbackOrder 排在 OVRGradleGeneration（99999）之后。
+/// </summary>
+public class M1ManifestGuard : UnityEditor.Android.IPostGenerateGradleAndroidProject
+{
+    public static readonly string[] RequiredPermissions =
+    {
+        "android.permission.INTERNET",
+        "android.permission.ACCESS_WIFI_STATE",
+        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
+    };
+
+    public int callbackOrder => 100000;
+
+    public void OnPostGenerateGradleAndroidProject(string path)
+    {
+        string file = Path.Combine(path, "src", "main", "AndroidManifest.xml");
+        try
+        {
+            if (!File.Exists(file)) { Debug.LogWarning("[M1Build] 找不到 Gradle 清单：" + file); return; }
+            const string ns = "http://schemas.android.com/apk/res/android";
+            var doc = new System.Xml.XmlDocument();
+            doc.Load(file);
+            var root = doc.DocumentElement;
+            if (root == null) return;
+            var have = new System.Collections.Generic.HashSet<string>();
+            foreach (System.Xml.XmlNode n in doc.SelectNodes("/manifest/uses-permission"))
+                if (n is System.Xml.XmlElement el) have.Add(el.GetAttribute("name", ns));
+            int added = 0;
+            foreach (string p in RequiredPermissions)
+            {
+                if (have.Contains(p)) continue;
+                var el = doc.CreateElement("uses-permission");
+                el.SetAttribute("name", ns, p);
+                root.AppendChild(el);
+                added++;
+                Debug.LogWarning("[M1Build] Gradle 清单缺权限，已补上：" + p + "（检查 Assets/Plugins/Android/AndroidManifest.xml）");
+            }
+            if (added > 0) doc.Save(file);
+            Debug.Log($"[M1Build] Gradle 清单权限检查：{string.Join(", ", RequiredPermissions)}" + (added > 0 ? $"（补了 {added} 个）" : " 都在"));
+        }
+        catch (Exception e)
+        {
+            Debug.LogWarning("[M1Build] Gradle 清单权限检查失败：" + e.Message);
+        }
     }
 }

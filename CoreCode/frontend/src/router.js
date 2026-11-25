@@ -10,6 +10,8 @@ import zh from './locales/zh.js'
 import ja from './locales/ja.js'
 import { getAuthStatus } from './api/auth.js'
 
+const PresentationPanel = () => import('./components/PresentationPanel.vue')
+
 const routes = [
   { path: '/',            redirect: '/cn' },
   { path: '/cn/login',    component: LoginPanel,       props: { locale: zh } },
@@ -30,6 +32,9 @@ const routes = [
   { path: '/jp/comfyui/stimlib', redirect: '/jp/experiment' },
   { path: '/cn/settings',  component: SystemSettingsPanel, props: { locale: zh } },
   { path: '/jp/settings',  component: SystemSettingsPanel, props: { locale: ja } },
+  // 项目介绍演示（类 PPT，全屏，无侧边栏）；按需加载，不进主包
+  { path: '/cn/present',   component: PresentationPanel, props: { lang: 'zh' }, meta: { bare: true } },
+  { path: '/jp/present',   component: PresentationPanel, props: { lang: 'ja' }, meta: { bare: true } },
 ]
 
 const router = createRouter({

@@ -12,13 +12,14 @@ MonoBehaviour:
   m_Script: {fileID: 11500000, guid: 6b414b497f4292d4ab7fc53a67464cb7, type: 3}
   m_Name: DevAgentSettings
   m_EditorClassIdentifier: 
-  enabled: 1
+  enabled: 0
   serverAddress: 26.51.173.233
   serverPort: 48735
-  mcpServerPort: 48736
+  useVoiceSdkForInput: 0
   witConfiguration: {fileID: 0}
+  witClientAccessToken: 
   pushToTalkButton: 1
   handPushToTalkGesture: 0
   enableDelayedRelease: 1
   releaseDelay: 0.8
-  accessToken: fc4e5862902e4c1889f51ff5f8267a02
+  accessToken: 80bce84ce01b4a1db2fe2957a7d85041

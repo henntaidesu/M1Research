@@ -2,11 +2,16 @@
 import asyncio
 import base64
 import binascii
+import inspect
 import logging
+import math
+import os
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
+from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
 import torch
 from fastapi import Body, FastAPI, Request
@@ -22,6 +27,7 @@ from ..use_model.device import select_device
 from ..use_model.fea_emotion import classify_fea, normalize_blendshapes
 from ..use_eval import eval_store, evaluation
 from ..use_llm import deepseek
+from ..use_stimlib import backup as stimlib_backup
 from ..use_stimlib import catalog as stimlib_catalog
 from ..use_stimlib import compare as stimlib_compare
 from ..use_stimlib import conditions as stimlib_conditions
@@ -29,6 +35,7 @@ from ..use_stimlib import generator as stimlib_generator
 from ..use_stimlib import library as stimlib_library
 from ..use_stimlib import playback as stimlib_playback
 from ..use_stimlib import protocol as stimlib_protocol
+from ..use_stimlib import questionnaires as stimlib_questionnaires
 from ..use_stimlib import scenes as stimlib_scenes_mod
 from ..use_store import csv_store
 from ..use_train import train_store, training
@@ -38,6 +45,36 @@ from . import stimulus_control
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
+
+# ── 后端日志另写文件（规格 v3 N）：logs/backend.log，5 MB × 5 轮转 ──────────────
+# start.bat 的自动重启循环会把窗口里的输出冲掉，崩溃前后的日志要能事后翻。
+# 根 logger 在 import 时挂上；uvicorn 自己的 logger 不向上传递，等它配好日志后在 startup 里再挂（访问日志不收：头显每 0.3 s 轮询）。
+_LOG_FMT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+
+
+def _backend_log_handler():
+    for h in logging.getLogger().handlers:
+        if getattr(h, "_m1_backend_log", False):
+            return h
+    try:
+        config.LOG_DIR.mkdir(parents=True, exist_ok=True)
+        h = RotatingFileHandler(config.LOG_DIR / "backend.log", maxBytes=config.LOG_FILE_MAX_BYTES,
+                                backupCount=config.LOG_FILE_BACKUPS, encoding="utf-8", delay=True)
+    except OSError as e:
+        logger.warning("后端日志文件打不开（%s），只输出到控制台", e)
+        return None
+    h.setLevel(logging.INFO)
+    h.setFormatter(logging.Formatter(_LOG_FMT))
+    h._m1_backend_log = True
+    logging.getLogger().addHandler(h)
+    return h
+
+
+_backend_log_handler()
+logger.info("后端进程启动 pid=%d port=%s", os.getpid(), config.PORT)
+
+# 本机令牌（X-Local-Token，给 tools/quest.ps1 用）：每次启动换新，见 auth.py
+auth.init_local_token()
 
 app = FastAPI(title="人脸情感识别 API")
 
@@ -53,18 +90,28 @@ app.add_middleware(
 # ── 登录闸门 ──────────────────────────────────────────────────────
 # 服务已在公网上，网页用的接口一律要求会话 Cookie；头显 Unity 用的接口不带
 # Cookie，按放行清单通过（清单与代价见 auth.py 顶部说明）。
+# 本机脚本带 X-Local-Token（runtime/local_token.txt）视同已登录。
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     if auth.is_enabled() and not auth.is_public(request.method, request.url.path):
-        if not auth.check_token(request.cookies.get(auth.COOKIE_NAME)):
+        if not auth.request_authed(request):
             return JSONResponse(status_code=401, content={"ok": False, "error": "未登录"})
     return await call_next(request)
+
+
+@app.on_event("startup")
+async def backend_log_attach_uvicorn():
+    """uvicorn 配好自己的日志之后，把它的错误日志也写进 logs/backend.log（它的 logger 不向根传递时）。"""
+    h = _backend_log_handler()
+    lg = logging.getLogger("uvicorn")
+    if h is not None and not lg.propagate and h not in lg.handlers:
+        lg.addHandler(h)
 
 
 @app.get("/api/auth/status")
 async def auth_status(request: Request):
     """前端路由守卫用：要不要登录、当前是否已登录。"""
-    authed = auth.check_token(request.cookies.get(auth.COOKIE_NAME))
+    authed = auth.request_authed(request)
     return {"required": auth.is_enabled(), "authenticated": authed or not auth.is_enabled()}
 
 
@@ -432,6 +479,30 @@ def _stimlib_call(fn, *args, **kw):
         return JSONResponse(status_code=409, content={"ok": False, "error": str(e)})
 
 
+def _compat_call(fn, *args, **kw):
+    """调 fn，去掉它签名里没有的关键字参数（playback 的新参数 reason / note / purpose 在旧实现上被忽略，向后兼容）。"""
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return fn(*args, **kw)
+    if not any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()):
+        kw = {k: v for k, v in kw.items() if k in params}
+    return fn(*args, **kw)
+
+
+# 规格 v3：停止原因 / 会话用途 / 运行中标注的取值
+STOP_REASONS = ("participant_request", "sickness", "distress", "technical", "operator", "other")
+SESSION_PURPOSES = ("formal", "pilot", "norming")
+NOTE_KINDS = ("talk", "cough", "laugh", "adjust", "noise", "sickness", "fms", "other")
+NOTE_TEXT_MAX = 300
+WATCH_LEVELS = ("info", "warn", "error")
+
+
+def _one_line(v, limit: int) -> str:
+    """标注文本：换行 / 连续空白压成一个空格（events.csv 一行一条，Excel / grep 好看），截到 limit 字。"""
+    return " ".join(str(v or "").split())[:limit]
+
+
 @app.on_event("startup")
 async def stimlib_mark_orphans():
     """后端启动时，把 status 仍为 running 的刺激库会话（上次进程崩溃 / 被关掉遗留的）标成 aborted。"""
@@ -530,23 +601,43 @@ async def stimlib_playback_headset():
 
 
 @app.get("/api/stimlib/preflight")
-async def stimlib_preflight(request: Request, subject_id: str = ""):
+async def stimlib_preflight(request: Request, subject_id: str = "", purpose: str = "", resume_session: str = ""):
     """开始前检查（约定 2.3）：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials, est_minutes}。
 
-    不登录也能调（tools/quest.ps1 status 用，见 auth._PUBLIC_EXACT），但开了登录、又没带会话 Cookie 时
-    不返回受试者数据：subject_sessions 为空，subject_reuse 项不检查。
+    purpose = formal（缺省）/ pilot / norming（规格 v3 D：formal 时 consent / screening 等是 error 级）。
+    不登录也能调（tools/quest.ps1 status 用，见 auth._PUBLIC_EXACT），但开了登录、又没带会话 Cookie
+    （或本机令牌 X-Local-Token）时不返回受试者数据：subject_sessions 为空，subject_reuse 项不检查。
     """
-    redact = auth.is_enabled() and not auth.check_token(request.cookies.get(auth.COOKIE_NAME))
+    purpose = (purpose or "formal").strip().lower()
+    if purpose not in SESSION_PURPOSES:
+        return JSONResponse(status_code=400, content={
+            "ok": False, "error": f"purpose 必须是 {' / '.join(SESSION_PURPOSES)}"})
+    redact = auth.is_enabled() and not auth.request_authed(request)
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(
-        executor, lambda: _stimlib_call(stimlib_playback.preflight, subject_id, redact_subject=redact))
+        executor, lambda: _stimlib_call(_compat_call, stimlib_playback.preflight, subject_id,
+                                        redact_subject=redact, purpose=purpose,
+                                        resume_session=(resume_session or "").strip()))
+
+
+def _stop_with_reason(body: dict):
+    """stop：{reason?, note?}（规格 v3 B1）。停止永远要执行：reason 不认识就记 other（原值并进 note），note 超长截断，
+    不因参数不对返回 400（受试者不适时操作员没空改参数）。"""
+    reason = str(body.get("reason") or "operator").strip()
+    note = _one_line(body.get("note"), 500)
+    if reason not in STOP_REASONS:
+        note = _one_line(f"reason={reason[:40]} {note}", 500)
+        reason = "other"
+    return _compat_call(stimlib_playback.cmd_stop, reason=reason, note=note)
 
 
 @app.post("/api/stimlib/playback/cmd")
 async def stimlib_playback_cmd(body: dict = Body(default=None)):
     """手动播放指令：show / blank / pause / resume / seek / rate / stop。
     resume：自动暂停原因是 app_unfocused / user_absent 且头显 3 s 内的回报仍显示该状况时返回 409，
-    带 {force: true} 强制继续（resume 事件 detail 记 "<原因> forced"）。"""
+    带 {force: true} 强制继续（resume 事件 detail 记 "<原因> forced"）。
+    stop：{reason?: participant_request|sickness|distress|technical|operator|other（缺省 operator）, note? ≤ 500 字}，
+    正式实验里写 stop 事件与 meta.stop_reason / stop_note（规格 v3 B1）。"""
     body = body or {}
     cmd = str(body.get("cmd") or "")
     pb = stimlib_playback
@@ -557,7 +648,7 @@ async def stimlib_playback_cmd(body: dict = Body(default=None)):
         "resume": lambda: pb.cmd_pause(False, force=body.get("force") is True),
         "seek": lambda: pb.cmd_seek(float(body.get("pos_s") or 0)),
         "rate": pb.cmd_rate,
-        "stop": pb.cmd_stop,
+        "stop": lambda: _stop_with_reason(body),
     }
     if cmd not in actions:
         return JSONResponse(status_code=400, content={"ok": False, "error": f"未知指令 {cmd}"})
@@ -590,24 +681,176 @@ async def stimlib_sequence_items():
     return {"items": stimlib_playback.run_items()}
 
 
+@app.post("/api/stimlib/sequence/note")
+async def stimlib_sequence_note(body: dict = Body(default=None)):
+    """运行中的操作员标注（规格 v3 B2）：{kind: talk|cough|laugh|adjust|noise|sickness|fms|other, text? ≤ 300 字,
+    value?（kind=fms 时必填：0–20 的整数，Fast Motion Sickness）} → events.csv event=op_note src=operator。
+    返回 {ok, ts_ms}；没有在运行的实验 → 409。"""
+    body = body or {}
+    kind = str(body.get("kind") or "").strip()
+    if kind not in NOTE_KINDS:
+        return JSONResponse(status_code=400, content={"ok": False, "error": f"kind 必须是 {' / '.join(NOTE_KINDS)}"})
+    raw_text = str(body.get("text") or "").strip()
+    if len(raw_text) > NOTE_TEXT_MAX:
+        return JSONResponse(status_code=400, content={"ok": False, "error": f"text 不能超过 {NOTE_TEXT_MAX} 字"})
+    text = _one_line(raw_text, NOTE_TEXT_MAX)
+    value = None
+    if kind == "fms":
+        v = body.get("value")
+        try:
+            f = float(v) if not isinstance(v, bool) and v not in (None, "") else None
+        except (TypeError, ValueError):
+            f = None
+        if f is None or not math.isfinite(f) or f != int(f) or not 0 <= f <= 20:
+            return JSONResponse(status_code=400, content={"ok": False, "error": "FMS 的 value 必须是 0–20 的整数"})
+        value = int(f)
+    add_note = getattr(stimlib_playback, "add_note", None)
+    if add_note is None:
+        return JSONResponse(status_code=501, content={"ok": False, "error": "后端还不支持运行中标注"})
+    loop = asyncio.get_event_loop()
+    res = await loop.run_in_executor(executor, lambda: _stimlib_call(add_note, kind, text, value, src="operator"))
+    if isinstance(res, JSONResponse):
+        return res
+    return {"ok": True, **res} if isinstance(res, dict) else {"ok": True}
+
+
+@app.post("/api/stimlib/watch/note")
+async def stimlib_watch_note(body: dict = Body(default=None)):
+    """本机 tools/quest.ps1 watch 的重要事件（隧道重建、App 退出 / 重启、掉线、低电量）写进当前会话（规格 v3 B3）：
+    {text, level?: info|warn|error}。普通鉴权（已登录或带正确的 X-Local-Token）。
+    实验运行中写 events.csv event=op_note detail="kind=watch <text>" src=watch → {ok, recorded: true, ts_ms}；
+    没在运行 → {ok: true, recorded: false}。"""
+    body = body or {}
+    text = _one_line(body.get("text"), NOTE_TEXT_MAX)
+    if not text:
+        return JSONResponse(status_code=400, content={"ok": False, "error": "缺少 text"})
+    level = str(body.get("level") or "info").strip().lower()
+    if level in WATCH_LEVELS and level != "info":
+        text = _one_line(f"[{level}] {text}", NOTE_TEXT_MAX)
+    add_note = getattr(stimlib_playback, "add_note", None)
+    if add_note is None:
+        return {"ok": True, "recorded": False, "reason": "后端还不支持运行中标注"}
+
+    def _do():
+        try:
+            r = add_note("watch", text, src="watch")
+        except RuntimeError as e:         # 没有在运行的实验
+            return {"ok": True, "recorded": False, "reason": str(e)}
+        except ValueError as e:
+            return JSONResponse(status_code=400, content={"ok": False, "error": str(e)})
+        r = r if isinstance(r, dict) else {}
+        return {"ok": True, "recorded": bool(r.get("ok", True)), "ts_ms": r.get("ts_ms")}
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, _do)
+
+
+def _session_dir_from(m: dict):
+    """list_sessions 每项的会话目录（m["dir"] 相对仓库根或绝对路径；没有就按 CAPTURE_DIR/受试者/会话 拼）。"""
+    d = m.get("dir")
+    if d:
+        p = Path(str(d))
+        return p if p.is_absolute() else config.ROOT / p
+    return config.CAPTURE_DIR / str(m.get("subject_id") or "") / str(m.get("session_id") or "")
+
+
+def _with_backup_info(m: dict, d) -> dict:
+    if "backup" not in m:
+        try:
+            m["backup"] = stimlib_backup.session_backup_info(d)
+        except (OSError, ValueError) as e:
+            logger.debug("读备份记录失败 %s：%s", d, e)
+            m["backup"] = {"ok": False, "ts_ms": None}
+    return m
+
+
 @app.get("/api/stimlib/sessions")
 async def stimlib_sessions():
-    """⑥ 数据：已完成 / 进行中的实验会话（Capture/<受试者>/<会话>/）。"""
+    """⑥ 数据：已完成 / 进行中的实验会话（Capture/<受试者>/<会话>/）。
+    每项附 backup: {ok, ts_ms, stale, n_targets}（会话目录的 backup.json，见 use_stimlib/backup.py）。"""
     loop = asyncio.get_event_loop()
-    return {"sessions": await loop.run_in_executor(executor, stimlib_playback.list_sessions)}
+
+    def _list():
+        return [_with_backup_info(m, _session_dir_from(m)) for m in stimlib_playback.list_sessions()]
+    return {"sessions": await loop.run_in_executor(executor, _list)}
 
 
 @app.get("/api/stimlib/sessions/{subject_id}/{session_id}")
 async def stimlib_session_detail(subject_id: str, session_id: str):
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(
-        executor, lambda: _stimlib_call(stimlib_playback.session_detail, subject_id, session_id))
+
+    def _detail():
+        res = _stimlib_call(stimlib_playback.session_detail, subject_id, session_id)
+        if isinstance(res, dict):
+            _with_backup_info(res, config.CAPTURE_DIR / subject_id / session_id)
+        return res
+    return await loop.run_in_executor(executor, _detail)
 
 
 @app.post("/api/stimlib/sessions/{subject_id}/{session_id}/review")
 async def stimlib_session_review(subject_id: str, session_id: str, body: dict = Body(default=None)):
     """会后复核：{exclude?, exclude_reason?, pilot?, notes?, questionnaires?} 合并写入 review.json，返回合并后的结果。"""
     return _stimlib_call(stimlib_playback.save_review, subject_id, session_id, body or {})
+
+
+# ── ⑥ 问卷：逐题录入 + 自动计分（规格 v3 F，use_stimlib/questionnaires.py）──
+@app.get("/api/stimlib/instruments")
+async def stimlib_instruments_list():
+    """量表定义（use_stimlib/instruments/*.json）：{instruments: [{id, version, title, note, translation_status,
+    scale{min,max,labels}, items[{code, en, ja, zh, sub, reverse}], subscales, scoring}]}。"""
+    loop = asyncio.get_event_loop()
+    return {"instruments": await loop.run_in_executor(executor, stimlib_questionnaires.list_instruments)}
+
+
+@app.get("/api/stimlib/questionnaires/{subject_id}")
+async def stimlib_questionnaires_get(subject_id: str):
+    """{subject_id, entries: [...], summary: {"pre:ssq": {complete, scores, ts_ms, entry_id, session_id, ...}, ...}}。"""
+    loop = asyncio.get_event_loop()
+
+    def _get():
+        data = stimlib_questionnaires.get_subject(subject_id)
+        return {**data, "summary": stimlib_questionnaires.summary_of(data["entries"])}
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(_get))
+
+
+@app.post("/api/stimlib/questionnaires/{subject_id}")
+async def stimlib_questionnaires_post(subject_id: str, body: dict = Body(default=None)):
+    """录入一份问卷：{phase: pre|post|other, instrument, items: {code: 值}, source?: paper|tablet|operator,
+    session_id?, administered_ms?, entered_by?}。越界 / 未知题号 → 400；同一 (phase, instrument, session_id)
+    的旧条目标 superseded。返回新条目（含 scores / missing / complete）。"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(
+        executor, lambda: _stimlib_call(stimlib_questionnaires.submit, subject_id, body or {}))
+
+
+# ── ⑥ 备份（规格 v3 G，use_stimlib/backup.py）──
+@app.post("/api/stimlib/backup")
+async def stimlib_backup_start(body: dict = Body(default=None)):
+    """后台开始一次备份到 conf.ini [backup] targets（body 可给 {targets: [...]} 只备份其中几个，必须是已配置的）。
+    实验运行中 / 已在备份 → 409；未配置目标 → 400。立即返回 status。"""
+    body = body or {}
+    targets = None
+    want = body.get("targets")
+    if want:
+        if isinstance(want, str):
+            want = [want]
+        if not isinstance(want, list):
+            return JSONResponse(status_code=400, content={"ok": False, "error": "targets 必须是列表"})
+        conf = {os.path.normcase(os.path.abspath(str(p))): p for p in config.backup_targets()}
+        keys = [os.path.normcase(os.path.abspath(str(t))) for t in want]
+        bad = [str(t) for t, k in zip(want, keys) if k not in conf]
+        if bad:
+            return JSONResponse(status_code=400, content={
+                "ok": False, "error": f"只能选 conf.ini [backup] targets 里配置的目标：{', '.join(bad)}"})
+        targets = [conf[k] for k in keys]
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_backup.start, targets))
+
+
+@app.get("/api/stimlib/backup/status")
+async def stimlib_backup_status():
+    """{running, state, phase, 进度计数, results{target: …}, errors, sessions_failed, ok, message, last, configured_targets}。"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, stimlib_backup.status)
 
 
 @app.post("/api/stimlib/fea")
@@ -666,8 +909,11 @@ async def stimlib_protocol_get():
         p = stimlib_protocol.get()
         res = stimlib_protocol.resolve(p)
         keys = ("id", "pair_id", "line", "media", "sha", "luma", "scene_id", "scene_no", "scene_name", "condition",
-                "kind", "trial_class", "video_qc_pass", "video_qc_mean", "video_review")
-        return {"protocol": p, "problems": res["problems"], "warnings": res["warnings"],
+                "kind", "trial_class", "role", "video_qc_pass", "video_qc_mean", "video_review")
+        bal = res.get("balance")
+        if isinstance(bal, dict):        # ④ 显示分块表：前端读 balance.blocks = [{COND: n}, …]
+            bal = {**bal, "blocks": bal.get("by_block") or []}
+        return {"protocol": p, "problems": res["problems"], "warnings": res["warnings"], "balance": bal,
                 "n_trials": len(res["items"]), "n_rated_trials": stimlib_protocol.n_rated_trials(res["items"]),
                 "min_trials": stimlib_protocol.MIN_TRIALS,
                 "estimate_s": stimlib_protocol.estimate_s(p, len(res["items"]), res["items"]),

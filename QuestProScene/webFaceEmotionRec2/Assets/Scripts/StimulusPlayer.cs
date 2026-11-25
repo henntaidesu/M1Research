@@ -30,11 +30,27 @@
 //   rating                灰色全景 + 自评面板（RatingPanel；stimulus.rating = full SAM / quick 网格 / none 不显示）
 //                         提交成功后，在阶段变化之前忽略同一刺激（同 run.index）的 rating 阶段（C5：迟到的旧轮询
 //                         回包会让面板闪回）
-//   posed / posed_relax   表演校准：提示「请做出 X 的表情并保持」/「放松」
-//   break                 休息提示 + 倒计时（phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数），
-//                         最后 10 秒提示戴好头显、注视前方；休息中被暂停（休息结束时的在线检查没过）提示等实验员
-//   done                  灰色全景 + 结束语
-// 正式实验（mode=sequence）被暂停时，正前方偏上显示一行小字「已暂停，请稍候」（不遮刺激画面、不挡自评面板）。
+//   instructions          （规格 v3 §K2）指导语卡片 InfoCard，5 页：扳机 / A 下一页，B / X 短按上一页；
+//                         最后一页扳机（或 A）→ 打点 instructions_done（detail pages=<n>），卡片显示「まもなく始まります」，
+//                         10 秒后后端仍停在本阶段就允许再按一次。暂停中不响应翻页
+//   posed_intro           表演校准说明卡片 + 倒计时
+//   posed_ready / posed / posed_relax   表演校准：「次は X の表情です／準備してください」→「X の表情をつくり、
+//                         そのまま保ってください」+ 下方小字「i / n ・ あと N 秒」→「表情を戻して、楽にしてください」
+//   rest / break          静息（「+」+ 上方说明）/ 休息提示 + 倒计时（phase_duration_s − phase_elapsed_s，两次轮询之间
+//                         按本机时间往下数），最后 10 秒提示戴好头显、注视前方；休息中被暂停提示等实验员。
+//                         两者下方都有一行小字「気分が悪くなったら B ボタンを長押ししてください」（§K3）
+//   fixation              upcoming.trial_class = practice / closing 时「+」上方显示「練習」/「最後に、リラックスできる映像を…」
+//   done                  灰色全景 + 结束语：state.end_status = stopped / error →「実験を中止しました…」，其余 →「実験は終了しました…」
+// 正式实验（mode=sequence）被暂停时，正前方偏上显示一行字「已暂停，请稍候」（注视点上方约 +6°；
+// 自评面板 / 说明卡片在时摆到它们上沿之上，不挡面板）。
+// 受试者暂停（§B4）：sequence 模式下任何阶段长按 B 或 Y ≥ 1.5 秒 → 打点 subject_pause（detail hold_ms=<n> btn=B|Y），
+//   并立即在本地把暂停提示换成「一時停止しました。実験者がまいります。」（不等后端）；后端确认暂停后按
+//   state.paused && auto_pause_reason == subject_request 显示同一句，操作员继续后收起（后端 10 秒内一直没暂停也收起）。
+//   已暂停（其它原因）时长按照样打点：后端把原因升级为 subject_request（规格 A6）。
+// 受试者看到的文字默认日语（研究在日本做）；后端 playback 状态的 lang = zh / en 时切换。
+// 连接设置（规格 v3 §P2）：空闲卡片上的「接続設定」按钮打开 ConnectionPanel（USB / Wi-Fi 服务器 / 同一网络的 PC，
+//   测 /health 通了才切换 BackendConfig）；只在空闲时可用，实验一开始（Takeover）就关掉。空闲且连不上后端时也监听
+//   UDP 9599 信标，发现了同一网络的 PC 就在空闲卡片上提示。状态回报 transport / conn_mode = usb | lan | server。
 //
 // 亮度匹配：注视 / 自评 / 恢复的灰屏亮度 = 即将呈现（或刚呈现）刺激的平均亮度，避免刺激出现时的
 // 明暗突变引起眨眼、眯眼（Eyes_Closed / Lid_Tightener 会把它当成表情记下来）。
@@ -57,6 +73,9 @@
 //     后端据 app_focus 自动暂停（app_unfocused），而不是 4 秒后笼统地报 fea_stalled。
 //   app_focus / app_paused / user_present 一变就立刻补发一次回报（每 0.2 秒最多一次；OVRManager 的
 //     InputFocusLost/Acquired、HMDMounted/Unmounted 事件也会触发；没有 OVRManager 实例时靠 Update 轮询）。
+//   规格 v3 §C：ctrl_r / ctrl_l（OVRInput.IsControllerConnected）、ctrl_r_batt / ctrl_l_batt（0–100；没连 / 取不到
+//     ——OpenXR 下该 API 恒返回 0——为 null）、os_version、device_model、build_rev（Resources/build_info.json 的
+//     git_rev，dirty 时加 -dirty；M1Build 打包时写）、fea_sensor_hz（最近 5 秒 sdk_ms 去重后的更新率）。
 // 打点事件（场景惊吓、片段播完、视频卡顿 / 循环 / 出错）由 EventReporter 每 0.5 秒批量 POST /api/stimlib/events。
 //
 // FEA（约定 §1.4）：**每帧**（Update）采一行，ValidExpressions 为 false 的帧不记。每行是 84 个元素的 JSON 数组：
@@ -114,7 +133,18 @@ public class StimulusPlayer : MonoBehaviour
 
     // ── 后端状态（JsonUtility：null 的嵌套对象会变成字段全空的实例，用 id 判空）──
     [System.Serializable] private class SeekInfo { public float pos_s; public int ver; }
-    [System.Serializable] private class RunInfo { public string run_id; public int index; public int total; }
+    // run.settings 是开始时的 protocol 快照；这里只取指导语要用的几个（旧后端没有的字段保持缺省）
+    [System.Serializable] private class RunSettings { public int break_every; public int posed_reps; public string[] practice_ids; }
+    [System.Serializable]
+    private class RunInfo
+    {
+        public string run_id; public int index; public int total;
+        public float est_expected_s;      // 预计总时长（秒）：指导语第 1 页「全体でおよそ N 分」
+        public int n_practice;            // 规格 A2：练习试次数（没有该字段 = 0：指导语不提练习）
+        public int n_closing;             // 规格 A2：结束（情绪恢复）刺激数（没有该字段 = 0：不显示「最後に、リラックスできる映像…」）
+        public string purpose;            // formal / pilot / norming（有就用：norming 不做表演校准）
+        public RunSettings settings;
+    }
     [System.Serializable] private class Cue { public string emotion; public int rep; public int i; public int n; }
     [System.Serializable] private class RatingOpts { public bool require_label7; public bool ask_intensity; }
     [System.Serializable]
@@ -125,7 +155,11 @@ public class StimulusPlayer : MonoBehaviour
         public long server_ms; public Cue cue; public RatingOpts rating_opts; public StimSpec upcoming;
         public float phase_duration_s;    // 本阶段设定时长（秒）；null / 0 = 无固定时长
         public float phase_elapsed_s;     // 本阶段已进行（秒，不含暂停）
+        public string auto_pause_reason;  // subject_request / user_absent / app_unfocused / …（规格 A6）
+        public string end_status;         // done / stopped / error / ""（规格 A2：stopped / error 也进 done 阶段）
     }
+
+    [System.Serializable] private class BuildInfo { public string git_rev; public bool dirty; public long built_ms; }
 
     // ── FEA 采集 ──
     private struct FeaRow { public long ms; public string json; }
@@ -148,6 +182,8 @@ public class StimulusPlayer : MonoBehaviour
     private int _lastFtSrc;                           // 最近一帧的 ft_src（1 视觉 / 2 音频 / 0 未知）
     private readonly Queue<FeaRow> _feaQueue = new Queue<FeaRow>();
     private readonly Queue<float> _feaTimes = new Queue<float>();
+    private readonly Queue<float> _sensorTimes = new Queue<float>();   // sdk_ms 变化的时刻（fea_sensor_hz）
+    private double _lastSdkMs = double.NaN;
     private FeaBatch _feaInflight;                    // 已组好、还没确认成功的批次（失败原样重试）
     private bool _feaSending;
     private int _feaSeq;
@@ -168,6 +204,7 @@ public class StimulusPlayer : MonoBehaviour
     // ── 连接 ──
     private float _lastPollOkAt = -1f;
     private string _lastPollError = "";
+    private long _lastRttMs = -1;                     // 最近一次成功轮询的往返时间（连接设置面板显示）
     private string _phaseSeen = "";
     private int _versionSeen = -1;
     private float _stAt = -1f;                        // 收到当前 _st 时的 realtimeSinceStartup（休息倒计时在两次轮询之间往下数）
@@ -196,7 +233,7 @@ public class StimulusPlayer : MonoBehaviour
     private readonly Dictionary<string, float> _luma = new Dictionary<string, float>();
 
     private PbState _st;
-    private string _lang = "zh";
+    private string _lang = "ja";         // 研究在日本做：第一次连上后端之前（空闲卡）也用日语
     private string _curId = "";          // 正在呈现（或正在加载）的刺激
     private string _curKind = "";
     private string _hsState = "";        // 回报给后端的状态
@@ -226,7 +263,26 @@ public class StimulusPlayer : MonoBehaviour
 
     // ── UI ──
     private GameObject _fixRoot;
-    private Text _fixText;
+    private Text _fixText, _fixHint, _fixFoot;
+    private const int MsgFontSize = 60;  // 注视画布上的提示语（2.0 m、0.001 m/单位 → em ≈ 1.7°）
+    private const int FootFontSize = 44; // 注视画布下方的小字（B 长押提示、表演校准进度）≈ 1.26°
+    private int _pauseSpot = -1;         // 暂停提示当前位置：0 注视点上方 / 1 静息基线说明上方 / 2 自评面板上方 / 3 说明卡片上方
+    private InfoCard _card;              // 指导语 / 表演校准说明卡片
+    private float _cardNextRefresh;
+
+    // ── 指导语（instructions 阶段，规格 v3 §K2）──
+    private int _instrPage;
+    private string _instrRun = "";       // 当前页码属于哪一场（run_id）：换场重新从第 1 页开始
+    private float _instrPageAt;          // 本页出现的时刻：0.4 秒内的按键不算（防止一按翻两页 / 误触开始）
+    private float _instrSentAt = -1f;    // 已打点 instructions_done 的时刻（-1 = 没有）
+    private const float InstrMinDwell = 0.4f, InstrResendAfter = 10f;
+
+    // ── 受试者暂停（长按 B / Y，规格 v3 §B4）──
+    private const float SubjectHoldSec = 1.5f, ShortPressSec = 0.8f, SubjectLatchMaxSec = 10f;
+    private float _holdBAt = -1f, _holdYAt = -1f;    // 按下的时刻（-1 = 没按着）
+    private bool _holdFired;                          // 本次按住已经触发过暂停（松开时不再算「短按返回」）
+    private float _subjPauseAt = -1f;                 // 本地已发出 subject_pause 的时刻（-1 = 没有）
+    private bool _subjPauseSeenPaused;                // 发出之后见过后端 paused = true
     private RatingPanel _rating;
     private GameObject _idleRoot;
     private Text _idleTitle, _idleBody;
@@ -268,8 +324,9 @@ public class StimulusPlayer : MonoBehaviour
         _gray = new Texture2D(4, 2, TextureFormat.RGB24, false);
         SetGrayLevel(grayLevel);
 
-        Debug.Log($"[StimPlayer] 启动 app_version={Application.version} instance_id={InstanceId} "
-                  + $"backend={BackendConfig.BaseUrl} transport={BackendConfig.Transport}");
+        Debug.Log($"[StimPlayer] 启动 app_version={Application.version} build_rev={BuildRev} instance_id={InstanceId} "
+                  + $"backend={BackendConfig.BaseUrl} transport={BackendConfig.Transport}"
+                  + (BackendConfig.FailoverOff ? "（failover off）" : ""));
         RequestPermissions();
         FindFace();
         EnsureEyeGaze();
@@ -548,6 +605,11 @@ public class StimulusPlayer : MonoBehaviour
         _feaLastValidAt = Time.realtimeSinceStartup;
         _lastFtSrc = src;
         _feaTimes.Enqueue(_feaLastValidAt);
+        if (!double.IsNaN(sdkMs) && sdkMs != _lastSdkMs)      // 传感器真正更新的帧（渲染帧率可能高于追踪帧率）
+        {
+            _lastSdkMs = sdkMs;
+            _sensorTimes.Enqueue(_feaLastValidAt);
+        }
         _feaQueue.Enqueue(new FeaRow { ms = now, json = _rowSb.ToString() });
         TrimFeaBacklog();
     }
@@ -584,6 +646,17 @@ public class StimulusPlayer : MonoBehaviour
             float cut = Time.realtimeSinceStartup - FeaRateWindow;
             while (_feaTimes.Count > 0 && _feaTimes.Peek() < cut) _feaTimes.Dequeue();
             return _feaTimes.Count / FeaRateWindow;
+        }
+    }
+
+    /// <summary>最近 5 秒面部追踪数据（sdk_ms 去重）的实际更新率（Hz）。</summary>
+    private float SensorHz
+    {
+        get
+        {
+            float cut = Time.realtimeSinceStartup - FeaRateWindow;
+            while (_sensorTimes.Count > 0 && _sensorTimes.Peek() < cut) _sensorTimes.Dequeue();
+            return _sensorTimes.Count / FeaRateWindow;
         }
     }
 
@@ -672,6 +745,7 @@ public class StimulusPlayer : MonoBehaviour
         if (paused)
         {
             _appPaused = true;
+            _conn?.StopDiscovery();                      // 休眠期间不占 UDP 端口 / MulticastLock；恢复后需要时 Tick 会重新监听
             PollFocus();
             _reportReq = false;
             _lastImmediateAt = Time.realtimeSinceStartup;
@@ -742,6 +816,9 @@ public class StimulusPlayer : MonoBehaviour
     private bool EnsureRig()
     {
         if (_rig != null) return true;
+#if UNITY_EDITOR
+        if (_snapEye != null) return true;      // 编辑器截图：替身眼睛，UI 已由 EditorSnapshotInit 建好
+#endif
         _rig = FindFirstObjectByType<OVRCameraRig>();
         if (_rig == null) return false;
         _eyeCamera = _rig.centerEyeAnchor != null ? _rig.centerEyeAnchor.GetComponent<Camera>() : Camera.main;
@@ -774,7 +851,11 @@ public class StimulusPlayer : MonoBehaviour
                 {
                     _lastPollOkAt = Time.realtimeSinceStartup;
                     _lastPollError = "";
-                    if (url == Base) UpdateClock(t0, t1, st.server_ms);   // 切换地址前发出的请求不进对时样本
+                    if (url == Base)
+                    {
+                        UpdateClock(t0, t1, st.server_ms);   // 切换地址前发出的请求不进对时样本
+                        _lastRttMs = t1 - t0;
+                    }
                     try { Apply(st); }
                     catch (System.Exception e) { Debug.LogException(e); }   // 一次异常不能让轮询协程整个停掉
                 }
@@ -797,6 +878,7 @@ public class StimulusPlayer : MonoBehaviour
         _stAt = Time.realtimeSinceStartup;
         if (!string.IsNullOrEmpty(st.lang)) _lang = st.lang;
         if (st.phase != "rating") _ratedKey = "";        // 阶段变了：不再拦同一刺激的 rating
+        UpdateSubjectLatch(st);
 
         if (st.mode == "idle" && (st.phase == "idle" || string.IsNullOrEmpty(st.phase)))
         {
@@ -806,9 +888,45 @@ public class StimulusPlayer : MonoBehaviour
         }
         if (!EnsureRig()) return;
         Takeover();
+        if (st.phase != "instructions" && st.phase != "posed_intro") HideCard();
 
         switch (st.phase)
         {
+            case "instructions":                // 规格 v3 §K2：指导语卡片（页码 / 翻页在 UpdateSubjectInput）
+                StopMedia();
+                DropPrepared();
+                SetGrayLevel(grayLevel);
+                SetSky(_gray);
+                HideRating();
+                ShowFixation(false, "");
+                {
+                    string runId = st.run != null ? st.run.run_id ?? "" : "";
+                    if (_phaseSeen != "instructions" || runId != _instrRun)
+                    {
+                        _instrRun = runId;
+                        _instrPage = 0;
+                        _instrSentAt = -1f;
+                        _instrPageAt = Time.realtimeSinceStartup;
+                    }
+                }
+                RefreshCard();
+                break;
+            case "posed_intro":                 // 表演校准说明卡片 + 倒计时
+                StopMedia();
+                DropPrepared();
+                SetGrayLevel(grayLevel);
+                SetSky(_gray);
+                HideRating();
+                ShowFixation(false, "");
+                RefreshCard();
+                break;
+            case "posed_ready":                 // 下一个表情 +「準備してください」
+                StopMedia();
+                SetGrayLevel(grayLevel);
+                SetSky(_gray);
+                HideRating();
+                ShowFixation(true, PosedReadyText(st.cue), null, PosedFoot(st, false));
+                break;
             case "stimulus":
                 HideRating();                   // 注视点 / 「加载中」提示由 LoadAndShow 自己管
                 if (Has(st.stimulus))
@@ -833,61 +951,93 @@ public class StimulusPlayer : MonoBehaviour
                         _ratingKey = key;
                         _rating.Show(st.stimulus.id, st.stimulus.RatingMode,
                                      st.rating_opts != null && st.rating_opts.require_label7,
-                                     st.rating_opts != null && st.rating_opts.ask_intensity);
+                                     st.rating_opts != null && st.rating_opts.ask_intensity,
+                                     st.stimulus.trial_class == "practice");   // 规格 v3 §K5：练习试次顶部一行提示
                     }
                 }
                 break;
-            case "done":
+            case "done":                        // 规格 v3 §K4：按 end_status 显示结束 / 中止
                 StopMedia();
                 DropPrepared();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, L("实验结束，谢谢参与！", "実験は終了しました。ご協力ありがとうございました！", "All done. Thank you!"));
+                ShowFixation(true, EndText(st.end_status));
                 break;
-            case "posed":                       // 表演校准：提示做某类表情
+            case "posed":                       // 表演校准：提示做某类表情（下方小字：进度 + 倒计时，Update 里刷新）
                 StopMedia();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, PosedText(st.cue));
+                ShowFixation(true, PosedText(st.cue), null, PosedFoot(st, true));
                 break;
             case "posed_relax":
                 StopMedia();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, L("放松", "リラックス", "Relax"));
+                ShowFixation(true, L("放松表情，休息一下", "表情を戻して、楽にしてください", "Relax your face"));
                 break;
             case "break":
                 StopMedia();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, BreakText());   // 倒计时在 Update 里每 0.2 秒刷新
+                ShowFixation(true, BreakText(), null, UnwellText);   // 倒计时在 Update 里每 0.2 秒刷新
                 break;
-            case "rest":                        // 整场开头的静息基线
+            case "rest":                        // 静息基线（整场开头 / 结束静息 / 暂停后重新取基线）
                 StopMedia();
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, L("请放松，自然地注视前方\n+", "リラックスして、正面を自然に見てください\n+",
-                                     "Relax and look straight ahead\n+"));
+                // 「+」与试次注视点完全相同（同一位置、同一字号），说明文字单独放在它上方，B 长押提示在下方
+                ShowFixation(true, "+", L("请放松，注视正前方的「+」", "楽にして、正面の「＋」を見ていてください",
+                                          "Relax and keep looking at the \"+\""), UnwellText);
                 break;
             default:   // fixation / recovery / rating_done
                 StopMedia();
+                string caption = null;
                 if (st.phase == "fixation")
                 {
                     SetGrayLevel(LumaFor(st.upcoming));
                     PrepareUpcoming(st.upcoming);
+                    caption = TrialCaption(st.upcoming);
                 }
                 else if (st.phase == "recovery" || st.phase == "rating_done") SetGrayLevel(_lastLuma >= 0 ? _lastLuma : grayLevel);
                 SetSky(_gray);
                 HideRating();
-                ShowFixation(true, "+");
+                ShowFixation(true, "+", caption);
                 break;
         }
         MarkApplied(st);
+    }
+
+    // 注视阶段「+」上方的说明（规格 v3 §A2）：练习试次「練習」，情绪恢复刺激「最後に、リラックスできる映像を…」。
+    // 后者是对受试者的承诺：只在本场确实有结束刺激（state.run.n_closing > 0，没有该字段按 0）时说
+    private string TrialCaption(StimSpec up)
+    {
+        if (!Has(up)) return null;
+        if (up.trial_class == "practice") return L("练习", "練習", "Practice");
+        if (up.trial_class == "closing" && _st?.run != null && _st.run.n_closing > 0)
+            return L("最后，请观看一段让人放松的影像", "最後に、リラックスできる映像をご覧ください",
+                     "Finally, please enjoy a relaxing video");
+        return null;
+    }
+
+    // 静息 / 休息卡下方一行（规格 v3 §K3）
+    private string UnwellText => L("如感不适，请长按 B 键", "気分が悪くなったら B ボタンを長押ししてください",
+                                   "If you feel unwell, press and hold the B button");
+
+    // 结束语（规格 v3 §K4）：stopped / error = 中止；done / ""（旧后端）= 正常结束
+    private string EndText(string endStatus)
+    {
+        if (endStatus == "stopped" || endStatus == "error")
+            return L("实验已中止。\n请稍候，实验员马上过来。",
+                     "実験を中止しました。\nそのままお待ちください。\n実験者がまいります。",
+                     "The experiment has been stopped.\nPlease wait; the experimenter is coming.");
+        return L("实验已结束。\n请保持佩戴头显，稍候片刻。",
+                 "実験は終了しました。\nヘッドセットをつけたまま、\nそのままお待ちください。",
+                 "The experiment is over.\nPlease keep the headset on and wait.");
     }
 
     // phase_seen / version_seen：头显已经应用的阶段与状态版本
@@ -905,6 +1055,7 @@ public class StimulusPlayer : MonoBehaviour
     // ── 天空盒接管 / 还原 ──────────────────────────────────────────
     private void Takeover()
     {
+        _conn?.Close();                                  // 连接设置只在空闲时可用（规格 v3 §P2）
         if (_active) return;
         _active = true;
         ShowIdleCard(false);
@@ -933,7 +1084,11 @@ public class StimulusPlayer : MonoBehaviour
         _active = false;
         StopMedia();
         HideRating();
+        HideCard();
         ShowFixation(false, "");
+        _instrRun = "";
+        _subjPauseAt = -1f;
+        _subjPauseSeenPaused = false;
         if (_origSkybox != null) RenderSettings.skybox = _origSkybox;
         _curId = "";
         _hsState = "idle";
@@ -1162,7 +1317,7 @@ public class StimulusPlayer : MonoBehaviour
         Debug.Log($"[StimPlayer] 呈现 {s.id}（{_curKind}）");
     }
 
-    private string LoadingText => L("加载中…", "読み込み中…", "Loading…");
+    private string LoadingText => L("加载中…", "読み込み中です…", "Loading…");
 
     // 本地已有文件的刺激：加载超过 1.5 秒还没开始呈现才把「+」换成「加载中…」
     private IEnumerator LoadingHint(int seq)
@@ -1188,15 +1343,55 @@ public class StimulusPlayer : MonoBehaviour
         }
     }
 
+    private string PosedName(Cue c)
+    {
+        int k = System.Array.IndexOf(StimText.EmotionKeys, c.emotion);
+        string[] labels = StimText.PosedLabels(_lang);
+        return k >= 0 ? labels[k] : c.emotion;
+    }
+
+    // posed（hold）：做这个表情并保持。进度与倒计时在下方小字（PosedFoot）
     private string PosedText(Cue c)
     {
         if (c == null || string.IsNullOrEmpty(c.emotion)) return "+";
-        int k = System.Array.IndexOf(StimText.EmotionKeys, c.emotion);
-        string[] labels = StimText.Labels(_lang);
-        string name = k >= 0 ? labels[k] : c.emotion;
-        string head = L($"请做出「{name}」的表情并保持", $"「{name}」の表情をして、そのまま保ってください",
-                        $"Make a \"{name}\" face and hold it");
-        return head + $"\n{c.i} / {c.n}";
+        string name = PosedName(c);
+        return c.emotion == "neutral"
+            ? L("请保持面无表情", "表情をつくらず、\n無表情のまま保ってください", "Keep a neutral face and hold it")
+            : L($"请做出「{name}」的表情并保持", $"「{name}」の表情をつくり、\nそのまま保ってください",
+                $"Make a \"{name}\" face and hold it");
+    }
+
+    // posed_ready（规格 v3 §A2）：下一个是什么表情 +「準備してください」
+    private string PosedReadyText(Cue c)
+    {
+        if (c == null || string.IsNullOrEmpty(c.emotion))
+            return L("请准备", "準備してください", "Get ready");
+        string name = PosedName(c);
+        return c.emotion == "neutral"
+            ? L("下一个：面无表情\n请准备", "次は「無表情」です。\n準備してください", "Next: neutral face\nGet ready")
+            : L($"下一个：「{name}」\n请准备", $"次は「{name}」の表情です。\n準備してください",
+                $"Next: \"{name}\"\nGet ready");
+    }
+
+    // 表演校准下方小字：「i / n」，hold 阶段再加「あと N 秒」（暂停时不往下数）
+    private string PosedFoot(PbState st, bool countdown)
+    {
+        var c = st?.cue;
+        string prog = c != null && c.n > 0 ? $"{c.i} / {c.n}" : "";
+        if (!countdown) return prog;
+        float rem = Remaining(st);
+        if (float.IsNaN(rem)) return prog;
+        int sec = Mathf.Max(1, Mathf.CeilToInt(rem - 0.05f));
+        string left = L($"还剩 {sec} 秒", $"あと {sec} 秒", $"{sec} s left");
+        return prog.Length > 0 ? prog + "  ・  " + left : left;
+    }
+
+    /// <summary>本阶段剩余秒数（phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数，暂停时不数）；无固定时长为 NaN。</summary>
+    private float Remaining(PbState st)
+    {
+        if (st == null || st.phase_duration_s <= 0f) return float.NaN;
+        float since = _stAt >= 0f && !st.paused ? Time.realtimeSinceStartup - _stAt : 0f;
+        return Mathf.Max(0f, st.phase_duration_s - st.phase_elapsed_s - since);
     }
 
     private void Fail(string why)
@@ -1204,7 +1399,8 @@ public class StimulusPlayer : MonoBehaviour
         _hsState = "error";
         if (string.IsNullOrEmpty(_hsError)) _hsError = why;
         _errorAt = Time.realtimeSinceStartup;
-        ShowFixation(true, L("加载失败，正在重试…", "読み込みに失敗しました。再試行中…", "Load failed, retrying…"));
+        // 受试者不需要看到「失败」：只说在准备。具体原因在状态回报的 error 里给实验员
+        ShowFixation(true, L("正在准备，请稍候", "準備に時間がかかっています\nしばらくお待ちください", "Preparing, please wait"));
     }
 
     private void ApplyPauseSeek(PbState st)
@@ -1311,7 +1507,9 @@ public class StimulusPlayer : MonoBehaviour
           .Append(",\"backlog\":").Append(FeaBacklog)
           .Append(",\"dropped\":").Append(_feaDropped)
           .Append(",\"backend_url\":\"").Append(StimNet.Esc(BackendConfig.BaseUrl)).Append('"')
+          // 规格 v3 §P2：transport = conn_mode = usb | lan | server（面板选择按方式，intent / 文件覆盖按地址推断）
           .Append(",\"transport\":\"").Append(BackendConfig.Transport).Append('"')
+          .Append(",\"conn_mode\":\"").Append(BackendConfig.ConnMode).Append('"')
           .Append(",\"battery\":").Append((batt >= 0f && !float.IsNaN(batt) ? batt : -1f).ToString("0.##", Inv))
           .Append(",\"battery_state\":\"").Append(SystemInfo.batteryStatus.ToString()).Append('"')
           .Append(",\"user_present\":").Append(B(UserPresent))
@@ -1324,8 +1522,51 @@ public class StimulusPlayer : MonoBehaviour
           // 约定之外的附加字段（只增不改）：手柄是否连着（C14）、设备型号（X10）
           .Append(",\"controller\":").Append(B(RatingPanel.ControllerConnected))
           .Append(",\"device\":\"").Append(StimNet.Esc(SystemInfo.deviceModel)).Append('"');
+        // ── 规格 v3 §C ──
+        sb.Append(",\"ctrl_r\":").Append(B(OVRInput.IsControllerConnected(OVRInput.Controller.RTouch)))
+          .Append(",\"ctrl_l\":").Append(B(OVRInput.IsControllerConnected(OVRInput.Controller.LTouch)))
+          .Append(",\"ctrl_r_batt\":").Append(CtrlBattJson(OVRInput.Controller.RTouch))
+          .Append(",\"ctrl_l_batt\":").Append(CtrlBattJson(OVRInput.Controller.LTouch))
+          .Append(",\"os_version\":\"").Append(StimNet.Esc(SystemInfo.operatingSystem)).Append('"')
+          .Append(",\"device_model\":\"").Append(StimNet.Esc(SystemInfo.deviceModel)).Append('"')
+          .Append(",\"build_rev\":\"").Append(StimNet.Esc(BuildRev)).Append('"')
+          .Append(",\"fea_sensor_hz\":").Append(SensorHz.ToString("0.#", Inv));
         sb.Append('}');
         return sb.ToString();
+    }
+
+    // 手柄电量 0–100；没连着 / 取不到为 null。OVRInput 的这个接口在 OpenXR 下已弃用、恒返回 0，
+    // 0 一律当「取不到」（真没电的手柄也连不上）
+    private static string CtrlBattJson(OVRInput.Controller c)
+    {
+        if (Application.isEditor || !OVRInput.IsControllerConnected(c)) return "null";
+#pragma warning disable 0618
+        int b = OVRInput.GetControllerBatteryPercentRemaining(c);
+#pragma warning restore 0618
+        return b > 0 && b <= 100 ? b.ToString(Inv) : "null";
+    }
+
+    private static string _buildRev;
+
+    /// <summary>打包时的 git 版本（Resources/build_info.json：git_rev，dirty 时加 -dirty）；没有该文件（编辑器 / 旧打包）为空串。</summary>
+    public static string BuildRev
+    {
+        get
+        {
+            if (_buildRev != null) return _buildRev;
+            _buildRev = "";
+            try
+            {
+                var ta = Resources.Load<TextAsset>("build_info");
+                if (ta != null)
+                {
+                    var bi = JsonUtility.FromJson<BuildInfo>(ta.text);
+                    if (bi != null && !string.IsNullOrEmpty(bi.git_rev)) _buildRev = bi.git_rev + (bi.dirty ? "-dirty" : "");
+                }
+            }
+            catch (System.Exception e) { Debug.LogWarning("[StimPlayer] 读取 build_info.json 失败：" + e.Message); }
+            return _buildRev;
+        }
     }
 
     private string L(string zh, string ja, string en) => StimText.L(_lang, zh, ja, en);
@@ -1338,20 +1579,47 @@ public class StimulusPlayer : MonoBehaviour
         c.renderMode = RenderMode.WorldSpace;
         c.worldCamera = _eyeCamera;
         var r = _fixRoot.GetComponent<RectTransform>();
-        r.sizeDelta = new Vector2(1600, 300);
-        _fixRoot.transform.localScale = Vector3.one * 0.001f;
-        _fixText = StimUi.MakeText(r, "+", 120, Vector2.zero, new Vector2(1600, 300), Color.white);
+        r.sizeDelta = new Vector2(1600, 520);
+        _fixRoot.transform.localScale = Vector3.one * 0.001f;       // 2.0 m 处 1° ≈ 35 单位
+        // 主文字：「+」（160 号 ≈ 4.6°，位置 / 字号与旧版完全相同）或提示语（60 号 ≈ 1.7°，最多 3 行，居中）
+        _fixText = StimUi.MakeText(r, "+", 120, Vector2.zero, new Vector2(1600, 360), Color.white);
+        // 「+」上方的说明（静息基线用）：不和「+」挤在同一段文字里，「+」才能留在正中、大小与试次一致
+        _fixHint = StimUi.MakeText(r, "", MsgFontSize, new Vector2(0, 200), new Vector2(1600, 100), Color.white);
+        // 下方小字（B 长押提示、表演校准的进度 / 倒计时）：y = −215 单位（≈ −6.1°），与 3 行提示语（≈ ±110）不重叠
+        _fixFoot = StimUi.MakeText(r, "", FootFontSize, new Vector2(0, -215), new Vector2(1600, 70),
+                                   new Color(0.86f, 0.88f, 0.92f, 1f));
         _fixRoot.SetActive(false);
 
         _rating = new RatingPanel(this, _rig, _eyeCamera, panelWidth, panelDistance, () => _lang, PlaceInFront);
         _rating.OnSubmitted = OnRatingSubmitted;
 
+        _card = new InfoCard(_eyeCamera);
+        _conn = new ConnectionPanel(this, _rig, _eyeCamera, () => _lang, PlaceInFront, () => HasRig ? EyeAnchor : null,
+                                    ConnStatusNow, CanOpenConn);
         BuildIdleCard();
         BuildPauseNote();
     }
 
-    // 暂停提示：正前方 1.8 m、偏上 0.42 m 的一行小字（0.8 m 宽），在注视点（±0.15 m）和自评面板（上沿约 +0.33 m @ 2 m）
-    // 之上，不挡刺激画面中央，也不挡面板的射线（文字不接收射线）
+    // ── 连接设置（规格 v3 §P2）──
+    private ConnectionPanel _conn;
+
+    private ConnectionPanel.Status ConnStatusNow() => new ConnectionPanel.Status
+    {
+        mode = BackendConfig.ConnMode, url = BackendConfig.BaseUrl, preferred = BackendConfig.PreferredUrl,
+        connected = BackendConnected, starting = _lastPollOkAt < 0f && Time.realtimeSinceStartup < 5f,
+        error = _lastPollError, rttMs = BackendConnected ? _lastRttMs : -1,
+    };
+
+    // 只在空闲时：没接管天空盒，且最后一次收到的状态不是正式实验（App 在实验中途重启、还没连上时也允许——正好用来恢复连接）
+    private bool CanOpenConn() => !_active && (_st == null || _st.mode != "sequence");
+
+    // 暂停提示：与注视点 / 自评面板同在 2.0 m 处的一行字（0.8 m × 0.1 m ≈ 22.6° × 2.9°，字 52 号 ≈ 1.5°）。
+    // 只有注视点 / 刺激时摆在正前方偏上 0.21 m（≈ +6°，「+」上沿约 +2.3°）；静息基线的说明（_fixHint，
+    // 画布 y = 150…250 单位 = 0.15…0.25 m）在时摆到说明上沿之上 3 cm（中心 0.33 m ≈ +9.4°），不盖住说明；
+    // 自评面板在时摆在面板上沿之上 3 cm，不压面板、不挡面板的射线（文字不接收射线）
+    private const float PauseDist = 2.0f, PauseLowY = 0.21f, PauseH = 0.104f;
+    private const float FixHintTopM = 0.25f;   // _fixHint 上沿（相对眼高，m）：中心 200 + 高 100/2，× 0.001 m/单位
+
     private void BuildPauseNote()
     {
         _pauseRoot = new GameObject("StimPlayerPausedNote");
@@ -1359,8 +1627,8 @@ public class StimulusPlayer : MonoBehaviour
         c.renderMode = RenderMode.WorldSpace;
         c.worldCamera = _eyeCamera;
         var r = _pauseRoot.GetComponent<RectTransform>();
-        r.sizeDelta = new Vector2(1000, 150);
-        _pauseRoot.transform.localScale = Vector3.one * (0.8f / 1000f);
+        r.sizeDelta = new Vector2(800, 104);
+        _pauseRoot.transform.localScale = Vector3.one * 0.001f;
 
         var bg = new GameObject("Bg");
         bg.transform.SetParent(r, false);
@@ -1368,40 +1636,94 @@ public class StimulusPlayer : MonoBehaviour
         bgr.anchorMin = Vector2.zero; bgr.anchorMax = Vector2.one; bgr.offsetMin = bgr.offsetMax = Vector2.zero;
         var bgi = bg.AddComponent<Image>();
         ModernUI.Round(bgi, 30f);
-        bgi.color = new Color(0.06f, 0.07f, 0.09f, 0.8f);
+        bgi.color = new Color(0.05f, 0.06f, 0.08f, 0.92f);   // 与自评面板同一底色
         bgi.raycastTarget = false;
 
-        _pauseText = StimUi.MakeText(r, "", 58, Vector2.zero, new Vector2(960, 140), Color.white);
+        _pauseText = StimUi.MakeText(r, "", 52, Vector2.zero, new Vector2(770, 100), Color.white);
         _pauseRoot.SetActive(false);
     }
 
-    // 正式实验（sequence）被暂停时显示「已暂停，请稍候」；休息（自己有提示）/ 结束 / 空闲时不显示。不隐藏刺激画面
+    private bool FixHintVisible => _fixRoot != null && _fixRoot.activeSelf && _fixHint != null
+                                   && !string.IsNullOrEmpty(_fixHint.text);
+
+    // 暂停提示的高度（相对眼高，m）：自评面板可见时放在面板上沿之上；说明卡片可见时放在卡片之上；
+    // 静息基线说明可见时放在说明之上
+    private float PauseY(out int spot)
+    {
+        float top = _rating != null ? _rating.TopEdgeOffsetM : float.NaN;
+        if (!float.IsNaN(top)) { spot = 2; return top * (PauseDist / _rating.Distance) + 0.03f + PauseH / 2f; }
+        if (_card != null && _card.Visible) { spot = 3; return _card.TopEdgeOffsetM * (PauseDist / InfoCard.Dist) + 0.03f + PauseH / 2f; }
+        if (FixHintVisible) { spot = 1; return FixHintTopM + 0.03f + PauseH / 2f; }
+        spot = 0;
+        return PauseLowY;
+    }
+
+    private void PlacePauseNote()
+    {
+        float y = PauseY(out _pauseSpot);
+        var panel = _pauseSpot == 2 ? _rating.VisibleRoot : null;
+        if (panel != null && Mathf.Abs(_rating.Distance - PauseDist) < 0.01f)
+        {
+            // 与面板同一朝向、正好在它上方（面板是在它出现那一刻按头部朝向摆的）
+            _pauseRoot.transform.rotation = panel.transform.rotation;
+            _pauseRoot.transform.position = panel.transform.position + Vector3.up * (y - RatingPanel.PanelYOffset);
+        }
+        else if (_pauseSpot == 3 && Mathf.Abs(InfoCard.Dist - PauseDist) < 0.01f)
+        {
+            _pauseRoot.transform.rotation = _card.Root.transform.rotation;
+            _pauseRoot.transform.position = _card.Root.transform.position + Vector3.up * (y - InfoCard.YOffset);
+        }
+        else PlaceInFront(_pauseRoot, PauseDist, y);
+    }
+
+    /// <summary>受试者请求的暂停（本地刚长按过，或后端确认 auto_pause_reason = subject_request）。</summary>
+    private bool SubjectPauseShown(PbState st) =>
+        _subjPauseAt >= 0f || (st != null && st.paused && st.auto_pause_reason == "subject_request");
+
+    private string SubjectPauseText => L("已暂停，实验员马上过来。", "一時停止しました。実験者がまいります。",
+                                         "Paused. The experimenter is coming.");
+
+    // 暂停提示的文字：宽度跟着文字走（800–1500 单位 ≈ 22.6°–41°），受试者暂停的那句一行放得下
+    private void SetPauseText(string text)
+    {
+        if (_pauseText.text == text) return;
+        _pauseText.text = text;
+        float w = Mathf.Clamp(_pauseText.preferredWidth + 70f, 800f, 1500f);
+        ((RectTransform)_pauseRoot.transform).sizeDelta = new Vector2(w, 104f);
+        _pauseText.rectTransform.sizeDelta = new Vector2(w - 30f, 100f);
+    }
+
+    // 正式实验（sequence）被暂停时显示「已暂停，请稍候」；休息（自己有提示）/ 结束 / 空闲时不显示。不隐藏刺激画面。
+    // 受试者长按请求的暂停（本地立即 / 后端确认后）显示「一時停止しました。実験者がまいります。」，休息中也显示
     private void UpdatePauseNote()
     {
-        if (_pauseRoot == null || _rig == null) return;
+        if (_pauseRoot == null || !HasRig) return;
         var st = _st;
-        bool show = _active && st != null && st.paused && st.mode == "sequence"
-                    && st.phase != "break" && st.phase != "done" && st.phase != "idle";
+        bool live = _active && st != null && st.mode == "sequence" && st.phase != "done" && st.phase != "idle";
+        bool subj = live && SubjectPauseShown(st);
+        bool show = subj || (live && st.paused && st.phase != "break");
         if (!show)
         {
             if (_pauseRoot.activeSelf) _pauseRoot.SetActive(false);
             return;
         }
+        SetPauseText(subj ? SubjectPauseText : L("已暂停，请稍候", "一時停止中　お待ちください", "Paused, please wait"));
         if (!_pauseRoot.activeSelf)
         {
-            _pauseText.text = L("已暂停，请稍候", "一時停止中です。お待ちください", "Paused, please wait");
-            PlaceInFront(_pauseRoot, 1.8f, 0.42f);
+            PlacePauseNote();
             _pauseRoot.SetActive(true);
             return;
         }
-        // 转头太多就重新摆到正前方
-        Transform eye = _rig.centerEyeAnchor;
+        // 自评面板 / 说明卡片 / 静息说明出现或收起：换高度；转头太多：重新摆到正前方
+        PauseY(out int spot);
+        Transform eye = EyeAnchor;
+        bool turned = false;
         if (eye != null)
         {
             Vector3 fwd = eye.forward; fwd.y = 0f;
-            if (fwd.sqrMagnitude > 1e-4f && Vector3.Angle(fwd.normalized, _pauseRoot.transform.forward) > 45f)
-                PlaceInFront(_pauseRoot, 1.8f, 0.42f);
+            turned = fwd.sqrMagnitude > 1e-4f && Vector3.Angle(fwd.normalized, _pauseRoot.transform.forward) > 45f;
         }
+        if (turned || spot != _pauseSpot) PlacePauseNote();
     }
 
     // 休息阶段的提示：倒计时（phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数）、
@@ -1409,29 +1731,224 @@ public class StimulusPlayer : MonoBehaviour
     private string BreakText()
     {
         var st = _st;
-        if (st != null && st.paused)
-            return L("请戴好头显，等待实验员继续", "ヘッドセットを装着して、実験者の再開をお待ちください",
-                     "Please put the headset on and wait for the experimenter");
-        if (st == null || st.phase_duration_s <= 0f)
-            return L("休息一下\n可以闭眼放松，稍后继续", "少し休憩しましょう\n目を閉じてリラックスしてください",
+        bool subj = SubjectPauseShown(st);       // 受试者自己请求的暂停：上方暂停提示说「実験者がまいります」，这里只请他休息
+        if (st != null && st.paused && !subj)
+            return L("休息延长中\n请保持佩戴头显，等待实验员的指示", "休憩を延長しています\nヘッドセットを着けたまま、\n実験者の合図をお待ちください",
+                     "The break has been extended\nPlease keep the headset on\nand wait for the experimenter");
+        if (st == null || st.phase_duration_s <= 0f || subj)
+            return L("休息一下\n可以闭上眼睛", "ひと休みしてください\n目を閉じていてもかまいません",
                      "Take a short break\nYou can close your eyes");
         float since = _stAt >= 0f ? Time.realtimeSinceStartup - _stAt : 0f;
         float rem = st.phase_duration_s - st.phase_elapsed_s - since;
         if (rem <= 10f)
-            return L("即将继续，请戴好头显、注视前方", "まもなく再開します。ヘッドセットを装着して正面を見てください",
-                     "Resuming soon. Put the headset on and look straight ahead");
+            return L("即将继续\n请调整好头显，注视正前方", "まもなく再開します\nヘッドセットを整えて、正面をご覧ください",
+                     "Resuming soon\nAdjust the headset and look straight ahead");
         int sec = Mathf.CeilToInt(rem);
         string mmss = (sec / 60).ToString(Inv) + ":" + (sec % 60).ToString("00", Inv);
-        return L($"休息一下  剩余 {mmss}\n可以闭眼放松", $"休憩中  残り {mmss}\n目を閉じてリラックスしてください",
-                 $"Take a short break  {mmss} left\nYou can close your eyes");
+        return L($"休息中　剩余 {mmss}\n可以闭上眼睛", $"休憩中　残り {mmss}\n目を閉じていてもかまいません",
+                 $"Short break · {mmss} left\nYou can close your eyes");
     }
 
+    // 带倒计时的提示每 0.2 秒刷新：休息（主文字）、表演校准 hold（下方小字）
     private void UpdateBreakText()
     {
-        if (!_active || _st == null || _st.phase != "break" || _fixRoot == null || !_fixRoot.activeSelf) return;
+        if (!_active || _st == null || _fixRoot == null || !_fixRoot.activeSelf) return;
+        if (_st.phase != "break" && _st.phase != "posed") return;
         if (Time.realtimeSinceStartup < _breakNextRefresh) return;
         _breakNextRefresh = Time.realtimeSinceStartup + 0.2f;
-        ShowFixation(true, BreakText());
+        if (_st.phase == "break") ShowFixation(true, BreakText(), null, UnwellText);
+        else ShowFixation(true, PosedText(_st.cue), null, PosedFoot(_st, true));
+    }
+
+    // ── 说明卡片（instructions / posed_intro）─────────────────────────
+    private void HideCard()
+    {
+        if (_card != null && _card.Visible) _card.Root.SetActive(false);
+    }
+
+    private StimInstructionText.Ctx InstrCtx()
+    {
+        var st = _st;
+        var run = st?.run;
+        var set = run?.settings;
+        // 「最初の N 回は練習です」只在本场确实有练习试次时说：只认 state.run.n_practice（没有该字段 = 0），
+        // 不再按 settings.practice_ids 推断（续跑时已做过的练习不会再做）
+        int practice = run != null ? Mathf.Max(0, run.n_practice) : 0;
+        float est = run != null ? run.est_expected_s : 0f;
+        return new StimInstructionText.Ctx
+        {
+            // 预计时长取整到 5 分钟（「およそ」），不到 5 分钟不提
+            minutes = est >= 150f ? Mathf.Max(5, Mathf.RoundToInt(est / 300f) * 5) : 0,
+            breaks = set != null && set.break_every > 0,
+            posed = set == null || (set.posed_reps > 0 && (run.purpose ?? "") != "norming"),
+            practice = practice,
+            askIntensity = st?.rating_opts == null || st.rating_opts.ask_intensity,
+        };
+    }
+
+    // 按当前阶段刷新卡片内容（翻页、倒计时、手柄提示）；第一次显示时摆到正前方，转头超过 45° 重新摆
+    private void RefreshCard()
+    {
+        var st = _st;
+        if (_card == null || st == null || (st.phase != "instructions" && st.phase != "posed_intro")) { HideCard(); return; }
+        string title, page = "", body, footL = "", footR;
+        var style = InfoCard.FootStyle.Action;
+        if (st.phase == "instructions")
+        {
+            int n = StimInstructionText.Pages;
+            _instrPage = Mathf.Clamp(_instrPage, 0, n - 1);
+            bool last = _instrPage == n - 1;
+            title = StimInstructionText.Title(_lang, _instrPage);
+            page = $"{_instrPage + 1} / {n}";
+            body = StimInstructionText.Body(_lang, _instrPage, InstrCtx());
+            if (_instrPage > 0) footL = StimInstructionText.Back(_lang);
+            footR = last ? StimInstructionText.Start(_lang) : StimInstructionText.Next(_lang);
+            // 已按「开始」/ 暂停中：不响应翻页，返回提示也收起
+            if (_instrSentAt >= 0f)
+            {
+                footR = StimInstructionText.Starting(_lang); footL = ""; style = InfoCard.FootStyle.Passive;
+            }
+            else if (st.paused || _subjPauseAt >= 0f)
+            {
+                footR = StimInstructionText.Paused(_lang); footL = ""; style = InfoCard.FootStyle.Passive;
+            }
+            else if (!Application.isEditor && !RatingPanel.ControllerConnected)
+            {
+                footR = L("请拿起手柄，扣一下扳机", "コントローラーを手に取り、トリガーを引いてください",
+                          "Pick up a controller and pull the trigger");
+                style = InfoCard.FootStyle.Warn;
+            }
+        }
+        else
+        {
+            title = StimInstructionText.PosedIntroTitle(_lang);
+            body = StimInstructionText.PosedIntroBody(_lang);
+            float rem = Remaining(st);
+            footR = float.IsNaN(rem) ? StimInstructionText.Starting(_lang)
+                                     : StimInstructionText.StartsIn(_lang, Mathf.Max(1, Mathf.CeilToInt(rem - 0.05f)));
+            style = InfoCard.FootStyle.Passive;
+        }
+        _card.Set(title, page, body, footL, footR, style);
+        if (!_card.Visible)
+        {
+            PlaceInFront(_card.Root, InfoCard.Dist, InfoCard.YOffset);
+            _card.Root.SetActive(true);
+        }
+        else
+        {
+            Transform eye = EyeAnchor;
+            Vector3 fwd = eye.forward; fwd.y = 0f;
+            if (fwd.sqrMagnitude > 1e-4f && Vector3.Angle(fwd.normalized, _card.Root.transform.forward) > 45f)
+                PlaceInFront(_card.Root, InfoCard.Dist, InfoCard.YOffset);
+        }
+    }
+
+    private void UpdateCard()
+    {
+        if (!_active || _card == null || !_card.Visible) return;
+        if (Time.realtimeSinceStartup < _cardNextRefresh) return;
+        _cardNextRefresh = Time.realtimeSinceStartup + 0.25f;
+        RefreshCard();
+    }
+
+    // ── 受试者输入：指导语翻页、长按 B / Y 请求暂停 ───────────────────
+    private bool InSequence(PbState st) =>
+        _active && st != null && st.mode == "sequence" && st.phase != "done" && st.phase != "idle"
+        && !string.IsNullOrEmpty(st.phase);
+
+    private void UpdateSubjectInput()
+    {
+        var st = _st;
+        float now = Time.realtimeSinceStartup;
+        bool b = OVRInput.Get(OVRInput.RawButton.B), y = OVRInput.Get(OVRInput.RawButton.Y);
+        bool shortB = false;
+        if (b && _holdBAt < 0f) _holdBAt = now;
+        if (y && _holdYAt < 0f) _holdYAt = now;
+        if (!b && _holdBAt >= 0f)
+        {
+            shortB = !_holdFired && now - _holdBAt < ShortPressSec;
+            _holdBAt = -1f;
+        }
+        if (!y && _holdYAt >= 0f) _holdYAt = -1f;
+        if (_holdBAt < 0f && _holdYAt < 0f) _holdFired = false;
+
+        // 长按 B 或 Y ≥ 1.5 秒：请求暂停（sequence 模式、实验进行中；一次按住只触发一次）
+        if (!_holdFired && InSequence(st))
+        {
+            float hb = _holdBAt >= 0f ? now - _holdBAt : 0f, hy = _holdYAt >= 0f ? now - _holdYAt : 0f;
+            if (hb >= SubjectHoldSec || hy >= SubjectHoldSec)
+            {
+                _holdFired = true;
+                RequestSubjectPause(Mathf.RoundToInt(Mathf.Max(hb, hy) * 1000f), hb >= hy ? "B" : "Y");
+            }
+        }
+
+        // 指导语翻页：扳机 / A 下一页（最后一页 = 开始），B（短按）/ X 上一页
+        if (st == null || st.phase != "instructions" || _card == null || !_card.Visible) return;
+        if (st.paused || _subjPauseAt >= 0f) return;                   // 暂停中：等实验员
+        if (_instrSentAt >= 0f)
+        {
+            if (now - _instrSentAt < InstrResendAfter) return;
+            _instrSentAt = -1f;                                         // 10 秒了后端还在本阶段：允许再按一次
+            RefreshCard();
+        }
+        if (now - _instrPageAt < InstrMinDwell) return;
+        bool next = OVRInput.GetDown(OVRInput.RawButton.A) || OVRInput.GetDown(OVRInput.RawButton.RIndexTrigger)
+                 || OVRInput.GetDown(OVRInput.RawButton.LIndexTrigger);
+        bool back = shortB || OVRInput.GetDown(OVRInput.RawButton.X);
+        if (next) InstrNext();
+        else if (back) InstrBack();
+    }
+
+    private void InstrNext()
+    {
+        if (_instrPage < StimInstructionText.Pages - 1)
+        {
+            _instrPage++;
+            _instrPageAt = Time.realtimeSinceStartup;
+        }
+        else
+        {
+            _instrSentAt = Time.realtimeSinceStartup;
+            _events?.Add("", "instructions_done", "pages=" + StimInstructionText.Pages, NowMs());
+            Debug.Log("[StimPlayer] 指导语读完：打点 instructions_done");
+        }
+        RefreshCard();
+    }
+
+    private void InstrBack()
+    {
+        if (_instrPage <= 0) return;
+        _instrPage--;
+        _instrPageAt = Time.realtimeSinceStartup;
+        RefreshCard();
+    }
+
+    // 受试者长按请求暂停：打点 + 立即本地显示（不等后端）
+    private void RequestSubjectPause(int holdMs, string btn)
+    {
+        _subjPauseAt = Time.realtimeSinceStartup;
+        _subjPauseSeenPaused = _st != null && _st.paused && _st.auto_pause_reason == "subject_request";
+        _events?.Add(_curId ?? "", "subject_pause", $"hold_ms={holdMs} btn={btn}", NowMs());
+        Debug.Log($"[StimPlayer] 受试者长按 {btn} {holdMs} ms：请求暂停（subject_pause）");
+        UpdatePauseNote();
+        if (_card != null && _card.Visible) RefreshCard();
+    }
+
+    // 本地「已请求暂停」的收起条件：后端暂停过又继续了（操作员已处理），或 10 秒内后端一直没暂停（旧后端 / 打点丢了）；
+    // 实验结束 / 回到空闲也收起
+    private void UpdateSubjectLatch(PbState st)
+    {
+        if (_subjPauseAt < 0f) return;
+        bool end = st.mode != "sequence" || st.phase == "done" || st.phase == "idle";
+        if (!end && st.paused) { _subjPauseSeenPaused = true; return; }
+        if (end || _subjPauseSeenPaused || Time.realtimeSinceStartup - _subjPauseAt > SubjectLatchMaxSec)
+        {
+            if (!_subjPauseSeenPaused && !end)
+                Debug.LogWarning("[StimPlayer] subject_pause 发出 10 秒后端仍未暂停（旧后端或打点未送达）：收起本地提示");
+            _subjPauseAt = -1f;
+            _subjPauseSeenPaused = false;
+        }
     }
 
     // 空闲状态卡（约定 §1.6）：mode=idle 或连不上后端时显示在正前方，实验开始后隐藏
@@ -1442,7 +1959,7 @@ public class StimulusPlayer : MonoBehaviour
         c.renderMode = RenderMode.WorldSpace;
         c.worldCamera = _eyeCamera;
         var r = _idleRoot.GetComponent<RectTransform>();
-        r.sizeDelta = new Vector2(1200, 520);
+        r.sizeDelta = new Vector2(1200, 700);            // 下方一行留给「接続設定」按钮（规格 v3 §P2）
         _idleRoot.transform.localScale = Vector3.one * (0.9f / 1200f);   // 0.9 m 宽
 
         var bg = new GameObject("Bg");
@@ -1454,9 +1971,13 @@ public class StimulusPlayer : MonoBehaviour
         bgi.color = new Color(0.06f, 0.07f, 0.09f, 0.85f);
         bgi.raycastTarget = false;
 
-        _idleTitle = StimUi.MakeText(r, "", 54, new Vector2(0, 190), new Vector2(1120, 90), Color.white);
-        _idleBody = StimUi.MakeText(r, "", 34, new Vector2(0, -50), new Vector2(1120, 380), new Color(0.85f, 0.88f, 0.95f),
+        // 画布 1200 × 700（中心原点）：标题 y = 280，诊断信息 y = 215…−195（10 行 × 32 号），底部按钮 y = −273
+        _idleTitle = StimUi.MakeText(r, "", 54, new Vector2(0, 280), new Vector2(1120, 90), Color.white);
+        // 标题是给受试者看的（大、白）；下面是给实验员的诊断信息（小、灰），不抢标题
+        _idleBody = StimUi.MakeText(r, "", 32, new Vector2(0, 10), new Vector2(1120, 410), new Color(0.62f, 0.66f, 0.74f),
                                     TextAnchor.UpperLeft);
+        // 「接続設定」（只在空闲时显示，ConnectionPanel 管射线 / 点击）：右下角 320 × 84（1.6 m 处 ≈ 8.6° × 2.3°）
+        _conn.AttachIdleButton(r, new Vector2(1200 / 2f - 40 - 160, -273), new Vector2(320, 84));
         _idleRoot.SetActive(false);
     }
 
@@ -1469,13 +1990,13 @@ public class StimulusPlayer : MonoBehaviour
 
     private void UpdateIdleCard()
     {
-        if (_idleRoot == null || _rig == null) return;
-        bool show = !_active;
+        if (_idleRoot == null || !HasRig) return;
+        bool show = !_active && !(_conn != null && _conn.IsOpen);   // 连接设置面板打开时让位给面板
         ShowIdleCard(show);
         if (!show) return;
 
         // 转头太多就重新摆到正前方
-        Transform eye = _rig.centerEyeAnchor;
+        Transform eye = EyeAnchor;
         if (eye != null)
         {
             Vector3 fwd = eye.forward; fwd.y = 0f;
@@ -1487,52 +2008,97 @@ public class StimulusPlayer : MonoBehaviour
         _idleNextRefresh = Time.realtimeSinceStartup + 0.5f;
 
         string url = BackendConfig.BaseUrl;
-        string tr = BackendConfig.Transport;
+        string tr = BackendConfig.Transport;            // usb | lan | server（规格 v3 §P2）
+        string trName = _conn != null ? _conn.ModeShort(tr) : tr;
         var sb = new StringBuilder(256);
+        bool starting = _lastPollOkAt < 0f && Time.realtimeSinceStartup < 5f;
+        bool failing = !BackendConnected && !starting;
+        if (_conn != null)
+        {
+            _conn.BackgroundDiscovery = failing;         // 空闲且连不上：也监听同一网络里 PC 的信标
+            _conn.UpdateIdleButton(true);
+        }
         if (BackendConnected)
         {
-            _idleTitle.text = L("等待实验开始", "実験開始を待っています", "Waiting for the experiment to start");
-            sb.Append(L("后端：", "バックエンド：", "Backend: ")).Append(url).Append("（").Append(tr).Append("）")
+            _idleTitle.text = L("请稍候，实验即将开始", "実験の開始までお待ちください", "Please wait for the experiment to start");
+            sb.Append(L("连接：", "接続：", "Connection: ")).Append(trName).Append("  ").Append(url)
               .Append(L("  已连接", "  接続済み", "  connected"));
         }
         else
         {
-            bool starting = _lastPollOkAt < 0f && Time.realtimeSinceStartup < 5f;
-            _idleTitle.text = starting ? L("正在连接后端…", "バックエンドに接続中…", "Connecting to backend…")
-                                       : L("后端未连接：", "バックエンド未接続：", "Backend not connected: ") + url;
-            sb.Append(L("后端：", "バックエンド：", "Backend: ")).Append(url).Append("（").Append(tr).Append("）");
+            // 标题只放短句（地址在下面第一行）：旧版把地址拼进标题，日语下会截断
+            _idleTitle.text = starting ? L("正在连接后端…", "サーバーに接続中…", "Connecting to backend…")
+                                       : L("后端未连接", "サーバーに接続できません", "Backend not connected");
+            sb.Append(L("连接：", "接続：", "Connection: ")).Append(trName).Append("  ").Append(url);
             if (!string.IsNullOrEmpty(_lastPollError)) sb.Append("\n  ").Append(_lastPollError);
-            sb.Append('\n').Append(tr == "usb"
-                ? L("  请检查 USB 线、adb reverse tcp:9500 tcp:9500、start.bat",
-                    "  USB ケーブル・adb reverse tcp:9500 tcp:9500・start.bat を確認してください",
-                    "  Check the USB cable, adb reverse tcp:9500 tcp:9500 and start.bat")
-                : L("  请检查 Wi-Fi 与服务器上的 start.bat",
-                    "  Wi-Fi とサーバーの start.bat を確認してください",
-                    "  Check Wi-Fi and start.bat on the server"));
+            sb.Append('\n').Append(tr == BackendConfig.ModeUsb
+                ? L("  请检查 USB 线，并在电脑上运行 quest.ps1 up",
+                    "  USB ケーブルを確認し、PC で quest.ps1 up を実行してください",
+                    "  Check the USB cable and run quest.ps1 up on the PC")
+                : tr == BackendConfig.ModeLan
+                    ? L("  请检查是否与电脑在同一 Wi-Fi、电脑上的 start_relay.bat",
+                        "  PC と同じ Wi-Fi か、PC の start_relay.bat を確認してください",
+                        "  Check the PC is on the same Wi-Fi and start_relay.bat is running")
+                    : L("  请检查 Wi-Fi 与服务器上的 start.bat",
+                        "  Wi-Fi とサーバーの start.bat を確認してください",
+                        "  Check Wi-Fi and start.bat on the server"));
+            // 同一网络里发现了笔记本网页（中继）：提示可以在「接続設定」里切过去
+            var found = failing && _conn != null ? _conn.Discovered : null;
+            // （旧版 Text 只在空格处换行：分两行写，名字长也不会在奇怪的位置断开）
+            if (found != null && found.Count > 0)
+                sb.Append('\n').Append(L($"  发现电脑：{found[0].name}（{found[0].host}）\n  → 可在「连接设置」中切换",
+                                         $"  PC が見つかりました：{found[0].name}（{found[0].host}）\n  →「接続設定」で切り替えられます",
+                                         $"  Found a PC: {found[0].name} ({found[0].host})\n  -> switch to it under Connection"));
         }
 
         sb.Append('\n').Append("FEA：");
         float hz = FeaHz;
         string src = FtSrcName;
         if (src == "visual") sb.Append(L("正常", "正常", "OK")).Append(' ').Append(hz.ToString("0", Inv)).Append(" Hz");
-        else if (src == "audio") sb.Append(L("音频驱动（不可用，请检查面部追踪设置）", "音声駆動（使用不可。顔トラッキング設定を確認）",
+        else if (src == "audio") sb.Append(L("音频驱动（不可用，请检查面部追踪设置）", "音声ベース（使用不可：本体設定のフェイストラッキングを確認）",
                                              "audio-driven (unusable, check face tracking settings)"));
         else sb.Append(L("无数据（请戴好头显）", "データなし（ヘッドセットを正しく装着してください）", "no data (put the headset on)"));
         if (FeaBacklog > 0 || _feaDropped > 0)
             sb.Append(L("  积压 ", "  未送信 ", "  backlog ")).Append(FeaBacklog)
               .Append(L("  丢弃 ", "  破棄 ", "  dropped ")).Append(_feaDropped);
 
-        sb.Append('\n').Append(L("权限：面部追踪 ", "権限：顔トラッキング ", "Permissions: face ")).Append(FacePerm ? "○" : "×")
-          .Append(L("  眼动追踪 ", "  視線トラッキング ", "  eye ")).Append(EyePerm ? "○" : "×");
+        sb.Append('\n').Append(L("权限：面部追踪 ", "権限：フェイストラッキング ", "Permissions: face ")).Append(FacePerm ? "○" : "×")
+          .Append(L("  眼动追踪 ", "  アイトラッキング ", "  eye ")).Append(EyePerm ? "○" : "×");
         sb.Append('\n').Append(L("对时：", "時刻同期：", "Clock: "))
           .Append(_clockKnown ? _clockOffset.ToString(Inv) + " ms" : L("未知", "未取得", "unknown"));
-        sb.Append('\n').Append("v").Append(Application.version).Append("  ID ").Append(InstanceId);
+        sb.Append('\n').Append("v").Append(Application.version);
+        if (!string.IsNullOrEmpty(BuildRev)) sb.Append(" (").Append(BuildRev).Append(')');
+        sb.Append("  ID ").Append(InstanceId);
+        if (BackendConfig.FailoverOff) sb.Append("  failover off");
         _idleBody.text = sb.ToString();
+    }
+
+    // 头部（中心眼）锚点。设备上恒为 _rig.centerEyeAnchor；编辑器截图（M1UiSnapshot）没有 OVRCameraRig，用替身 Transform
+    private bool HasRig
+    {
+        get
+        {
+#if UNITY_EDITOR
+            if (_snapEye != null) return true;
+#endif
+            return _rig != null;
+        }
+    }
+
+    private Transform EyeAnchor
+    {
+        get
+        {
+#if UNITY_EDITOR
+            if (_snapEye != null) return _snapEye;
+#endif
+            return _rig.centerEyeAnchor;
+        }
     }
 
     private void PlaceInFront(GameObject go, float dist, float yOffset)
     {
-        Transform eye = _rig.centerEyeAnchor;
+        Transform eye = EyeAnchor;
         Vector3 fwd = eye.forward; fwd.y = 0f;
         if (fwd.sqrMagnitude < 1e-4f) fwd = Vector3.forward;
         fwd.Normalize();
@@ -1540,13 +2106,17 @@ public class StimulusPlayer : MonoBehaviour
         go.transform.rotation = Quaternion.LookRotation(fwd, Vector3.up);
     }
 
-    private void ShowFixation(bool show, string text)
+    /// <param name="hint">「+」上方的说明（静息基线、练习 / 情绪恢复试次的注视）；null / 空 = 不显示</param>
+    /// <param name="foot">下方小字（B 长押提示、表演校准进度）；null / 空 = 不显示</param>
+    private void ShowFixation(bool show, string text, string hint = null, string foot = null)
     {
         if (_fixRoot == null) return;
         if (show)
         {
             _fixText.text = text;
-            _fixText.fontSize = text == "+" ? 160 : 64;
+            _fixText.fontSize = text == "+" ? 160 : MsgFontSize;
+            _fixHint.text = hint ?? "";
+            _fixFoot.text = foot ?? "";
             if (!_fixRoot.activeSelf) PlaceInFront(_fixRoot, 2.0f, 0f);
         }
         _fixRoot.SetActive(show);
@@ -1564,9 +2134,13 @@ public class StimulusPlayer : MonoBehaviour
             _nextRigSearch = Time.realtimeSinceStartup + 0.5f;
             EnsureRig();
         }
+        // 连接设置：射线 / 点击 / 局域网发现。先于 UpdateIdleCard：同一帧里点开面板，空闲卡片同一帧就让位
+        _conn?.Tick(_idleRoot != null && _idleRoot.activeSelf);
         UpdateIdleCard();
         UpdateFocusReport();
+        UpdateSubjectInput();
         UpdateBreakText();
+        UpdateCard();
         UpdatePauseNote();
     }
 
@@ -1580,5 +2154,112 @@ public class StimulusPlayer : MonoBehaviour
         OVRManager.HMDUnmounted -= OnXrStateChanged;
         _cur?.End();
         _preJob?.p?.End();
+        _conn?.StopDiscovery();                          // 关 UDP 端口、释放 MulticastLock
     }
+
+    private void OnApplicationQuit() => _conn?.StopDiscovery();
+
+#if UNITY_EDITOR
+    // ── 编辑器截图钩子（Assets/Editor/M1UiSnapshot.cs 用；只在编辑器里编译，设备上不存在）──────
+    // 编辑模式下没有 OVRCameraRig、没有后端：用替身眼睛 Transform + 相机，走真实的 BuildUi / Apply /
+    // UpdateIdleCard / UpdateBreakText / UpdatePauseNote，布局与文案的改动会直接反映到截图里。
+    private Transform _snapEye;
+
+    /// <summary>用替身眼睛与相机建 UI（真实的 BuildUi）。返回自评面板。</summary>
+    public RatingPanel EditorSnapshotInit(Transform eye, Camera cam)
+    {
+        _snapEye = eye;
+        _eyeCamera = cam;
+        if (_gray == null)
+        {
+            _gray = new Texture2D(4, 2, TextureFormat.RGB24, false);
+            _grayNow = -1f;
+            SetGrayLevel(grayLevel);
+        }
+        if (_fixRoot == null) BuildUi();
+        return _rating;
+    }
+
+    public string EditorLang { get => _lang; set => _lang = value; }
+    public GameObject EditorFixRoot => _fixRoot;
+    public GameObject EditorIdleRoot => _idleRoot;
+    public GameObject EditorPauseRoot => _pauseRoot;
+    public GameObject EditorCardRoot => _card != null ? _card.Root : null;
+    public GameObject EditorConnRoot => _conn != null ? _conn.Root : null;
+    public ConnectionPanel EditorConn => _conn;
+
+    /// <summary>指导语翻到第 page 页（0 起）。sent = 已按过最后一页的「开始」。</summary>
+    public void EditorInstrPage(int page, bool sent = false)
+    {
+        _instrPage = page;
+        _instrSentAt = sent ? Time.realtimeSinceStartup : -1f;
+        RefreshCard();
+    }
+
+    /// <summary>受试者长按 B 1.5 秒（真实的 RequestSubjectPause：本地立即显示，事件队列在编辑器里不存在就不打点）。</summary>
+    public void EditorSubjectPause() => RequestSubjectPause(1500, "B");
+
+    /// <summary>喂一份后端播放状态（与 GET /api/stimlib/playback 同形的 JSON），走真实的 Apply。</summary>
+    public void EditorApplyState(string json) => Apply(JsonUtility.FromJson<PbState>(json));
+
+    /// <summary>空闲卡用的连接 / FEA 状态。</summary>
+    public void EditorSetBackend(bool connected, string pollError, bool feaOk)
+    {
+        float now = Time.realtimeSinceStartup;
+        _lastPollOkAt = connected ? now : now - 100f;
+        _lastPollError = pollError ?? "";
+        _feaTimes.Clear();
+        if (feaOk)
+        {
+            _lastFtSrc = 1;
+            _feaLastValidAt = now;
+            for (int i = 449; i >= 0; i--) _feaTimes.Enqueue(now - i / 90f);
+        }
+        else
+        {
+            _lastFtSrc = 0;
+            _feaLastValidAt = -10f;
+        }
+        _clockKnown = connected;
+        _clockOffset = connected ? 12 : 0;
+        _lastRttMs = connected ? 48 : -1;
+    }
+
+    /// <summary>跑一遍每帧更新的 UI（空闲卡 / 休息倒计时 / 暂停提示），节流计时清零。</summary>
+    public void EditorTickUi()
+    {
+        _idleNextRefresh = 0f;
+        _breakNextRefresh = 0f;
+        _cardNextRefresh = 0f;
+        UpdateIdleCard();
+        UpdateBreakText();
+        UpdateCard();
+        UpdatePauseNote();
+    }
+
+    /// <summary>刺激加载超过 1.5 秒时的「加载中…」（LoadingHint 的那一步）。</summary>
+    public void EditorShowLoading() => ShowFixation(true, LoadingText);
+
+    /// <summary>刺激加载失败（真实的 Fail：「加载失败，正在重试…」）。</summary>
+    public void EditorFail(string why) => Fail(why);
+
+    /// <summary>回到空闲：收起自评 / 注视点 / 暂停提示，还原天空盒。</summary>
+    public void EditorReset()
+    {
+        Release();
+        _st = null;
+        _hsState = "";
+        _hsError = "";
+        _ratedKey = "";
+        _instrRun = "";
+        _phaseSeen = "";
+        _subjPauseAt = -1f;
+        _subjPauseSeenPaused = false;
+        HideCard();
+        _conn?.EditorReset();
+        if (_pauseRoot != null) _pauseRoot.SetActive(false);
+        if (_idleRoot != null) _idleRoot.SetActive(false);
+        if (_fixRoot != null) _fixRoot.SetActive(false);
+    }
+#endif
 }

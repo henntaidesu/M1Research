@@ -15,16 +15,28 @@
   要它带就得改五个脚本 + 重打包重装头显应用——采集期间不划算。代价是这些接口
   仍然裸露在公网上（FEA 上传、会话上传、刺激控制读写、自评、WebRTC 信令）。
   刺激静态文件只放行媒体（图片 / 视频 / 音频），同目录的 CSV / JSON 要登录（见 _MEDIA_EXT）。
+
+本机令牌（规格 v3 B3）：后端每次启动生成一个随机 32 位 hex，写到 CoreCode/backend/runtime/local_token.txt
+（runtime/ 不进 git）。请求头 X-Local-Token 与它一致的请求**视同已登录**（任何接口）——给本机脚本
+tools/quest.ps1（watch 写会话标注、backup）用，不必把网页口令放进脚本。令牌只在本机文件里，不经任何接口返回；
+后端重启即换新令牌。非默认端口（9501 以外，如测试用的临时后端）写 local_token_<端口>.txt，不覆盖正式后端的令牌。
 """
 import hashlib
 import hmac
+import logging
+import os
+import secrets
 import time
 
 from .. import config
 from .. import settings_store
 
+logger = logging.getLogger(__name__)
+
 COOKIE_NAME = "wfer_session"
 SESSION_MAX_AGE = int(config.AUTH_SESSION_DAYS * 86400)
+LOCAL_TOKEN_HEADER = "X-Local-Token"
+_local_token = {"value": "", "path": None}
 
 # 放行清单：(方法, 路径)。方法要分开写——例如刺激图 GET 是头显在拉图，
 # 同一路径的 DELETE 是网页在删图，后者必须拦住。
@@ -112,6 +124,44 @@ def check_token(token: str | None) -> bool:
     if exp < time.time():
         return False
     return hmac.compare_digest(sig, _sign(exp))
+
+
+def local_token_path():
+    """正式后端（端口 9501）：runtime/local_token.txt；其他端口：runtime/local_token_<端口>.txt。"""
+    if config.PORT == 9501:
+        return config.LOCAL_TOKEN_PATH
+    return config.LOCAL_TOKEN_PATH.with_name(f"local_token_{config.PORT}.txt")
+
+
+def init_local_token() -> str:
+    """后端启动时调用：生成新的本机令牌并原子写进 local_token_path()。写不进只告警（脚本拿不到令牌，网页登录不受影响）。"""
+    tok = secrets.token_hex(16)
+    _local_token["value"] = tok
+    path = local_token_path()
+    _local_token["path"] = path
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(tok, encoding="ascii")
+        os.replace(tmp, path)
+    except OSError as e:
+        logger.warning("本机令牌写不进 %s：%s（quest.ps1 无法带令牌调接口）", path, e)
+    return tok
+
+
+def check_local_token(value) -> bool:
+    """X-Local-Token 是否与本次启动生成的令牌一致（等时比较；没生成过一律 False）。"""
+    tok = _local_token["value"]
+    if not tok or not value:
+        return False
+    return hmac.compare_digest(str(value).strip().encode("utf-8"), tok.encode("utf-8"))
+
+
+def request_authed(request) -> bool:
+    """请求视同已登录：会话 Cookie 有效，或带了正确的 X-Local-Token。request 只需有 .cookies / .headers。"""
+    if check_token(request.cookies.get(COOKIE_NAME)):
+        return True
+    return check_local_token(request.headers.get(LOCAL_TOKEN_HEADER))
 
 
 def verify(username, password) -> bool:

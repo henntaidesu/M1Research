@@ -1,0 +1,52 @@
+{
+ "id": "ssq",
+ "version": "Kennedy1993",
+ "title": {"ja": "シミュレータ酔い質問紙（SSQ）", "zh": "模拟器晕动症问卷（SSQ）", "en": "Simulator Sickness Questionnaire (SSQ)"},
+ "citation": "Kennedy, R. S., Lane, N. E., Berbaum, K. S., & Lilienthal, M. G. (1993). Simulator Sickness Questionnaire: An enhanced method for quantifying simulator sickness. The International Journal of Aviation Psychology, 3(3), 203-220.",
+ "note": {
+  "ja": "倫理審査で承認された紙の正式版で実施し、ここでは回答を転記するだけです。各症状の「いまの」程度を 0–3 で記録します。",
+  "zh": "用伦理委员会批准的纸质正式版施测，这里只做转录。每个症状按「现在」的程度记 0–3。",
+  "en": "Administer the ethics-approved paper version; this form only transcribes the answers. Rate each symptom as it is now (0-3)."
+ },
+ "translation_status": "draft",
+ "translation_note": {"ja": "暫定訳です。紙の正式版の文言を優先してください。", "zh": "暂定译文，以纸质正式版为准", "en": "Draft translation; the official paper version takes precedence."},
+ "scale": {
+  "min": 0, "max": 3,
+  "labels": {
+   "ja": ["なし", "少し", "中程度", "ひどい"],
+   "zh": ["无", "轻微", "中等", "严重"],
+   "en": ["None", "Slight", "Moderate", "Severe"]
+  }
+ },
+ "items": [
+  {"code": "ssq01", "en": "General discomfort", "ja": "全身の不快感", "zh": "全身不适", "sub": ["N", "O"], "reverse": false},
+  {"code": "ssq02", "en": "Fatigue", "ja": "疲労感", "zh": "疲劳", "sub": ["O"], "reverse": false},
+  {"code": "ssq03", "en": "Headache", "ja": "頭痛", "zh": "头痛", "sub": ["O"], "reverse": false},
+  {"code": "ssq04", "en": "Eyestrain", "ja": "眼の疲れ", "zh": "眼睛疲劳", "sub": ["O"], "reverse": false},
+  {"code": "ssq05", "en": "Difficulty focusing", "ja": "目のピントが合いにくい", "zh": "视物难以对焦", "sub": ["O", "D"], "reverse": false},
+  {"code": "ssq06", "en": "Increased salivation", "ja": "唾液が増える", "zh": "唾液增多", "sub": ["N"], "reverse": false},
+  {"code": "ssq07", "en": "Sweating", "ja": "発汗", "zh": "出汗", "sub": ["N"], "reverse": false},
+  {"code": "ssq08", "en": "Nausea", "ja": "吐き気", "zh": "恶心", "sub": ["N", "D"], "reverse": false},
+  {"code": "ssq09", "en": "Difficulty concentrating", "ja": "集中しにくい", "zh": "注意力难以集中", "sub": ["N", "O"], "reverse": false},
+  {"code": "ssq10", "en": "Fullness of head", "ja": "頭が重い（頭がいっぱいな感じ）", "zh": "头部胀满感", "sub": ["D"], "reverse": false},
+  {"code": "ssq11", "en": "Blurred vision", "ja": "目のかすみ", "zh": "视物模糊", "sub": ["O", "D"], "reverse": false},
+  {"code": "ssq12", "en": "Dizzy (eyes open)", "ja": "めまい（目を開けているとき）", "zh": "头晕（睁眼时）", "sub": ["D"], "reverse": false},
+  {"code": "ssq13", "en": "Dizzy (eyes closed)", "ja": "めまい（目を閉じているとき）", "zh": "头晕（闭眼时）", "sub": ["D"], "reverse": false},
+  {"code": "ssq14", "en": "Vertigo", "ja": "回転性のめまい", "zh": "眩晕（天旋地转感）", "sub": ["D"], "reverse": false},
+  {"code": "ssq15", "en": "Stomach awareness", "ja": "胃の不快感（胃が気になる）", "zh": "胃部不适感", "sub": ["N"], "reverse": false},
+  {"code": "ssq16", "en": "Burping", "ja": "げっぷ", "zh": "打嗝", "sub": ["N"], "reverse": false}
+ ],
+ "subscales": {
+  "N": {"en": "Nausea", "ja": "吐き気", "zh": "恶心"},
+  "O": {"en": "Oculomotor", "ja": "眼球運動", "zh": "眼动"},
+  "D": {"en": "Disorientation", "ja": "見当識障害", "zh": "定向障碍"}
+ },
+ "scoring": {
+  "type": "ssq",
+  "weights": {"N": 9.54, "O": 7.58, "D": 13.92},
+  "total_key": "TS",
+  "total_weight": 3.74,
+  "ranges": {"N": [0, 200.34], "O": [0, 159.18], "D": [0, 292.32], "TS": [0, 235.62]},
+  "note": "N/O/D = 子量表原始和 × 权重；TS = (N_raw + O_raw + D_raw) × 3.74。同时给出 N_raw / O_raw / D_raw。"
+ }
+}

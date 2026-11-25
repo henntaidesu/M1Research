@@ -35,7 +35,7 @@ public class VRStimulusControlPanel : MonoBehaviour
     public enum FallbackLang { Chinese = 0, Japanese = 1, English = 2 }
 
     [Header("语言（仅后端未连上时生效）")]
-    public FallbackLang fallbackLanguage = FallbackLang.Chinese;
+    public FallbackLang fallbackLanguage = FallbackLang.Japanese;   // 研究在日本做（场景里没有序列化覆盖）
 
     [Header("后端")]
     [Tooltip("留空＝用 BackendConfig.BaseUrl（服务器公网地址）。只在编辑器里临时改才填。")]
