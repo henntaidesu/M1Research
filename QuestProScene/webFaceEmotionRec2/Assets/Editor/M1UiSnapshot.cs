@@ -22,8 +22,8 @@
 // 规格 v3 §K8 新增：instructions_p1..p5 / instructions_sent / instructions_subject_pause、posed_intro、posed_ready(_neutral)、
 // posed_hold、end_done / end_stopped、fixation_practice / fixation_closing、rating_full_practice / rating_quick_practice、
 // pause_subject / pause_subject_local / pause_subject_rating / pause_subject_break。
-// 规格 v3 §P2 新增：idle_disconnected_found、idle_conn_hover、conn_connected / conn_testing / conn_failed_usb / conn_discovered /
-// conn_none_found / conn_switched_lan / conn_failover（ConnectionPanel.Editor* 喂假状态，不开 UDP 端口、不发请求、不写 PlayerPrefs）；
+// 规格 v3 §P2 新增（2026-11-26 改为只有 USB）：idle_conn_hover、conn_connected / conn_testing / conn_ok / conn_failed_usb /
+// conn_relay_502 / conn_wrong_relay（ConnectionPanel.Editor* 喂假状态，不发请求、不写 PlayerPrefs）；
 // fixation_closing_no_count、instructions_p5_no_practice（练习 / 结束刺激的文字只在 run.n_practice / n_closing > 0 时出现）。
 // 另有 -executeMethod M1UiSnapshot.CheckBuildInfo：写 build_info.json → Resources.Load 读回 → 删除（验证 build_rev）。
 
@@ -202,9 +202,9 @@ public static class M1UiSnapshot
             () => { _p.EditorApplyState(Pb("rating", stim: "quick")); _r.EditorShowControllerHint(); });
 
         // 空闲卡
-        Add("idle_connected", "idle card, backend connected, FEA visual 90 Hz",
+        Add("idle_connected", "idle card, backend connected, blendshape visual 90 Hz",
             () => { _p.EditorSetBackend(true, "", true); _p.EditorTickUi(); });
-        Add("idle_disconnected", "idle card, backend unreachable, no FEA",
+        Add("idle_disconnected", "idle card, backend unreachable, no blendshape",
             () =>
             {
                 WaitPastBoot();
@@ -213,77 +213,56 @@ public static class M1UiSnapshot
         Add("idle_disconnected_bootlang", $"idle card before the first successful poll: app default language ('{bootLang}'), not the run language",
             () => { WaitPastBoot(); _p.EditorLang = bootLang; _p.EditorSetBackend(false, "Cannot connect to destination host", false); _p.EditorTickUi(); });
 
-        Add("idle_disconnected_found", "idle card, backend unreachable, a PC on the same network discovered (hint line)",
-            () =>
-            {
-                WaitPastBoot();
-                _p.EditorConn.EditorDiscovery(true, 6f, ("MAKURO-LAPTOP", "http://192.168.10.23:9500", true, "nas.makurochan.com"));
-                _p.EditorSetBackend(false, "Cannot resolve destination host", false); _p.EditorTickUi();
-            });
         Add("idle_conn_hover", "idle card (connected), controller ray hovering the Connection button",
             () => { _p.EditorSetBackend(true, "", true); _p.EditorTickUi(); _p.EditorConn.EditorHoverIdle(true); });
 
-        // ── 连接设置面板（规格 v3 §P2）──
-        string srv = BackendConfig.DefaultBaseUrl, usb = BackendConfig.UsbUrl;
-        Add("conn_connected", "connection panel: server connected (RTT 48 ms), discovery just started (searching)",
-            () =>
-            {
-                var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeServer, srv, true, "", 48);
-                c.EditorDiscovery(true, 1f);
-                c.EditorOpen();
-            });
-        Add("conn_testing", "connection panel: testing USB (GET http://127.0.0.1:9500/health), current = server",
-            () =>
-            {
-                var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeServer, srv, true, "", 52);
-                c.EditorDiscovery(true, 2f);
-                c.EditorTesting(BackendConfig.ModeUsb, usb);
-                c.EditorOpen();
-            });
-        Add("conn_failed_usb", "connection panel: USB test failed (timeout) -> 'run quest.ps1 up', still on the server",
-            () =>
-            {
-                var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeServer, srv, true, "", 51);
-                c.EditorDiscovery(true, 12f);
-                c.EditorResult(false, BackendConfig.ModeUsb, usb, "Request timeout", -1);
-                c.EditorOpen();
-            });
-        Add("conn_discovered", "connection panel: current = USB (3 ms), 2 PCs discovered (one relay, one without relay)",
+        // ── 连接设置面板（规格 v3 §P2；2026-11-26 起只有 USB）──
+        string usb = BackendConfig.UsbUrl;
+        Add("conn_connected", "connection panel: USB connected (RTT 3 ms), nothing tested yet",
             () =>
             {
                 var c = _p.EditorConn;
                 c.EditorStatus(BackendConfig.ModeUsb, usb, true, "", 3);
-                c.EditorDiscovery(true, 9f,
-                    ("MAKURO-LAPTOP", "http://192.168.10.23:9500", true, "nas.makurochan.com"),
-                    ("LAB-DESKTOP-02", "http://192.168.10.57:9500", false, "localhost"));
                 c.EditorOpen();
             });
-        Add("conn_none_found", "connection panel: server unreachable (DNS), listening 12 s, nothing found",
+        Add("conn_testing", "connection panel: testing USB (GET http://127.0.0.1:9500/health), currently not connected",
             () =>
             {
                 var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeServer, srv, false, "Cannot resolve destination host", -1);
-                c.EditorDiscovery(true, 12f);
+                c.EditorStatus(BackendConfig.ModeUsb, usb, false, "Cannot connect to destination host", -1);
+                c.EditorTesting(BackendConfig.ModeUsb, usb);
                 c.EditorOpen();
             });
-        Add("conn_switched_lan", "connection panel: switched to a discovered PC (LAN) OK, backend_url.txt note",
+        Add("conn_ok", "connection panel: USB test OK (RTT 4 ms)",
             () =>
             {
                 var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeLan, "http://192.168.10.23:9500", true, "", 9);
-                c.EditorDiscovery(true, 15f, ("MAKURO-LAPTOP", "http://192.168.10.23:9500", true, "nas.makurochan.com"));
-                c.EditorResult(true, BackendConfig.ModeLan, "http://192.168.10.23:9500", "", 9, fileNote: true);
+                c.EditorStatus(BackendConfig.ModeUsb, usb, true, "", 4);
+                c.EditorResult(true, BackendConfig.ModeUsb, usb, "", 4, same: true);
                 c.EditorOpen();
             });
-        Add("conn_failover", "connection panel: USB chosen but unreachable, failover to the server (note line)",
+        Add("conn_failed_usb", "connection panel: USB test failed (connection refused) -> 'run quest.ps1 up'",
             () =>
             {
                 var c = _p.EditorConn;
-                c.EditorStatus(BackendConfig.ModeServer, srv, true, "", 61, preferred: usb);
-                c.EditorDiscovery(true, 12f);
+                c.EditorStatus(BackendConfig.ModeUsb, usb, false, "Cannot connect to destination host", -1);
+                c.EditorResult(false, BackendConfig.ModeUsb, usb, "Cannot connect to destination host", -1);
+                c.EditorOpen();
+            });
+        Add("conn_relay_502", "connection panel: USB OK but the laptop relay cannot reach the server (HTTP 502)",
+            () =>
+            {
+                var c = _p.EditorConn;
+                c.EditorStatus(BackendConfig.ModeUsb, usb, false, "HTTP 502", -1);
+                c.EditorResult(false, BackendConfig.ModeUsb, usb, "HTTP 502", -1);
+                c.EditorOpen();
+            });
+        Add("conn_wrong_relay", "connection panel: the PC relays to another address, refused",
+            () =>
+            {
+                var c = _p.EditorConn;
+                c.EditorStatus(BackendConfig.ModeUsb, usb, true, "", 3);
+                c.EditorResultReason(BackendConfig.ModeUsb, usb, c.EditorRelayMismatchReason("192.168.1.20:9500"));
                 c.EditorOpen();
             });
 

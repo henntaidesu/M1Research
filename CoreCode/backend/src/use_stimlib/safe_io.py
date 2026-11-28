@@ -15,6 +15,10 @@ open(..., "a") 抛 PermissionError。写日志失败**绝不能中止实验**，
 
 CSV 追加与 JSON 写完都 flush + os.fsync（规格 v3 H）：断电 / 蓝屏时已返回 "ok" 的行确实在盘上。
 fsync 本身失败只记日志、不算写失败（数据已交给系统，再重试会重复行）。
+追加前文件末尾没有换行（断电截断的半行）时先补 \\n，新行不会粘到半行上（审查 2026-11-26）。
+
+撤回名单（审查 2026-11-26）：read_withdrawn / withdrawn_match / norm_subject 给后端各处（问卷录入、备份）
+统一读 Capture/_withdrawn.json——utf-8-sig，读不出就报错（fail closed），按归一键匹配近似 ID。
 
 暂存文件并回后删不掉（典型：实验员看到 write_warning 提示，又用 Excel 打开了 .pending.csv——
 Excel 允许别人读、不允许删）时，**不能下次再整批并一遍**（会无限重复行）。做法：记下「前 N 行已并回」，
@@ -27,7 +31,9 @@ import io
 import json
 import logging
 import os
+import re
 import shutil
+import stat
 import threading
 import time
 from pathlib import Path
@@ -84,10 +90,29 @@ def fsync_file(f) -> None:
         logger.debug("fsync %s 失败：%s", getattr(f, "name", "?"), e)
 
 
+def _ends_without_newline(path: Path) -> bool:
+    """文件非空且最后一个字节不是 \\n（断电时写到一半的末行）。不存在 / 空文件为 False。"""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            if f.tell() == 0:
+                return False
+            f.seek(-1, os.SEEK_END)
+            return f.read(1) != b"\n"
+    except FileNotFoundError:
+        return False
+
+
 def _write_rows(path: Path, header: list, rows: list) -> None:
-    """一次 write 写完（先在内存里格式化好），尽量不留半批行；写完 fsync。"""
+    """一次 write 写完（先在内存里格式化好），尽量不留半批行；写完 fsync。
+
+    审查 2026-11-26：文件末尾没有换行（断电 / 蓝屏时最后一行只写了一半）时先补一个 \\n，
+    否则新行会粘在半截行后面变成一行坏数据、把新行也一起毁掉；补换行后半截行单独成行，读取端按行长丢弃它。
+    """
     new = not path.exists() or path.stat().st_size == 0
     text = _format_rows(([header] if new and header else []) + list(rows))
+    if not new and _ends_without_newline(path):
+        text = "\n" + text
     with open(path, "a", encoding="utf-8", newline="") as f:
         f.write(text)
         fsync_file(f)
@@ -412,10 +437,19 @@ def verify_manifest(manifest: dict, target_dir) -> dict:
             "mismatched": mismatched}
 
 
-def copy_file_atomic(src, dst) -> int:
+def prev_path(path) -> Path:
+    """fea.csv → fea.csv.prev（备份目标端被覆盖前的上一版，只留一代；审查 2026-11-26）。"""
+    path = Path(path)
+    return path.with_name(path.name + ".prev")
+
+
+def copy_file_atomic(src, dst, keep_prev: bool = False) -> int:
     """复制到 <dst>.m1tmp（写完 fsync）再 os.replace，并尽量保留 mtime（增量备份据此判断没变）。
 
     中途断掉不会在目标端留下看起来完整的半个文件。返回复制的字节数；失败抛 OSError（并删掉临时文件）。
+    keep_prev=True（审查 2026-11-26，备份用）：dst 已存在时先把它改名成 <dst>.prev（只留一代）再换上新文件，
+    覆盖错了（源端被 Excel 另存 / 截断）还能从 .prev 找回上一版。两次改名之间断电时 dst 暂缺、.prev 与 .m1tmp 都在，
+    下次备份会重新复制。
     """
     src, dst = Path(src), Path(dst)
     tmp = dst.with_name(dst.name + ".m1tmp")
@@ -428,11 +462,90 @@ def copy_file_atomic(src, dst) -> int:
             shutil.copystat(src, tmp)
         except OSError as e:              # 个别网络盘不让改时间戳：内容照样有效，只是下次会再复制一遍
             logger.debug("copystat %s 失败：%s", dst, e)
+        # 只读的旧文件（冻结刺激集的副本带着只读属性）：Windows 上 replace 不能覆盖只读目标，先去掉只读
+        for p in ((dst, prev_path(dst)) if keep_prev else (dst,)):
+            _make_writable(p)
+        if keep_prev and dst.exists():
+            os.replace(dst, prev_path(dst))
         os.replace(tmp, dst)
         return n
     except OSError:
         try:
+            _make_writable(tmp)
             tmp.unlink()
         except OSError:
             pass
         raise
+
+
+def _make_writable(p: Path) -> None:
+    try:
+        if p.exists() and not os.access(p, os.W_OK):
+            os.chmod(p, stat.S_IREAD | stat.S_IWRITE)
+    except OSError:
+        pass
+
+
+# ── 撤回名单（审查 2026-11-26）──────────────────────────────────────────
+# Capture/_withdrawn.json 由 DataSet/MyDataSet/withdraw_subject.py 写。读取规则与 capture_io.load_withdrawn 一致：
+# utf-8-sig（手工编辑存出的 BOM 不算坏）；文件存在却读不出 / 格式不对 = 出错（fail closed：不能当成「没人撤回」）。
+WITHDRAWN_FILE = "_withdrawn.json"
+
+
+def norm_subject(sid) -> str:
+    """受试者 ID 归一键：小写 → 切成连续字母段 / 连续数字段（其它字符都是分隔符）→ 数字段去前导零（全零留 "0"）
+    → 用 "_" 连接。p7 / P07 / P-007 / p_7 → "p_7"；P1-2 → "p_1_2" 与 P12 → "p_12" 不同。
+    审查 2026-11-26：以前先删分隔符再去前导零，P1-2 == P12、P07-2 == P72 被当成同一人。
+    与 capture_io._norm_subject、withdraw_subject.norm_subject、playback._norm_subject、compare._norm_subject
+    同一规则，改一处同步其余。"""
+    toks = re.findall(r"[a-z]+|[0-9]+", str(sid or "").lower())
+    return "_".join(t if t[0].isalpha() else (t.lstrip("0") or "0") for t in toks)
+
+
+def read_withdrawn(capture_dir) -> dict:
+    """<capture_dir>/_withdrawn.json → {exists, error, ids: {小写 ID}, keys: {归一键}, names: [原写法]}。
+
+    格式：{"subjects": [{"subject_id", ...} | "<id>", ...]} 或顶层列表。文件不存在 → error 为 ""、集合为空。
+    存在但读不出（截断、手工改坏）、不是这两种格式、某条没有 subject_id → error 非空（调用方必须拒绝继续）。
+    """
+    p = Path(capture_dir) / WITHDRAWN_FILE
+    out = {"exists": False, "error": "", "ids": set(), "keys": set(), "names": [], "path": str(p)}
+    try:
+        text = p.read_text(encoding="utf-8-sig")
+    except FileNotFoundError:
+        return out
+    except (OSError, UnicodeDecodeError) as e:
+        out.update(exists=True, error=f"{WITHDRAWN_FILE} 读不出：{e}")
+        return out
+    out["exists"] = True
+    try:
+        raw = json.loads(text)
+    except ValueError as e:
+        out["error"] = f"{WITHDRAWN_FILE} 不是合法 JSON：{e}"
+        return out
+    items = raw.get("subjects") if isinstance(raw, dict) else raw
+    if not isinstance(items, list):
+        out["error"] = f"{WITHDRAWN_FILE} 格式不对：应为 {{\"subjects\": [...]}} 或列表"
+        return out
+    for i, it in enumerate(items):
+        sid = it if isinstance(it, str) else (str(it.get("subject_id") or it.get("subject") or "")
+                                              if isinstance(it, dict) else "")
+        sid = sid.strip()
+        if not sid:
+            out["error"] = f"{WITHDRAWN_FILE} 第 {i + 1} 条没有 subject_id"
+            return out
+        out["ids"].add(sid.lower())
+        out["names"].append(sid)
+        k = norm_subject(sid)
+        if k:
+            out["keys"].add(k)
+    return out
+
+
+def withdrawn_match(reg: dict, subject_id) -> bool:
+    """subject_id 在撤回名单里（不分大小写），或与名单里某个 ID 归一后相同（p7 / P07 / P-007 当同一人）。"""
+    sid = str(subject_id or "").strip()
+    if not sid or not reg:
+        return False
+    k = norm_subject(sid)
+    return sid.lower() in reg.get("ids", ()) or bool(k and k in reg.get("keys", ()))

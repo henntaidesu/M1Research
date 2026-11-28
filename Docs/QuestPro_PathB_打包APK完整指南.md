@@ -1,18 +1,18 @@
-# Path B 完整指南（Unity 6）：把 FEA 采集打包成 APK 装进 Quest Pro
+# Path B 完整指南（Unity 6）：把 blendshape 采集打包成 APK 装进 Quest Pro
 
-> **历史文档（2026-11-23 标注）**：当前构建 / 安装 / 启动一律用 `tools/quest.ps1`（build → install → up），见 [tools/README.md](../tools/README.md) 与 [采集链路真机化_接口约定_2026-11-22.md](采集链路真机化_接口约定_2026-11-22.md) §1.1、§5。头显经 USB `adb reverse tcp:9500` → Vite 9500 → 后端 9501；FEA 由 `StimulusPlayer` 每帧采样、批量上传 `/api/stimlib/fea`。下面的局域网 IP（10.0.10.10:9501 直连）、`QuestProFaceCapture` → `/api/fea`（采集模式 `AppMode.CollectionOnly` 下已停用）、Build And Run 步骤已不再使用。Unity 6 的踩坑记录（坑 0–6）仍然有效。
+> **历史文档（2026-11-23 标注）**：当前构建 / 安装 / 启动一律用 `tools/quest.ps1`（build → install → up），见 [tools/README.md](../tools/README.md) 与 [采集链路真机化_接口约定_2026-11-22.md](采集链路真机化_接口约定_2026-11-22.md) §1.1、§5。头显经 USB `adb reverse tcp:9500` → Vite 9500 → 后端 9501；blendshape 由 `StimulusPlayer` 每帧采样、批量上传 `/api/stimlib/fea`。下面的局域网 IP（10.0.10.10:9501 直连）、`QuestProFaceCapture` → `/api/fea`（采集模式 `AppMode.CollectionOnly` 下已停用）、Build And Run 步骤已不再使用。Unity 6 的踩坑记录（坑 0–6）仍然有效。
 
 自包含、从零到跑通，**按 Unity 6（6000.x）逻辑**编写。头显独立运行一个 Unity 应用，
-读取 70 维面部数据（FEA），经局域网 POST 到 PC 后端，驱动网页「微情感生成」。
+读取 70 维面部数据（blendshape），经局域网 POST 到 PC 后端，驱动网页「微情感生成」。
 
 **数据流**
 ```
-[Quest Pro 上的 APK(Unity6)] --读70维FEA--> --POST http://10.0.10.10:9501/api/fea--> [PC 后端]
+[Quest Pro 上的 APK(Unity6)] --读70维blendshape--> --POST http://10.0.10.10:9501/api/fea--> [PC 后端]
                                                                         ↓ 规则式判7类情绪
 [PC 浏览器 微情感生成页] --轮询 /api/fea/latest--> 实时驱动 ComfyUI 生成
 ```
 - PC 局域网 IP：**10.0.10.10**；后端 **9501**；前端 **9500**。
-- Quest Pro 不开放机内摄像头原始图像，只给抽象 FEA——这是唯一路径。
+- Quest Pro 不开放机内摄像头原始图像，只给抽象 blendshape——这是唯一路径。
 
 ---
 
@@ -58,7 +58,7 @@ Unity 6 改名叫 **File → Build Profiles**。
 ## 两种方案（按需求选，别搞混）
 | | 方案一：实时联网 | 方案二：自包含采集（推荐做数据集） |
 |---|---|---|
-| 脚本 | `QuestProFaceCapture.cs`（推 FEA 到 `/api/fea`） | `QuestFeaCollector.cs`（VR 展示刺激图 + 本地记 CSV） |
+| 脚本 | `QuestProFaceCapture.cs`（推 blendshape 到 `/api/fea`） | `QuestFeaCollector.cs`（VR 展示刺激图 + 本地记 CSV） |
 | 用途 | 情绪**实时驱动** ComfyUI 生成（网页看） | 采集「表情↔时间↔图片」**训练数据** |
 | 依赖 | 后端 + 局域网 + 明文 HTTP + 防火墙（阶段一、五、七全套） | **零网络**：图片打进 APK，数据存头显本地，`adb pull` 取走 |
 | 复杂度 | 高 | 低 ✅ |
@@ -183,7 +183,7 @@ Unity 6 改名叫 **File → Build Profiles**。
 27. 头显：App 库 → 右上筛选 **未知来源 (Unknown Sources)** → 启动你的 App。
 28. 首次运行弹**面部追踪权限** → 允许。
 29. **验证 LAN 通**：头显浏览器打开 `http://10.0.10.10:9501/health` → 出 JSON = 头显能连到 PC 后端。
-30. **看效果**：PC 浏览器 `http://localhost:9500/cn/comfyui/affective` →「数据来源」选 **Quest Pro 头显 (FEA)** → 点「开始」→ 戴头显做表情，7 类概率条实时变；开「自动随情感生成」即随情绪出图。
+30. **看效果**：PC 浏览器 `http://localhost:9500/cn/comfyui/affective` →「数据来源」选 **Quest Pro 头显 (blendshape)** → 点「开始」→ 戴头显做表情，7 类概率条实时变；开「自动随情感生成」即随情绪出图。
     - Qwen-only（无 SD checkpoint）：生成方式选 **服务器工作流**。
 
 ---

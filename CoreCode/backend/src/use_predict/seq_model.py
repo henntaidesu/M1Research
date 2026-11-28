@@ -1,6 +1,6 @@
 """情绪预测的时序模型定义（GRU 基线）。
 
-输入：过去 window 的定频特征序列 (B, T, F)，F 默认 70（FEA）。
+输入：过去 window 的定频特征序列 (B, T, F)，F 默认 70（blendshape）。
 输出：未来 horizon 时刻的 7 类 logits (B, C)。
 
 torch 惰性导入（与 use_train 一致），使后端启动与规则式基线不依赖训练栈。

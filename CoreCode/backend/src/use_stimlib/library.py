@@ -135,12 +135,37 @@ def set_qc(pair_id: str, qc: str, note: str = "") -> dict | None:
     return _with_urls(meta)
 
 
+def _pair_refs(pair_id: str) -> list:
+    """当前实验流程（protocol.json）里用到这一对的地方：流程场景的已选图、extra_ids / practice_ids / closing_ids。"""
+    from . import protocol, scenes         # 懒加载：这两个模块都 import 了 library
+    p = protocol.get()
+    all_sc = scenes.list_scenes()
+    wanted = set(p.get("scene_ids") or [s["id"] for s in all_sc])
+    refs = [f"场景{s.get('no', '')}「{s.get('name', '')}」的已选图" for s in all_sc
+            if s["id"] in wanted and (s.get("selected_pair") or (s.get("selected") or {}).get("pair_id")) == pair_id]
+    names = {"extra_ids": "附加刺激", "practice_ids": "练习刺激", "closing_ids": "结束刺激"}
+    for key, name in names.items():
+        if any(protocol._pair_of(str(x)) == pair_id for x in p.get(key) or []):
+            refs.append(name)
+    return refs
+
+
 def delete_pair(pair_id: str) -> bool:
     """删整个对目录。持 _LOCK：生成线程在 _LOCK 下「重读 meta → 改 → 写回」，与删除互斥，
     就不会在删除之后把内存里的旧 meta 写回去、重建出一个僵尸对。
     meta.json 先删：Windows 下 rmtree(ignore_errors) 可能删不掉正被读取的 video.mp4，
-    目录残留时也不会再被 list_pairs 当成一个对（没有 meta 的目录会被跳过）。"""
+    目录残留时也不会再被 list_pairs 当成一个对（没有 meta 的目录会被跳过）。
+    审查 2026-11-26：实验运行中（含收尾）拒绝；当前流程用到这一对（_pair_refs）也拒绝（RuntimeError → 409）。
+    以前运行中也能删，头显正在放的刺激文件没了；流程里的已选图删了要到下一场开始才报错。"""
     d = pair_dir(pair_id)
+    from . import playback                  # 懒加载（playback import 了 library）
+    if playback.sequence_running():
+        raise RuntimeError("实验正在运行：不能删除刺激（本场结束后再删）")
+    if d.exists():
+        refs = _pair_refs(pair_id)
+        if refs:
+            raise RuntimeError("当前实验流程用到这一对（" + "、".join(refs)
+                               + "）：先在 ③ 取消选定或在 ④ 去掉，再删除；只是不想用它请点「剔除」")
     with _LOCK:
         if not d.exists():
             return False

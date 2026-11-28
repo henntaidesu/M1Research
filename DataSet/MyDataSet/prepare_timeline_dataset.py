@@ -1,4 +1,4 @@
-"""【旧滑窗链路】把 FEA 时序会话（SessionRecorder 落盘）切成滑窗训练样本，按受试者划分。
+"""【旧滑窗链路】把 blendshape 时序会话（SessionRecorder 落盘）切成滑窗训练样本，按受试者划分。
 
 正式评测已改走试次级链路（Docs/采集链路真机化_接口约定_2026-11-22.md §4.1）：
     qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py
@@ -27,7 +27,7 @@ trial_class 为 practice / closing 的不取；
 旧格式会话（没有 trial 列，如 export_affect_timeline.py 导出的）只能前向填充，标签整体晚一个试次——
 默认跳过这类会话，确需使用时加 --allow-forward-fill（D20）。
 
-**标签源默认 selfreport（自评）**。规则式 `fea` 标签由 classify_fea 从同一份 70 维 FEA 算出，
+**标签源默认 selfreport（自评）**。规则式 `fea` 标签由 classify_fea 从同一份 70 维 blendshape 算出，
 与 X 同源——用它训练等于让模型去拟合一个确定性函数 f(X)，「预测准不准」无法被证伪。
 故 `--label-source fea` 仅供调试，需显式加 `--allow-circular-labels` 才放行。
 
@@ -337,7 +337,7 @@ def assign_splits(subjects, ratios):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="FEA 时序会话 → 滑窗训练样本（按受试者划分）")
+    ap = argparse.ArgumentParser(description="blendshape 时序会话 → 滑窗训练样本（按受试者划分）")
     ap.add_argument("--root", required=True, help="采集根目录（含 <subject>/<session>/fea.csv）")
     ap.add_argument("--out", required=True, help="输出滑窗数据集目录")
     ap.add_argument("--window-s", type=float, default=5.0)
@@ -347,10 +347,10 @@ def main():
     ap.add_argument("--label-source", choices=["fea", "selfreport"], default="selfreport",
                     help="标签来源：selfreport=最近自评(默认) / fea=规则式表情(与 X 同源，仅调试)")
     ap.add_argument("--allow-circular-labels", action="store_true",
-                    help="放行 --label-source fea。该标签由 classify_fea 从同一份 FEA 算出，"
+                    help="放行 --label-source fea。该标签由 classify_fea 从同一份 blendshape 算出，"
                          "与 X 同源，训出的模型只是在拟合确定性函数，不能作为研究结论。")
     ap.add_argument("--max-gap-s", type=float, default=1.0,
-                    help="相邻 FEA 帧间隔超过该秒数即断段，不跨空洞插值（默认 1s）")
+                    help="相邻 blendshape 帧间隔超过该秒数即断段，不跨空洞插值（默认 1s）")
     ap.add_argument("--ratios", type=float, nargs=3, default=[0.7, 0.15, 0.15],
                     help="按受试者划分 train val test 比例")
     ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
@@ -363,7 +363,7 @@ def main():
           "qc_sessions.py → analyze_yield.py → prepare_trial_dataset.py → CoreCode/backend/train_trial.py")
 
     if args.label_source == "fea" and not args.allow_circular_labels:
-        print("[拒绝] --label-source fea 的标签由 classify_fea 从与 X 完全相同的 70 维 FEA 算出，")
+        print("[拒绝] --label-source fea 的标签由 classify_fea 从与 X 完全相同的 70 维 blendshape 算出，")
         print("       y = f(X) 是确定性函数，真值里没有任何独立于输入的情绪信息，")
         print("       「预测准不准」这一命题无法被证伪。请改用 --label-source selfreport；")
         print("       确需调试再加 --allow-circular-labels。")

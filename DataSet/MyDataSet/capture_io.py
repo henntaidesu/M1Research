@@ -15,14 +15,16 @@
   - 可用表演段（posed_usable）：不短于 posed_min_ms、没被暂停打断（interrupted / paused_ms 列；旧数据按
     events.csv 的 pause / auto_pause → resume 区间）、不长于 posed_hold_s × 1.5 + 500 ms。
   - 静息基线（clean_spans）：rest 阶段去掉暂停区间与 App 失焦区间（focus 事件 lost|paused → acquired：
-    受试者按 Meta 键进了系统菜单，这段 FEA 不是静息）。
+    受试者按 Meta 键进了系统菜单，这段 blendshape 不是静息）。
   - 刺激版本：stimulus.csv 的 sha 列（2026-11-23 追加）；旧会话按 meta.playlist 的同一 trial 补（stim_sha）。
     同一 stimulus_id 在不同会话里 sha 不同 = 重新生成过，是不同的刺激内容（sha_warnings）。
 
 v3 规格（2026-11-25，spec §M）追加的规则：
   - 跳过原因（skip_reason，按此顺序取第一条）：
         withdrawn        受试者撤回同意：Capture/_withdrawn.json 里列出的受试者，或该受试者任一会话的
-                         review.json withdrawn == true（撤回是受试者级的，整人跳过）
+                         review.json withdrawn == true（撤回是受试者级的，整人跳过）。
+                         审查 2026-11-26：与名单里的 ID 归一后相同（p7 / P07 / P-007，_norm_subject）也算；
+                         名单文件存在却读不出（含手工编辑的 BOM 以外的损坏）→ 脚本以非 0 退出（fail closed）
         meta_unreadable  meta.json 读不出、meta.json.bak 也读不出
         exclude / compare（同上）
         norming          purpose == "norming"（--include-norming 才读）
@@ -218,18 +220,16 @@ def truthy(v):
 def session_purpose(meta, review=None):
     """会话用途 formal / pilot / norming（spec §E）：meta.purpose；没有时按旧字段 meta.pilot。
 
-    review.json 的 pilot 覆盖：true → formal 改成 pilot（norming 保持 norming）；false → formal。
+    review.json 的 pilot（只认布尔值）覆盖：true → pilot，false → formal；norming 始终保持 norming
+    （与后端 playback._effective_purpose 一致）。2026-11-26 修正：旧版 review.pilot=false 会把 norming 会话
+    改成 formal——复核表总会带上 pilot 字段，操作员取消勾选就让常模评定会话混进正式数据集。
     """
     p = str((meta or {}).get("purpose") or "").strip().lower()
     if p not in PURPOSES:
         p = "pilot" if truthy((meta or {}).get("pilot")) else "formal"
     review = review or {}
-    if "pilot" in review:
-        if truthy(review["pilot"]):
-            if p == "formal":
-                p = "pilot"
-        else:
-            p = "formal"
+    if isinstance(review.get("pilot"), bool) and p != "norming":
+        p = "pilot" if review["pilot"] else "formal"
     return p
 
 
@@ -244,33 +244,69 @@ def consent_ok(meta):
     return truthy(si.get("consent_general"))
 
 
-def load_withdrawn(root):
+class WithdrawnRegistryError(SystemExit):
+    """撤回名单存在却读不出（审查 2026-11-26）。是 SystemExit：没人接住时脚本带说明以非 0 退出，
+    不会被 except Exception 吞掉——读不出时分不清谁撤回了，数据脚本绝不能当成「没人撤回」继续跑。"""
+
+
+def load_withdrawn(root, strict=True):
     """<root>/_withdrawn.json → {受试者 ID 小写: 条目}。
 
     格式（withdraw_subject.py 写）：{"subjects": [{"subject_id", "reason", "ts_ms", ...}, ...]}；
-    也认字符串列表与顶层列表。读不出时返回 {} 并在 "_error" 键里放说明。
+    也认字符串列表与顶层列表。
+    审查 2026-11-26（以前读不出时返回 {}，数据脚本照常跑 = 撤回失效）：按 utf-8-sig 读（手工编辑存出的 BOM 不算坏）；
+    文件存在但读不出 / 不是这两种格式 / 某条没有 subject_id → strict（默认）抛 WithdrawnRegistryError（SystemExit，
+    脚本以非 0 退出并打印说明）；strict=False 返回 {"_error": {"error": 说明}}（只给要自己处理的调用方）。
     """
     p = os.path.join(root or "", WITHDRAWN_FILE)
     out = {}
     if not os.path.exists(p):
         return out
+    err = ""
     try:
-        with open(p, encoding="utf-8") as f:
+        with open(p, encoding="utf-8-sig") as f:
             raw = json.load(f)
     except (OSError, ValueError) as e:
-        out["_error"] = {"error": f"{WITHDRAWN_FILE} 读取失败：{e}"}
-        return out
+        raw, err = None, f"读取失败：{e}"
     items = raw.get("subjects") if isinstance(raw, dict) else raw
-    for it in items or []:
+    if not err and not isinstance(items, list):
+        err = '格式不对：应为 {"subjects": [...]} 或列表'
+    for i, it in enumerate(items if not err else []):
         if isinstance(it, str):
             sid, ent = it, {"subject_id": it}
         elif isinstance(it, dict):
             sid, ent = str(it.get("subject_id") or it.get("subject") or ""), it
         else:
-            continue
-        if sid:
-            out[sid.lower()] = ent
+            sid, ent = "", None
+        if not sid.strip():
+            err = f"第 {i + 1} 条没有 subject_id"
+            break
+        out[sid.strip().lower()] = ent
+    if err:
+        msg = (f"[错误] 撤回名单 {p} {err}\n"
+               f"       读不出时分不清哪些受试者撤回了同意，数据脚本不能继续（否则撤回的数据会被读进数据集）。\n"
+               f"       修好该文件后重跑（withdraw_subject.py 每次写名单前会留 {WITHDRAWN_FILE}.bak 作上一版参考）。")
+        if strict:
+            raise WithdrawnRegistryError(msg)
+        return {"_error": {"error": f"{WITHDRAWN_FILE} {err}"}}
     return out
+
+
+def withdrawn_entry(withdrawn, subject):
+    """受试者在撤回名单里的条目：先不分大小写精确匹配，再按归一键（_norm_subject：p7 / P07 / P-007 当同一人）匹配
+    → (条目, 名单里的写法) 或 (None, "")。审查 2026-11-26：以前只比 .lower()，P007 能绕过 P07 的撤回。"""
+    if not withdrawn or not subject:
+        return None, ""
+    ent = withdrawn.get(subject.lower())
+    if isinstance(ent, dict):
+        return ent, str(ent.get("subject_id") or subject)
+    key = _norm_subject(subject)
+    if not key:
+        return None, ""
+    for k, e in withdrawn.items():
+        if k != "_error" and isinstance(e, dict) and _norm_subject(k) == key:
+            return e, str(e.get("subject_id") or k)
+    return None, ""
 
 
 def _subject_review_withdrawn(sdir):
@@ -362,9 +398,11 @@ def session_info(sdir, withdrawn=None):
     if withdrawn is None:
         withdrawn = load_withdrawn(os.path.dirname(os.path.dirname(sdir)))
     purpose = session_purpose(meta, review)
-    w_ent = withdrawn.get(subject.lower())
+    w_ent, w_name = withdrawn_entry(withdrawn, subject)          # 审查 2026-11-26：近似 ID 也算
     w_flag = bool(w_ent) or truthy(review.get("withdrawn"))
     w_reason = str((w_ent or {}).get("reason") or review.get("withdrawn_reason") or "")
+    if w_ent and w_name.lower() != subject.lower():
+        w_reason = (w_reason + "；" if w_reason else "") + f"与撤回名单里的 {w_name} 归一后相同，按同一人跳过"
     if not w_flag:
         w_flag, w_reason = _subject_review_withdrawn(sdir)
     return {
@@ -419,16 +457,13 @@ def list_sessions(root, include_pilot=False, subjects=None, fallback_fea=False, 
         dirs = sorted({os.path.dirname(p) for p in glob.glob(os.path.join(root, "*", "*", "fea.csv"))})
     dirs = [d for d in dirs if not os.path.basename(os.path.dirname(d)).startswith("_")]
     want = {str(x).lower() for x in subjects} if subjects else None      # 不分大小写（NTFS 上 P01 / p01 是同一目录）
-    withdrawn = load_withdrawn(root)
+    withdrawn = load_withdrawn(root)          # 审查 2026-11-26：名单读不出 → WithdrawnRegistryError（非 0 退出）
     out = []
     for d in dirs:
         info = session_info(d, withdrawn)
         if want is not None and info["subject"].lower() not in want:
             continue
         out.append(info)
-    if "_error" in withdrawn:
-        for info in out:
-            info["errors"].append(withdrawn["_error"]["error"] + "（撤回名单读不出，按没有撤回处理：先修好它）")
     w_subj = {s["subject"].lower(): s["withdrawn_reason"] for s in out if s["withdrawn"]}
     for info in out:
         if info["subject"].lower() in w_subj and not info["withdrawn"]:
@@ -468,10 +503,12 @@ def report_skipped(sessions, tag="", file=None):
 
 
 def _norm_subject(sid):
-    """归一键：小写、只留字母数字、数字去前导零。后端 use_stimlib/playback._norm_subject 是同一规则（开始前检查
-    subject_reuse 用它提示相近 ID），改一处同步另一处。"""
-    s = re.sub(r"[^0-9a-z]", "", sid.lower())
-    return re.sub(r"\d+", lambda m: str(int(m.group())), s)
+    """归一键：小写 → 切成连续字母段 / 连续数字段（其它字符都是分隔符）→ 数字段去前导零（全零留 "0"）→ 用 "_"
+    连接（p7 / P07 / P-007 → "p_7"；P1-2 → "p_1_2" ≠ P12 → "p_12"，审查 2026-11-26：以前先删分隔符，两者相撞）。
+    与 withdraw_subject.norm_subject、后端 use_stimlib 的 safe_io.norm_subject / playback._norm_subject（开始前检查
+    subject_reuse 用它提示相近 ID）/ compare._norm_subject 是同一规则，改一处同步其余。"""
+    toks = re.findall(r"[a-z]+|[0-9]+", str(sid or "").lower())
+    return "_".join(t if t[0].isalpha() else (t.lstrip("0") or "0") for t in toks)
 
 
 def subject_id_warnings(sessions):
@@ -560,7 +597,7 @@ def _parse_rows(rows, n_f, col_idx, src_idx):
     return ts, feats[:, :FEA_DIM], cols, source, good
 
 
-def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
+def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0, dedupe_sdk=True):
     """读 fea.csv → Fea；文件不存在或没有有效行返回 None。
 
     f0..f69 按位置读（第 2 列起，旧版 63 维补零），附加列按表头名字读，所以旧文件（75 列或 71 列）照旧可读。
@@ -568,6 +605,9 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
     崩溃截断的末行、两次写入拼在一起的行；spec §M）。旧格式只要求至少 64 列。
     drop_audio：丢弃 ft_src == 2 的行（约定 §4.2）。dedupe_api：丢弃与 headset_batch 行相距 ±1 s 内的 api_fea 行（D17）。
     min_conf > 0：丢弃 min(conf_lower, conf_upper) < min_conf 的行（缺置信度的行保留）。
+    dedupe_sdk（默认开，2026-11-26）：头显按显示帧（~90 Hz）采样，面部追踪本身只有 ~30 Hz 更新，约 60% 的行是
+    sdk_ms 没推进的重复帧（预实验实测 83 行/s、32.5 个不同 sdk_ms/s）。只留每个 sdk_ms 的第一行：重复帧不是新的
+    观测，留着会把追踪冻结当成有效数据（后端的覆盖率本来就不数这些行，约定 spec H）。没有 sdk_ms 的行照留（stats n_sdk_dup）。
     """
     if not os.path.exists(path):
         return None
@@ -609,7 +649,7 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
     source = None if src_idx is None else np.concatenate([p[3] for p in parts])
     good = np.concatenate([p[4] for p in parts])
     stats = {"n_raw": len(ts) + n_bad_len, "n_bad_row": int((~good).sum()), "n_bad_len": n_bad_len,
-             "n_audio": 0, "n_api_dup": 0, "n_low_conf": 0}
+             "n_audio": 0, "n_api_dup": 0, "n_low_conf": 0, "n_sdk_dup": 0}
     keep = good.copy()
     if drop_audio and "ft_src" in cols:
         audio = cols["ft_src"] == FT_SRC_AUDIO
@@ -634,6 +674,16 @@ def load_fea(path, drop_audio=True, dedupe_api=True, min_conf=0.0):
         return None
     order = np.argsort(ts[keep], kind="stable")
     sel = np.where(keep)[0][order]
+    if dedupe_sdk and "sdk_ms" in cols:
+        sdk = cols["sdk_ms"][sel]
+        fin = np.isfinite(sdk)
+        if fin.any():
+            prev = np.full(len(sdk), np.nan)
+            idx_f = np.where(fin)[0]
+            prev[idx_f[1:]] = sdk[idx_f[:-1]]                 # 上一个有 sdk_ms 的行的值
+            dup = fin & (sdk == prev)
+            stats["n_sdk_dup"] = int(dup.sum())
+            sel = sel[~dup]
     return Fea(ts[sel], feats[sel], {k: v[sel] for k, v in cols.items()},
                None if source is None else source[sel], stats)
 
@@ -682,7 +732,7 @@ def grid_window(ts, feats, start_ms, n, rate_hz, max_gap_ms):
 
 
 def grid_extra(fea, names, start_ms, n, rate_hz, max_gap_ms, mask, angular=False):
-    """注视 / 头部列放到与 FEA 同一网格上：(n, len(names)) f32，缺失（空串、空洞、FEA 无效帧）为 NaN。
+    """注视 / 头部列放到与 blendshape 同一网格上：(n, len(names)) f32，缺失（空串、空洞、blendshape 无效帧）为 NaN。
 
     每列只用该列有值的行插值；angular=True 时按 360° 展开再插值，避免 ±180° 处跳变被插成 0。
     """
@@ -832,7 +882,7 @@ def focus_intervals(events):
         if detail.startswith(("lost", "paused")):
             m = re.search(r"since_ms=(-?\d+)", detail)
             rows.append((t, "start", float(m.group(1)) if m else t))
-        elif detail.startswith("acquired"):
+        elif detail.startswith(("acquired", "ignored")):    # ignored：操作员强制越过失焦误报（2026-11-26）
             rows.append((t, "end", t))
     rows.sort(key=lambda x: x[0])
     out, start = [], None
@@ -849,8 +899,14 @@ def focus_intervals(events):
 
 
 def excluded_intervals(events):
-    """不能当基线的时间段：暂停区间（pause_intervals）∪ App 失焦区间（focus_intervals），按开始排序。"""
+    """暂停区间（pause_intervals）∪ App 失焦区间（focus_intervals），按开始排序（qc 的空档统计也用它）。"""
     return sorted(pause_intervals(events) + focus_intervals(events))
+
+
+def baseline_excluded_intervals(events):
+    """不能当基线（静息 / 注视）的时间段：excluded_intervals ∪ 操作员标注的说话 / 咳嗽 / 调整头显 / 噪声前后
+    （note_intervals，2026-11-26 加）。"""
+    return sorted(excluded_intervals(events) + note_intervals(events))
 
 
 def clean_spans(spans, excluded, min_ms=0):
@@ -876,7 +932,7 @@ def clean_spans(spans, excluded, min_ms=0):
 def rest_spans(events, end_fallback=None):
     """静息段（开头的静息基线 + 休息后的 after_break 静息）去掉暂停 / 失焦区间后的子段 [(a, b)]，按时间排序。
     每段附在哪个 rest 阶段里：返回 [(a, b, 阶段开始 ms)]，阶段开始用于「取最近的前一个静息段」。"""
-    excl = excluded_intervals(events)
+    excl = baseline_excluded_intervals(events)
     out = []
     for a, b in phase_spans(events, "rest", end_fallback=end_fallback):
         out += [(x, y, a) for x, y in clean_spans([(a, b)], excl)]
@@ -1014,9 +1070,36 @@ def prior_exposure_index(sessions):
     out = {}
     for s in sorted(sessions, key=lambda s: (s["subject"].lower(), s["sort_ms"], s["session"])):
         key_subj = s["subject"].lower()
-        out[(s["subject"], s["session"])] = dict(seen[key_subj])
-        seen[key_subj].update(session_exposures(s["dir"]))
+        out[(s["subject"], s["session"])] = ExposureCounts(seen[key_subj])
+        c = session_exposures(s["dir"])
+        for sid, n in list(c.items()):
+            pk = pair_key(sid)
+            if pk:
+                c[pk] += n
+        seen[key_subj].update(c)
     return out
+
+
+LINE_SUFFIXES = (":image", ":video")
+
+
+def pair_key(stimulus_id):
+    """<pair>:image / <pair>:video → "pair#<pair>"（两条线是同一张全景：still 就是视频处理后的第 0 帧）；其他 id → ""。"""
+    sid = str(stimulus_id or "")
+    for suf in LINE_SUFFIXES:
+        if sid.endswith(suf):
+            return "pair#" + sid[:-len(suf)]
+    return ""
+
+
+class ExposureCounts(dict):
+    """{stimulus_id: 次数} + {"pair#<pair>": 次数}。get(sid) 取「该 id」与「同一全景的任一条线」两者的较大值
+    （2026-11-26：以前只按带线后缀的 id 计，看过图片线的全景再看视频线不算以前看过）。"""
+
+    def get(self, key, default=0):
+        n = dict.get(self, key, default) or 0
+        pk = pair_key(key)
+        return max(n, dict.get(self, pk, 0) or 0) if pk else n
 
 
 def cond_hit(cond, v, a):
@@ -1120,15 +1203,96 @@ def posed_rows(sdir, meta=None, events=None):
     if events is None:
         events = read_csv(os.path.join(sdir, "events.csv"))
     pauses = pause_intervals(events)
-    return [(r, *posed_usable(r, meta, pauses)) for r in rows]
+    applied = sorted(t for t in (to_int(e.get("ts_ms")) for e in events
+                                 if (e.get("event") or "") == "evt:phase_applied"
+                                 and (e.get("detail") or "").split(" ")[0] == "posed") if t is not None)
+    out = []
+    for r in rows:
+        ok, why = posed_usable(r, meta, pauses)           # 判定按后端记的原始起止（与后端 _posed_usable 一致）
+        out.append((reanchor_posed(r, applied), ok, why))
+    return out
+
+
+POSED_APPLY_MAX_MS = 3000
+
+
+def reanchor_posed(row, applied):
+    """表演 hold 的起点改成头显真正显示提示的时刻（evt:phase_applied detail "posed v=…"，2026-11-26 起的 APK）：
+    取 [onset − 50 ms, min(onset + 3 s, offset)) 里第一个打点。后端记的是自己进入 posed 阶段的时刻，
+    头显下一次轮询才换上提示，窗口开头那段还是放松的脸却被标成目标表情。没有打点（旧 APK）时原样返回。
+    返回新行（onset_ms 改写，另附 onset_server_ms 与 onset_src = phase_applied | server）。"""
+    on, off = to_int(row.get("onset_ms")), to_int(row.get("offset_ms"))
+    r = dict(row)
+    r["onset_server_ms"] = row.get("onset_ms")
+    r["onset_src"] = "server"
+    if on is None or off is None or not applied:
+        return r
+    hi = min(on + POSED_APPLY_MAX_MS, off)
+    for t in applied:
+        if t >= on - 50 and t < hi:
+            r["onset_ms"] = str(max(t, on))
+            r["onset_src"] = "phase_applied"
+            break
+    return r
 
 
 def reports_by_trial(rows):
-    """selfreport.csv → {trial: 最后一次提交的行}。"""
+    """selfreport.csv → {trial: 最后一次提交的行}。调用方再用 report_matches 核对刺激 ID。"""
     out = {}
     for r in rows:
         out[str(r.get("trial") or "")] = r
     out.pop("", None)
+    return out
+
+
+def report_matches(rep, stim_row):
+    """自评行与 stimulus.csv 行是否同一刺激（后端 QC 按 (trial, image_id) 配对）；自评行没有 image_id 的旧数据视为匹配。"""
+    if rep is None:
+        return False
+    rid = (rep.get("image_id") or "").strip()
+    return not rid or rid == (stim_row.get("image_id") or "").strip()
+
+
+# ── 操作员标注（op_note）与呈现故障（2026-11-26 审查）──────────────────
+NOTE_ARTIFACT_KINDS = ("talk", "cough", "adjust", "noise")   # 非情绪的面部 / 头显干扰；laugh 是情绪反应，不算
+NOTE_PRE_MS, NOTE_POST_MS = 8000, 2000       # 标注是操作员事后点的：往前多留 8 s、往后 2 s 当受影响区间
+PRESENTATION_FAIL_EVENTS = ("evt:video_error", "evt:onset_fallback")   # 呈现失败 / onset 是猜的：默认不用该试次
+PRESENTATION_WARN_EVENTS = ("evt:video_stall", "headset_error")        # 只记数
+
+
+def note_kind(e):
+    d = (e.get("detail") or "").strip()
+    return d.split()[0][5:] if d.startswith("kind=") else ""
+
+
+def note_events(events, kinds=NOTE_ARTIFACT_KINDS):
+    """op_note（kind ∈ kinds）→ [(ts_ms, kind)]，按时间排序。"""
+    out = []
+    for e in events:
+        if (e.get("event") or "") == "op_note" and note_kind(e) in kinds:
+            t = to_int(e.get("ts_ms"))
+            if t is not None:
+                out.append((t, note_kind(e)))
+    return sorted(out)
+
+
+def note_intervals(events, kinds=NOTE_ARTIFACT_KINDS):
+    """op_note（kind ∈ kinds）→ 受影响区间 [(t − NOTE_PRE_MS, t + NOTE_POST_MS)]。"""
+    return [(t - NOTE_PRE_MS, t + NOTE_POST_MS) for t, _k in note_events(events, kinds)]
+
+
+def trial_flags(events):
+    """{trial: Counter}：该试次期间的 artifact 标注（note:<kind>）与呈现故障 / 警告事件（按 events.csv 的 trial 列）。"""
+    out = defaultdict(Counter)
+    for e in events:
+        ev = e.get("event") or ""
+        tr = str(e.get("trial") or "")
+        if not tr:
+            continue
+        if ev == "op_note" and note_kind(e) in NOTE_ARTIFACT_KINDS:
+            out[tr]["note:" + note_kind(e)] += 1
+        elif ev in PRESENTATION_FAIL_EVENTS or ev in PRESENTATION_WARN_EVENTS:
+            out[tr][ev] += 1
     return out
 
 
@@ -1295,7 +1459,7 @@ def subtract_intervals(a, b, excluded):
 
 
 def max_gap_outside(ts, lo, hi, excluded):
-    """[lo, hi] 内 FEA 帧（ts 已排序）之间最长的空档（ms），去掉 excluded 区间（暂停 / 休息）后再量。
+    """[lo, hi] 内 blendshape 帧（ts 已排序）之间最长的空档（ms），去掉 excluded 区间（暂停 / 休息）后再量。
 
     首帧之前（lo → 首帧）与末帧之后（末帧 → hi）也算空档。没有帧时整段算一个空档。→ (最长 ms, 起点 ms)。
     """

@@ -679,6 +679,13 @@ public class RatingPanel
 
     private void OnButton(Btn b)
     {
+        // 提交中（请求在路上）不接受改选：否则面板会亮出新的选择、随后显示「記録しました」，记下的却是改之前的值
+        // （审查 2026-11-26）。失败后 _submitting 复位，可以照常改选再提交。
+        if (_submitting)
+        {
+            SetStatus(L("正在记录…", "記録中です…", "Saving…"), false);
+            return;
+        }
         switch (b.kind)
         {
             case "valence": _selV = b.idx + 1; break;
@@ -782,7 +789,7 @@ public class RatingPanel
         string json = "{\"stimulus_id\":\"" + StimNet.Esc(_ratingFor) + "\",\"valence\":" + _selV + ",\"arousal\":" + _selA
                     + ",\"label7\":\"" + label + "\",\"intensity\":" + (_askIntensity && !IntensitySkipped ? _selI : 0)
                     + ",\"rating_ms\":" + ms + ",\"mode\":\"" + _mode + "\""
-                    // 实例绑定（规格 v3 §H）：与状态回报 / FEA 同一个 instance_id，后端拒收别的实例的评分（409）
+                    // 实例绑定（规格 v3 §H）：与状态回报 / blendshape 同一个 instance_id，后端拒收别的实例的评分（409）
                     + ",\"instance_id\":\"" + StimulusPlayer.InstanceId + "\"}";
         string ratedId = _ratingFor;
         _host.StartCoroutine(StimNet.Post("/api/stimlib/rating", json, (code, text) =>

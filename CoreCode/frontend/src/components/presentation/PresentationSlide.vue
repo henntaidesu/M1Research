@@ -7,7 +7,7 @@
       </div>
       <div class="bleed shade-left"></div>
       <div class="cover">
-        <div class="cover-kicker">M1 Research · {{ meta.date }}</div>
+        <div class="cover-kicker">{{ t(meta.kicker) }} · {{ meta.date }}</div>
         <h1>{{ t(meta.title) }}</h1>
         <p class="cover-sub">{{ t(meta.subtitle) }}</p>
         <div class="cover-by">
@@ -15,7 +15,7 @@
           <div class="aff">{{ t(meta.affiliation) }}</div>
         </div>
       </div>
-      <div class="cover-credit">S07 · {{ t(sceneById.S07) }} — {{ lang === 'ja' ? '実験で使用する AI 生成 360° 刺激' : '实验所用的 AI 生成 360° 刺激' }}</div>
+      <div class="cover-credit">{{ t(sceneById.S07) }} —{{ lang === 'ja' ? '実験で使用する AI 生成 360° 刺激' : '实验所用的 AI 生成 360° 刺激' }}</div>
     </template>
 
     <!-- ───────── 目录 ───────── -->
@@ -86,8 +86,8 @@
               <circle cx="80" cy="102" r="4" class="incam" /><circle cx="104" cy="102" r="4" class="incam" />
               <path d="M80 102 L70 90 M104 102 L114 90 M80 102 L84 150 M104 102 L100 150" class="ray" />
               <line x1="24" y1="72" x2="6" y2="66" class="strap" /><line x1="160" y1="72" x2="178" y2="66" class="strap" />
-              <text x="196" y="88" class="svg-note">70 × FEA</text>
-              <text x="196" y="112" class="svg-note dim">≈ 90 Hz</text>
+              <text x="196" y="88" class="svg-note">{{ lang === 'ja' ? '70 次元' : '70 维' }}</text>
+              <text x="196" y="112" class="svg-note dim">≈ 30 Hz</text>
             </svg>
             <div>
               <h4>{{ t(slide.figure.hmd) }}</h4>
@@ -97,7 +97,7 @@
         </div>
       </div>
 
-      <!-- 背景②：Quest Pro FEA -->
+      <!-- 背景②：Quest Pro blendshape -->
       <div v-else-if="slide.id === 'bg-quest'" class="body">
         <div class="flow">
           <template v-for="(f, i) in slide.flow" :key="i">
@@ -225,8 +225,8 @@
             <div class="node-body">{{ t(slide.nodes.hmd.body) }}</div>
           </div>
           <div class="node data" style="left: 380px; top: 290px">
-            <div class="node-head mono">{{ slide.nodes.data.head }}</div>
-            <div class="node-body mono">{{ slide.nodes.data.body }}</div>
+            <div class="node-head">{{ t(slide.nodes.data.head) }}</div>
+            <div class="node-body">{{ t(slide.nodes.data.body) }}</div>
           </div>
         </div>
         <ul class="dots">
@@ -271,7 +271,7 @@
           <div class="va-cross-h"></div>
           <div class="va-cross-v"></div>
           <div v-for="q in QUADS" :key="q.cond" class="quad" :class="q.pos">
-            <div class="quad-label"><i :style="{ background: CONDITIONS[q.cond].color }"></i>{{ q.cond }} · {{ t(CONDITIONS[q.cond]) }}</div>
+            <div class="quad-label"><i :style="{ background: CONDITIONS[q.cond].color }"></i>{{ t(CONDITIONS[q.cond]) }}</div>
             <div class="quad-grid">
               <button v-for="s in byCond(q.cond)" :key="s.id" class="thumb" :style="{ '--c': CONDITIONS[s.cond].color }" @click="openScene(s)">
                 <img :src="A(`thumbs/${s.id}.jpg`)" alt="" />
@@ -280,7 +280,7 @@
             </div>
           </div>
           <div class="quad mid">
-            <div class="quad-label"><i :style="{ background: CONDITIONS.NEU.color }"></i>NEU · {{ t(CONDITIONS.NEU) }}</div>
+            <div class="quad-label"><i :style="{ background: CONDITIONS.NEU.color }"></i>{{ t(CONDITIONS.NEU) }}</div>
             <div class="quad-row">
               <button v-for="s in byCond('NEU')" :key="s.id" class="thumb" :style="{ '--c': CONDITIONS.NEU.color }" @click="openScene(s)">
                 <img :src="A(`thumbs/${s.id}.jpg`)" alt="" />
@@ -296,7 +296,7 @@
           <div class="extra">
             <button v-for="id in ['S21', 'S22']" :key="id" class="thumb small" @click="openScene(sceneById[id])">
               <img :src="A(`thumbs/${id}.jpg`)" alt="" />
-              <span>{{ id }} · {{ t(sceneById[id]) }}</span>
+              <span>{{ t(sceneById[id]) }}</span>
             </button>
           </div>
           <p class="muted">{{ t(slide.extra) }}</p>
@@ -317,7 +317,7 @@
           />
           <div class="demo-tag">
             <i :style="{ background: CONDITIONS[sceneById[demoId].cond].color }"></i>
-            {{ demoId }} · {{ t(sceneById[demoId]) }} · {{ sceneById[demoId].cond }}
+            {{ t(sceneById[demoId]) }} · {{ t(CONDITIONS[sceneById[demoId].cond]) }}
           </div>
           <div class="demo-hint">{{ ui.dragHint }}</div>
         </div>
@@ -332,7 +332,7 @@
             <img :src="A(`thumbs/${id}.jpg`)" alt="" />
             <span class="chip-text">
               <b>{{ t(sceneById[id]) }}</b>
-              <small><i :style="{ background: CONDITIONS[sceneById[id].cond].color }"></i>{{ sceneById[id].cond }}</small>
+              <small><i :style="{ background: CONDITIONS[sceneById[id].cond].color }"></i>{{ t(CONDITIONS[sceneById[id].cond]) }}</small>
             </span>
           </button>
           <div class="demo-actions">
@@ -434,7 +434,7 @@
           </ul>
           <h3 class="col-title mt-s">{{ t(slide.baselines.head) }}</h3>
           <div class="bl">
-            <div v-for="b in slide.baselines.rows" :key="b.t" class="bl-row"><span class="tag">{{ b.t }}</span>{{ t(b) }}</div>
+            <div v-for="(b, i) in slide.baselines.rows" :key="i" class="bl-row"><i class="bl-dot"></i>{{ t(b) }}</div>
           </div>
         </div>
         <div class="model-right">
@@ -460,8 +460,8 @@
           </svg>
           <h3 class="col-title mt-s">{{ t(slide.tasks.head) }}</h3>
           <table class="tasks">
-            <tr v-for="r in slide.tasks.rows" :key="r.t">
-              <td class="tag-cell"><span class="tag">{{ r.t }}</span></td>
+            <tr v-for="(r, i) in slide.tasks.rows" :key="i">
+              <td class="tag-cell"><span class="tag">{{ t(r.t) }}</span></td>
               <td>{{ t(r) }}</td>
               <td class="metric">{{ t(r.m) }}</td>
             </tr>
@@ -551,7 +551,7 @@ function byCond(c) {
 }
 function openScene(s) {
   if (props.preview || !s) return
-  emit('pano', { src: A(`pano/${s.id}.jpg`), caption: `${s.id} · ${t(s)} · ${s.cond}` })
+  emit('pano', { src: A(`pano/${s.id}.jpg`), caption: `${t(s)} · ${t(CONDITIONS[s.cond])}` })
 }
 
 const ICONS = {
@@ -920,6 +920,7 @@ figcaption { font-size: 16px; color: var(--p-muted); margin-bottom: 10px; }
 .tcn-node.out { fill: var(--p-accent); }
 .bl { display: grid; grid-template-columns: 1fr 1fr; gap: 8px 16px; }
 .bl-row { font-size: 17px; line-height: 1.35; color: var(--p-text-2); display: flex; align-items: center; }
+.bl-dot { flex: none; width: 7px; height: 7px; margin-right: 12px; border-radius: 50%; background: var(--p-accent); }
 .early { width: 100%; }
 .ep-stim { fill: #222631; stroke: #3a3d47; }
 .ep-win { fill: rgba(127, 178, 255, 0.35); }
@@ -932,7 +933,7 @@ figcaption { font-size: 16px; color: var(--p-muted); margin-bottom: 10px; }
 .ep-cap { fill: var(--p-text-2); font-size: 16px; }
 .tasks { width: 100%; border-collapse: collapse; font-size: 17px; }
 .tasks td { padding: 9px 8px; border-bottom: 1px solid #1f2128; color: var(--p-text-2); }
-.tag-cell { width: 76px; }
+.tag-cell { width: 96px; white-space: nowrap; }
 .metric { color: var(--p-muted); font-size: 15px; text-align: right; white-space: nowrap; }
 
 /* 进度 */

@@ -1,5 +1,5 @@
 // SessionUploader.cs
-// FEA 时序闭环采集的「网络客户端」：把头显四路信号批量 POST 到 PC 后端。
+// blendshape 时序闭环采集的「网络客户端」：把头显四路信号批量 POST 到 PC 后端。
 // 对接 backend/src/use_web/app.py 的：
 //   POST /api/session/start   {"subject_id","fea_rate_hz","sync_offset_ms"} → {"session_id"}
 //   POST /api/session/ingest  {"session_id","fea":[[ts,f0..f69]],"gaze":[[ts,x,y,z]],
@@ -7,7 +7,7 @@
 //   POST /api/session/stop    {"session_id","sync_offset_ms"}
 // 见 docs/任务书_VR微情感时序采集与情绪预测.md 的 M-A（A4）。
 //
-// 用 StringBuilder 手工拼 JSON（FEA 是数组套数组，JsonUtility 处理不了）；
+// 用 StringBuilder 手工拼 JSON（blendshape 是数组套数组，JsonUtility 处理不了）；
 // 数值一律 InvariantCulture，避免设备区域设置把小数点写成逗号。
 // 采样与 flush 都在主线程协程里跑，缓冲用普通 List 即可，无需加锁。
 

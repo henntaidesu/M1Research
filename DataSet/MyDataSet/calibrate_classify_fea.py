@@ -1,22 +1,27 @@
-"""校准规则式仪器 classify_fea：用自评做金标准，给出混淆矩阵 + macro-F1 + 标定魔法数。
+"""校准规则式仪器 classify_fea：用自评做金标准，给出试次级混淆矩阵 + macro-F1，并（留一受试者地）评估魔法数 K。
 
-为什么必须先做这件事（Docs/研究逻辑修复方案_情绪预测线_2026-07-20.md §4）：
-classify_fea 同时是标签源、微情感强度显示、predictor 规则基线、闭环调制依据，
-却从未验证过。在它有一个已知混淆矩阵之前，所有下游「情绪」数字都没有可信度上界——
-若它自身只有 ~0.4 macro-F1，那么任何「预测准确率 0.7」都要打问号。
+为什么要做（Docs/研究逻辑修复方案_情绪预测线_2026-07-20.md §4）：classify_fea 是在线显示与 train_trial 的
+rule 基线所用的规则表，从未用独立真值验证过；它的混淆矩阵给出「规则能做到多少」的参照。
 
-顺带标定 `neutral = 1 - K * max_other` 里的魔法数 K（当前硬编码 1.6）：
-在真数据上扫一遍 K，报告使 macro-F1 最大的取值。
+**样本按试次绑定**（2026-11-26 修正）：旧版把每条自评配给「提交时刻」最近的一帧——那时受试者在评分界面
+操作手柄，不在刺激期，与 2026-11-19 修过的前向填充是同一种标签错位；也没有排除练习 / 结尾 / bad / 重看试次。
+现在直接读 prepare_trial_dataset.py 的输出（trials.npz：标签按 selfreport.trial → stimulus.csv [onset, offset)
+绑定，已按 USABLE_RULE 过滤），对每个试次刺激期的有效帧逐帧判类，再按 train_trial.py 的 rule 基线同一规则
+汇总成试次标签（非中性规则帧最多的一类占有效帧 ≥ --min-frac 判该类，否则 neutral）。
 
-输入：Capture/<subject>/<session>/{fea.csv, selfreport.csv}
-      —— 需要**有自评**的会话；自评是唯一独立于 FEA 的真值来源。
+K（`neutral = 1 − K × max_other`，当前 1.6）：
+  - 样本内扫描只作描述；
+  - 另做留一受试者选择：每名受试者的 K 只在其余受试者上挑，再在该受试者上评测 → 样本外 macro-F1。
+  **不要**按样本内最优 K 改 fea_emotion.py：train_trial.py 的 rule 基线用同一张表，在同一批受试者上调过 K
+  的规则就不再是样本外基线。若要改 K，只用于之后新采的受试者，并在报告里写明。
+
+macro-F1 为标准定义（对真值与预测出现过的类别并集取平均，同 sklearn 默认）。
 
 用法：
-    python DataSet/MyDataSet/calibrate_classify_fea.py --root DataSet/MyDataSet/Capture
-    python DataSet/MyDataSet/calibrate_classify_fea.py --root DataSet/MyDataSet/Capture --tolerance-s 2.0
+    python DataSet/MyDataSet/prepare_trial_dataset.py --root DataSet/MyDataSet/Capture --out DataSet/MyDataSet/trial_dataset
+    python DataSet/MyDataSet/calibrate_classify_fea.py --dataset DataSet/MyDataSet/trial_dataset [--out calib.json]
 """
 import argparse
-import glob
 import json
 import os
 import sys
@@ -25,26 +30,43 @@ import numpy as np
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import prepare_timeline_dataset as P                              # noqa: E402
-import capture_io as cio                                            # noqa: E402
 
 CLASS_NAMES = P.CLASS_NAMES
+NEU = CLASS_NAMES.index("neutral")
+K_GRID = [round(float(k), 2) for k in np.arange(0.4, 4.01, 0.1)]
 
 
-def rule_labels_with_k(feats, k):
-    """复刻 fea_labels，但把 neutral 的魔法数 K 变成参数，用于扫描标定。"""
+def rule_frames_with_k(feats, k):
+    """逐帧规则（复刻 fea_labels，neutral 的系数 K 为参数）→ (n,) 类别下标。"""
     n = len(feats)
-    scores = np.zeros((n, len(CLASS_NAMES)), dtype="float32")
+    scores = np.zeros((n, len(CLASS_NAMES)), dtype="float64")
     for ci, c in enumerate(CLASS_NAMES):
         if c == "neutral":
             continue
         cols = [P._IDX[name] for name in P._AU_GROUPS[c]]
-        scores[:, ci] = feats[:, cols].mean(axis=1)
+        scores[:, ci] = feats[:, cols].astype("float64").mean(axis=1)
     max_other = scores.max(axis=1)
-    scores[:, CLASS_NAMES.index("neutral")] = np.maximum(0.0, 1.0 - k * max_other)
+    scores[:, NEU] = np.maximum(0.0, 1.0 - k * max_other)
     return scores.argmax(axis=1)
 
 
+def trial_label(frame_pred, min_frac):
+    """逐帧规则 → 试次标签（与 train_trial.rule_votes 同一汇总规则）。"""
+    if not len(frame_pred):
+        return NEU
+    cnt = np.bincount(frame_pred, minlength=len(CLASS_NAMES)).astype("float64")
+    cnt[NEU] = -1.0
+    k = int(cnt.argmax())
+    return k if cnt[k] >= min_frac * len(frame_pred) else NEU
+
+
+def predict(frames, k, min_frac):
+    return np.asarray([trial_label(rule_frames_with_k(f, k), min_frac) if len(f) else NEU for f in frames],
+                      dtype="int64")
+
+
 def metrics(y_true, y_pred):
+    """→ cm, acc, macro-F1（真值 ∪ 预测类别的标准定义）, prec, rec, f1, 参与平均的类别。"""
     c = len(CLASS_NAMES)
     cm = np.zeros((c, c), dtype="int64")
     for t, p in zip(y_true, y_pred):
@@ -54,74 +76,49 @@ def metrics(y_true, y_pred):
     prec = np.divide(tp, cm.sum(axis=0), out=np.zeros(c), where=cm.sum(axis=0) > 0)
     rec = np.divide(tp, cm.sum(axis=1), out=np.zeros(c), where=cm.sum(axis=1) > 0)
     f1 = np.divide(2 * prec * rec, prec + rec, out=np.zeros(c), where=(prec + rec) > 0)
-    return cm, float(acc), float(f1.mean()), prec, rec, f1
+    used = [i for i in range(c) if cm[i].sum() or cm[:, i].sum()]
+    mf1 = float(f1[used].mean()) if used else 0.0
+    return cm, float(acc), mf1, prec, rec, f1, used
 
 
-def collect(root, tolerance_s, include_pilot=False):
-    """把每条自评与其时刻的 FEA 配对：(feats, 自评标签)。
-
-    与其他读取脚本一样默认跳过 review exclude / kind=compare / pilot 会话（capture_io.skip_reason）。
-    """
-    feats_all, y_all, subj_all = [], [], []
-    n_sess = n_rep = 0
-    for fea_path in sorted(glob.glob(os.path.join(root, "*", "*", "fea.csv"))):
-        sess_dir = os.path.dirname(fea_path)
-        subject = os.path.basename(os.path.dirname(sess_dir))
-        info = cio.session_info(sess_dir)
-        why = cio.skip_reason(info, include_pilot)
-        if why:
-            print(f"[跳过] {subject}/{os.path.basename(sess_dir)}：{why}")
-            continue
-        for w in info["errors"] + cio.contract_warnings(info):      # review.json 损坏时 exclude 读不到，须提示
-            print(f"[警告] {subject}/{os.path.basename(sess_dir)}：{w}")
-        reports = P.load_selfreport(os.path.join(sess_dir, "selfreport.csv"))
-        if not reports:
-            continue
-        ts, feats = P.load_fea_csv(fea_path)
-        if ts is None:
-            continue
-        n_sess += 1
-        tol_ms = tolerance_s * 1000.0
-        for r_ts, r_lab in reports:
-            n_rep += 1
-            i = int(np.argmin(np.abs(ts - r_ts)))
-            if abs(int(ts[i]) - r_ts) > tol_ms:      # 自评时刻附近没有 FEA，丢弃
-                continue
-            feats_all.append(feats[i])
-            y_all.append(r_lab)
-            subj_all.append(subject)
-    return (np.asarray(feats_all, dtype="float32"), np.asarray(y_all, dtype="int64"),
-            np.asarray(subj_all), n_sess, n_rep)
+def load(ddir):
+    p = os.path.join(ddir, "trials.npz")
+    if not os.path.exists(p):
+        raise SystemExit(f"[错误] 找不到 {p}；先跑 prepare_trial_dataset.py")
+    z = np.load(p, allow_pickle=False)
+    y = z["label7"].astype("int64")
+    keep = y >= 0
+    if "trial_class" in z.files:
+        keep &= ~np.isin(z["trial_class"].astype(str), ("practice", "closing"))
+    X, M = z["X"][keep], z["mask"][keep].astype(bool)
+    frames = [X[i][M[i]] for i in range(len(X))]
+    return frames, y[keep], z["subj"][keep].astype(str)
 
 
 def main():
-    ap = argparse.ArgumentParser(description="用自评校准 classify_fea 规则")
-    ap.add_argument("--root", default="DataSet/MyDataSet/Capture", help="采集根目录")
-    ap.add_argument("--tolerance-s", type=float, default=1.0,
-                    help="自评时刻与最近 FEA 帧的最大容差秒数")
+    for stream in (sys.stdout, sys.stderr):
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8")
+    ap = argparse.ArgumentParser(description="用自评（试次级）校准 classify_fea 规则")
+    ap.add_argument("--dataset", default="DataSet/MyDataSet/trial_dataset",
+                    help="prepare_trial_dataset.py 的输出目录（含 trials.npz）")
+    ap.add_argument("--min-frac", type=float, default=0.10,
+                    help="试次汇总：非中性规则帧占有效帧的下限（与 train_trial.RULE_MIN_FRAC 一致）")
     ap.add_argument("--out", default=None, help="把结果写入该 JSON 文件")
-    ap.add_argument("--include-pilot", action="store_true", help="保留 pilot 会话（默认跳过）")
     args = ap.parse_args()
 
-    if not os.path.isdir(args.root):
-        print(f"[错误] 找不到采集根目录：{args.root}")
-        raise SystemExit(2)
-
-    feats, y, subj, n_sess, n_rep = collect(args.root, args.tolerance_s, args.include_pilot)
+    frames, y, subj = load(args.dataset)
     if len(y) == 0:
-        print(f"[错误] {args.root} 下没有可用于校准的样本。")
-        print("       校准需要**带自评**的会话（selfreport.csv 非空）——自评是唯一")
-        print("       独立于 FEA 的真值。当前采集里没有，先补自评再跑本脚本。")
-        print(f"       （扫描到 {n_sess} 个含自评的会话、{n_rep} 条自评记录）")
+        print(f"[错误] {args.dataset} 里没有带 7 类自评的试次。")
         raise SystemExit(1)
-
-    print(f"样本：{len(y)} 条自评（来自 {n_sess} 个会话、{len(set(subj.tolist()))} 名受试者）")
+    subjects = sorted(set(subj.tolist()))
+    print(f"样本：{len(y)} 个试次（{len(subjects)} 名受试者；标签按试次绑定，刺激期 [onset, offset) 的有效帧）")
     dist = np.bincount(y, minlength=len(CLASS_NAMES))
     print("自评类别分布：" + ", ".join(f"{c}={int(dist[i])}" for i, c in enumerate(CLASS_NAMES)))
 
-    pred = rule_labels_with_k(feats, 1.6)
-    cm, acc, mf1, prec, rec, f1 = metrics(y, pred)
-    print(f"\n=== 当前规则（K=1.6）vs 自评 ===")
+    pred = predict(frames, 1.6, args.min_frac)
+    cm, acc, mf1, prec, rec, f1, _ = metrics(y, pred)
+    print(f"\n=== 当前规则（K=1.6，汇总 min_frac={args.min_frac:g}）vs 自评 ===")
     print(f"accuracy={acc:.4f}  macro-F1={mf1:.4f}")
     print(f"{'类别':<10}{'precision':>10}{'recall':>10}{'f1':>10}{'support':>9}")
     for i, c in enumerate(CLASS_NAMES):
@@ -131,29 +128,38 @@ def main():
     for i, c in enumerate(CLASS_NAMES):
         print(f"{c:<10}" + "".join(f"{int(cm[i][j]):>7}" for j in range(len(CLASS_NAMES))))
 
-    # 标定魔法数 K
-    print("\n=== 标定 neutral 系数 K（1 - K*max_other）===")
-    best = (None, -1.0)
+    # K：样本内扫描（描述）+ 留一受试者选择（样本外）
+    preds_k = {k: predict(frames, k, args.min_frac) for k in K_GRID}
     sweep = []
-    for k in np.arange(0.4, 4.01, 0.1):
-        _cm, a, f, *_ = metrics(y, rule_labels_with_k(feats, float(k)))
-        sweep.append({"k": round(float(k), 2), "acc": round(a, 4), "macro_f1": round(f, 4)})
-        if f > best[1]:
-            best = (float(k), f)
+    for k in K_GRID:
+        _cm, a, f, *_ = metrics(y, preds_k[k])
+        sweep.append({"k": k, "acc": round(a, 4), "macro_f1": round(f, 4)})
+    best = max(sweep, key=lambda r: r["macro_f1"])
+    loso, oos_pred = [], np.full(len(y), NEU, dtype="int64")
+    if len(subjects) >= 2:
+        for s in subjects:
+            te = subj == s
+            tr = ~te
+            k_sel = max(K_GRID, key=lambda k: metrics(y[tr], preds_k[k][tr])[2])
+            oos_pred[te] = preds_k[k_sel][te]
+            loso.append({"held_out": s, "k": k_sel, "macro_f1": round(metrics(y[te], preds_k[k_sel][te])[2], 4)})
+    print("\n=== neutral 系数 K（1 − K × max_other）===")
     print(f"当前 K=1.6 → macro-F1={mf1:.4f}")
-    print(f"最优 K={best[0]:.1f} → macro-F1={best[1]:.4f}")
-    if best[1] - mf1 > 0.01:
-        print(f"[建议] 把 fea_emotion.py 与 prepare_timeline_dataset.py 里的 1.6 改为 {best[0]:.1f}")
-
-    if mf1 < 0.5:
-        print(f"\n[警告] 规则本身 macro-F1 仅 {mf1:.3f}。它是全线的标签源与闭环依据，")
-        print("       任何基于它的下游『情绪』数字都不会比这个数更可信。")
+    print(f"样本内最优 K={best['k']:.1f} → macro-F1={best['macro_f1']:.4f}（在同一批数据上挑的，偏乐观，只作描述）")
+    oos = None
+    if loso:
+        oos = round(metrics(y, oos_pred)[2], 4)
+        per_fold = ", ".join(f"{r['held_out']}→{r['k']:.1f}" for r in loso)
+        print(f"留一受试者选 K（各折：{per_fold}）→ 样本外 macro-F1={oos:.4f}")
+    print("[注意] 不要按这里的 K 改 fea_emotion.py：train_trial.py 的 rule 基线用同一张表，"
+          "在本批受试者上调过的规则就不再是样本外基线。")
 
     if args.out:
         with open(args.out, "w", encoding="utf-8") as f:
-            json.dump({"n": int(len(y)), "acc": acc, "macro_f1": mf1,
-                       "confusion": cm.tolist(), "classes": CLASS_NAMES,
-                       "best_k": best[0], "best_macro_f1": best[1], "sweep": sweep},
+            json.dump({"dataset": args.dataset, "n": int(len(y)), "acc": acc, "macro_f1": mf1,
+                       "min_frac": args.min_frac, "confusion": cm.tolist(), "classes": CLASS_NAMES,
+                       "in_sample_best_k": best["k"], "in_sample_best_macro_f1": best["macro_f1"],
+                       "loso_k": loso, "loso_macro_f1": oos, "sweep": sweep},
                       f, ensure_ascii=False, indent=1)
         print(f"\n[已写出] {args.out}")
 

@@ -17,7 +17,7 @@
 // 出错：errorReceived / 准备超时（15 秒，短于后端 20 秒的确认超时）→ 打 video_error 事件（detail = 错误文本），
 //       并删除这个缓存文件：5 秒后的重试会重新下载，不会反复读同一个截断 / 损坏的文件。
 // 刷新率：应用请求 90 Hz（StimulusPlayer.ApplyDisplayFrequency），24 fps 的视频在 90 Hz 上是 4-4-4-3 的帧节奏
-//       （约 6 Hz 的轻微抖动）。目前保持 90 Hz：FEA 每帧采样，降到 72 Hz 会降低采样率；每批 FEA 都带 display_hz。
+//       （约 6 Hz 的轻微抖动）。目前保持 90 Hz：blendshape 每帧采样，降到 72 Hz 会降低采样率；每批 blendshape 都带 display_hz。
 
 using System.Collections;
 using System.Globalization;

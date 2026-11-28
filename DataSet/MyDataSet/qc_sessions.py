@@ -31,8 +31,8 @@
     sr/stim         selfreport.csv 与 stimulus.csv 不一致（有自评无试次行、刺激对不上、重复提交）
     counts          meta.json 计数与文件不符（n_rated、fea_rows、playlist 已记录试次数 vs stimulus.csv 行数）
     ack_no_row      有 ack 事件但 stimulus.csv 没有行的曝光（后端崩溃；重启后会补 aborted 行）
-    gap_s           暂停 / 休息以外最长的 FEA 空档（秒；> 2 s 判 check_data）
-    dropped         meta.headset.dropped_total（头显丢弃的 FEA 行）/ fea_dropped 事件数
+    gap_s           暂停 / 休息以外最长的 blendshape 空档（秒；> 2 s 判 check_data）
+    dropped         meta.headset.dropped_total（头显丢弃的 blendshape 行）/ fea_dropped 事件数
     forced          强制开始时没通过的检查（meta.forced_checks）
     backup          backup.json：已备份 n/m（verified 目标数 / 目标数）或「未备份」
     sha             同一 stimulus_id 在纳入的会话里有多个版本 → 警告：重新生成过的刺激，统计 / 训练时别混在一起
@@ -58,7 +58,7 @@ import capture_io as cio                                                      # 
 
 VERDICTS = ("resume_recommended", "below_min_trials", "posed_incomplete", "check_data")
 RESUME_WINDOW_MS = 2 * 3600 * 1000       # 结束 ≤ 2 h 才建议续跑（spec H2）
-GAP_CHECK_S = 2.0                        # 暂停以外 FEA 空档 > 2 s → check_data
+GAP_CHECK_S = 2.0                        # 暂停以外 blendshape 空档 > 2 s → check_data
 RESUMABLE_STOP = ("technical", "operator")
 
 
@@ -67,7 +67,7 @@ def fea_qc(path, gap_s):
 
     另返回 "_ts"（排序后的服务器时间戳，只给本脚本算暂停以外的空档，不进 JSON）。
     """
-    fd = cio.load_fea(path, drop_audio=False, dedupe_api=False)
+    fd = cio.load_fea(path, drop_audio=False, dedupe_api=False, dedupe_sdk=False)
     if fd is None:
         return None
     out = {"rows": len(fd), "rows_raw": fd.stats["n_raw"], "bad_rows": fd.stats["n_bad_row"],
@@ -200,7 +200,7 @@ AUTO_PAUSE_LEAD_MS = 5000    # 自动暂停要停传约 4 s 才判出（fea_stal
 
 
 def _max_gap_outside_pauses(events, fq):
-    """暂停 / 休息 / App 失焦以外最长的 FEA 空档（秒）。会话范围 = 第一条阶段事件 → 最后一条事件。
+    """暂停 / 休息 / App 失焦以外最长的 blendshape 空档（秒）。会话范围 = 第一条阶段事件 → 最后一条事件。
 
     自动暂停（auto_pause）的区间往前多算 AUTO_PAUSE_LEAD_MS：停传到判出自动暂停之间的空档是同一次掉线，
     不另算成「暂停以外的空档」。
@@ -351,7 +351,7 @@ def add_verdicts(rows, now_ms=None):
       posed_incomplete    计划了表演校准（posed_reps > 0、不是 norming）但可用的类别 < 7（按整条续跑链合计：
                           原会话中途停止、续跑那场做完了表演，两场都不算 incomplete）
       check_data          有 unmerged_files / write_warnings / 残留暂存文件 / manifest 校验不过 /
-                          暂停以外 FEA 空档 > 2 s
+                          暂停以外 blendshape 空档 > 2 s
     """
     now_ms = now_ms or int(time.time() * 1000)
     resumed = {(r["subject"].lower(), r["resumed_from"]) for r in rows if r["resumed_from"]}
@@ -434,7 +434,7 @@ def add_verdicts(rows, now_ms=None):
                 + [f"缺 {x}" for x in r["manifest"].get("missing", [])]
                 + ([r["manifest"]["error"]] if r["manifest"].get("error") else [])) + "）")
         if r["max_fea_gap_s"] is not None and r["max_fea_gap_s"] > GAP_CHECK_S:
-            cd.append(f"暂停以外 FEA 空档 {r['max_fea_gap_s']:.1f} s > {GAP_CHECK_S:g} s")
+            cd.append(f"暂停以外 blendshape 空档 {r['max_fea_gap_s']:.1f} s > {GAP_CHECK_S:g} s")
         if cd:
             reasons["check_data"] = "；".join(cd)
         r["verdict"] = next((v for v in VERDICTS if v in reasons), "ok")
@@ -633,7 +633,7 @@ def main():
         if r["forced_checks"]:
             warns.append(f"{tag}：强制开始，未通过的检查 {r['forced_checks']}")
         if r["dropped_total"]:
-            warns.append(f"{tag}：头显丢弃 FEA {r['dropped_total']} 行（meta.headset.dropped_total）")
+            warns.append(f"{tag}：头显丢弃 blendshape {r['dropped_total']} 行（meta.headset.dropped_total）")
         if r["n_app_restart"]:
             warns.append(f"{tag}：头显 App 中途重启 {r['n_app_restart']} 次")
         if r["n_foreign_instance"]:

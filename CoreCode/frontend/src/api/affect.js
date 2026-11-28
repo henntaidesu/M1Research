@@ -1,5 +1,5 @@
 // 「情感偏好生成」页的后端接口封装。
-// 情绪来源：Quest Pro FEA（/api/fea/latest，头显推 /api/fea）；
+// 情绪来源：Quest Pro blendshape（/api/fea/latest，头显推 /api/fea）；
 // 提示词：DeepSeek（/api/prompt/generate）；存储：Postgres/pgvector（/api/affect/*）。
 
 async function postJson(url, body) {
@@ -21,7 +21,7 @@ export async function affectStatus() {
   return res.json()
 }
 
-// 取最近一帧 Quest Pro FEA 情绪：{success, timestamp_ms, faces:[{dominant_en,dominant,emotions}]}
+// 取最近一帧 Quest Pro blendshape 情绪：{success, timestamp_ms, faces:[{dominant_en,dominant,emotions}]}
 export async function fetchFeaLatest() {
   const res = await fetch('/api/fea/latest')
   return res.json()

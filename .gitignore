@@ -35,6 +35,8 @@ DataSet/MyDataSet/AffectData/
 DataSet/MyDataSet/Stimulus/
 DataSet/MyDataSet/timeline_sliced/
 DataSet/MyDataSet/trial_dataset/
+DataSet/MyDataSet/SimCapture/
+DataSet/MyDataSet/trial_dataset_sim/
 DataSet/MyDataSet/DeviceBackup/
 
 # 后端运行时文件（本机令牌 runtime/local_token.txt）与日志（logs/backend.log）
@@ -49,3 +51,5 @@ CoreCode/backend/Eval/
 
 # Unity Android 构建中间产物
 QuestProScene/**/.utmp/
+# 路径 A 导出的 Capture 格式（含受试者数据；export_affect_timeline.py 默认输出，2026-11-26）
+DataSet/MyDataSet/AffectCapture/

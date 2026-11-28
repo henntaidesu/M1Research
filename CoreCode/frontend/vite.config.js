@@ -1,6 +1,50 @@
+import os from 'node:os'
 import { defineConfig, loadEnv } from 'vite'
 import vue from '@vitejs/plugin-vue'
-import { m1webPlugin, apiProxyOptions, normalizeTarget } from './vite-m1web.js'
+import { m1webPlugin, apiProxyOptions, normalizeTarget, isLocalTarget } from './vite-m1web.js'
+import { m1viewPlugin } from './vite-m1view.js'
+
+const WEB_PORT = 9500
+
+/**
+ * 审查 2026-11-26：反代目标是不是本 Vite 自己（本机回环 / 本机网卡 IP / 本机主机名 + 9500）。
+ * 是的话 /api 会反代回自己、无限循环直到连接耗尽（头显和网页只看到超时），启动时就拒绝。
+ */
+function isSelfTarget(target) {
+  let u
+  try {
+    u = new URL(target)
+  } catch {
+    return false
+  }
+  const port = Number(u.port || (u.protocol === 'https:' ? 443 : 80))
+  if (port !== WEB_PORT) return false
+  if (isLocalTarget(target)) return true
+  const host = u.hostname.toLowerCase().replace(/^\[|\]$/g, '')
+  if (host === os.hostname().toLowerCase()) return true
+  for (const addrs of Object.values(os.networkInterfaces())) {
+    for (const a of addrs || []) if (String(a.address).toLowerCase() === host) return true
+  }
+  return false
+}
+
+/**
+ * 审查 2026-11-26：后端把带正确 X-Local-Token 的请求视同已登录（auth.py request_authed），而且不管请求从哪来。
+ * 令牌只给本机脚本直连 9501 用（quest.ps1 从不经 9500 发它），所以经网页反代的请求一律去掉这个头：
+ * 令牌万一泄露，也不能从公网 9500（或会场里笔记本的 9500）拿它登录。
+ */
+function withoutLocalToken(opts) {
+  const prev = opts.configure
+  return {
+    ...opts,
+    configure: (proxy, options) => {
+      if (prev) prev(proxy, options)
+      proxy.on('proxyReq', (proxyReq) => {
+        proxyReq.removeHeader('x-local-token')
+      })
+    },
+  }
+}
 
 export default defineConfig(({ mode }) => {
   const env = loadEnv(mode, process.cwd(), '')
@@ -10,8 +54,15 @@ export default defineConfig(({ mode }) => {
   // http://nas.makurochan.com:9500：头显 / 浏览器 → 本机 Vite → 服务器 Vite → 后端，本机不跑后端。
   // 目标不是本机时 changeOrigin 等见 vite-m1web.js apiProxyOptions。
   const apiTarget = normalizeTarget(env.VITE_API_PROXY_TARGET) || 'http://localhost:9501'
-  // 局域网信标（UDP 9599，头显自动发现本机）：VITE_LAN_BEACON=1 开启，start_relay.bat 默认开
-  const lanBeacon = ['1', 'true', 'yes', 'on'].includes(String(env.VITE_LAN_BEACON || '').trim().toLowerCase())
+  if (isSelfTarget(apiTarget)) {
+    throw new Error(`VITE_API_PROXY_TARGET=${apiTarget} 指向本网页自己（端口 ${WEB_PORT}）：/api 会反代回自己无限循环。中继目标应是服务器网页，例如 http://nas.makurochan.com:9500`)
+  }
+  // 审查 2026-11-26：start_relay.bat 设 M1_RELAY=1。中继模式的目标是本机（localhost / 127.x）时，
+  // 数据会写进这台笔记本上的后端（或者根本没有后端），/m1web.json 还会告诉头显「relay=false」——不是中继，拒绝启动
+  const relayScript = ['1', 'true', 'yes', 'on'].includes(String(env.M1_RELAY || '').trim().toLowerCase())
+  if (relayScript && isLocalTarget(apiTarget)) {
+    throw new Error(`start_relay.bat 的目标 ${apiTarget} 是本机：中继模式必须指向服务器网页（例如 http://nas.makurochan.com:9500）。本机后端请用 start.bat`)
+  }
 
   // 公网访问（路由器端口映射到公网 IP/DDNS 时 Host 不固定）：默认放行任意 Host。
   // 如需收紧，设环境变量 VITE_ALLOWED_HOSTS（逗号分隔的域名/IP），例：
@@ -21,15 +72,20 @@ export default defineConfig(({ mode }) => {
     : true
 
   return {
-    plugins: [vue(), m1webPlugin({ target: apiTarget, beacon: lanBeacon })],
+    plugins: [
+      vue(),
+      m1webPlugin({ target: apiTarget }),
+      // 头显视角（经 USB）：头显 → 本机网页 /m1view/frame → 本机浏览器 /m1view/stream；中继模式下限速转发到服务器网页
+      m1viewPlugin({ target: apiTarget, relay: !isLocalTarget(apiTarget), env }),
+    ],
     server: {
       host: '0.0.0.0',
-      port: 9500,
+      port: WEB_PORT,
       strictPort: true,
       allowedHosts,
       proxy: {
-        '/health': apiProxyOptions(apiTarget),
-        '/api': apiProxyOptions(apiTarget),
+        '/health': withoutLocalToken(apiProxyOptions(apiTarget)),
+        '/api': withoutLocalToken(apiProxyOptions(apiTarget)),
         '/comfyui': {
           target: comfyTarget,
           changeOrigin: true,

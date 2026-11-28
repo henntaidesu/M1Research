@@ -1,4 +1,4 @@
-"""【旧滑窗链路】可预测性预检：未来的情绪，真的能从过去的 FEA 里预测出来吗？
+"""【旧滑窗链路】可预测性预检：未来的情绪，真的能从过去的 blendshape 里预测出来吗？
 
 注意（审查 D2）：自评按试次绑定后，prepare_timeline_dataset 的窗都整段落在同一试次内，y ≡ y_now，
 I(y_now ; y_future) = H(y_future)，条件互信息恒为 0——预检退化、没有意义，脚本遇到这种数据集会拒绝运行。
@@ -9,7 +9,7 @@ I(y_now ; y_future) = H(y_future)，条件互信息恒为 0——预检退化、
 
 算两个量（标签必须用自评，不能用规则式 fea 标签，否则 y=f(X) 循环）：
   I(y_now ; y_future)                  光靠「现在」能解释多少「未来」= persistence 的信息上限
-  I(FEA_past ; y_future | y_now)       在「现在」之外，过去那段 FEA **额外**贡献了多少
+  I(FEA_past ; y_future | y_now)       在「现在」之外，过去那段 blendshape **额外**贡献了多少
 
 判据：条件互信息 ≈ 0 → 该 horizon 上没有可学信号，应缩短 horizon 或更换构念；
       显著 > 0 才值得继续训模型。
@@ -104,7 +104,7 @@ def fea_proxy(X, n_pcs, bins, seed=0):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="FEA→未来情绪 的可预测性预检（互信息）")
+    ap = argparse.ArgumentParser(description="blendshape→未来情绪 的可预测性预检（互信息）")
     ap.add_argument("--dataset", required=True, help="prepare_timeline_dataset.py 的输出目录")
     ap.add_argument("--split", default="all", help="用哪个 npz（默认 all）")
     ap.add_argument("--bins", type=int, default=5, help="每个主成分的等频分箱数")
@@ -156,10 +156,10 @@ def main():
           f"（占 H 的 {mi_now / h_future * 100 if h_future else 0:.1f}%）")
     print(f"    置换零假设 均值={nm:.4f} 95%分位={n95:.4f} p={p_now:.4f}")
 
-    # 2) 过去 FEA 的额外贡献
+    # 2) 过去 blendshape 的额外贡献
     codes = fea_proxy(X, args.pcs, args.bins)
     n_states = len(np.unique(codes))
-    print(f"\n[2] FEA 代理：{args.pcs} 主成分 × {args.bins} 分箱 → {n_states} 个状态")
+    print(f"\n[2] blendshape 代理：{args.pcs} 主成分 × {args.bins} 分箱 → {n_states} 个状态")
     cmi, cnm, cn95, p_cmi = permutation_null(cond_mutual_info, codes, y, y_now, n=args.perms)
     print(f"    I(FEA_past ; y_future | y_now) = {cmi:.4f} bit")
     print(f"    置换零假设 均值={cnm:.4f} 95%分位={cn95:.4f} p={p_cmi:.4f}")
@@ -169,7 +169,7 @@ def main():
     sig = cmi > cn95 and p_cmi < 0.05
     if sig:
         print(f"条件互信息 {cmi:.4f} bit 超过置换 95% 分位 {cn95:.4f}（p={p_cmi:.4f}）：")
-        print("→ 在「当前标签」之外，过去的 FEA 确实还携带关于未来的信息。值得训模型。")
+        print("→ 在「当前标签」之外，过去的 blendshape 确实还携带关于未来的信息。值得训模型。")
         print("  但注意：有信号 ≠ 模型能超过 persistence，仍须与三基线同表对比。")
     else:
         print(f"条件互信息 {cmi:.4f} bit 未超过置换 95% 分位 {cn95:.4f}（p={p_cmi:.4f}）：")

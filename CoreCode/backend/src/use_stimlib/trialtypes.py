@@ -10,7 +10,7 @@
 
 protocol.json 的 "templates" 可以覆盖：{"event": {"stimulus_s": 10, "fixation_s": [3, 5]}, ...}；
 值为 None 的键表示「沿用实验流程设置」。评分方式以刺激自身的 rating 为准（full / quick / none），
-none 时跳过评分阶段。高唤醒延长恢复、FEA 覆盖率与重看对所有模板都生效（在 playback 里）。
+none 时跳过评分阶段。高唤醒延长恢复、blendshape 覆盖率与重看对所有模板都生效（在 playback 里）。
 """
 import random
 

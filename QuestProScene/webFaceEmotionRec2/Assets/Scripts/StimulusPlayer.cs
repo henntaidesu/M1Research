@@ -3,7 +3,7 @@
 // 跨组件约定见 Docs/采集链路真机化_接口约定_2026-11-22.md §1（字段名、行下标、状态字段都以它为准）。
 //
 // **不需要挂到任何 GameObject**：用 [RuntimeInitializeOnLoadMethod] 自动实例化。
-// 空闲（mode=idle）时不碰天空盒，只在正前方显示一张小状态卡（等待实验开始 + 后端 / FEA / 权限状态）；
+// 空闲（mode=idle）时不碰天空盒，只在正前方显示一张小状态卡（等待实验开始 + 后端 / blendshape / 权限状态）；
 // 网页一开始播放就接管天空盒并隐藏状态卡，停止后还原。
 //
 // 启动时（AppMode.CollectionOnly = true，默认）：
@@ -13,7 +13,7 @@
 //     （它们在没权限时会把自己 disable 掉）；运行中用 adb pm grant 授权的，每秒检查一次也会补上；
 //   - 追踪原点设为 FloorLevel（场景刺激的地面在真实地面上）；显示刷新率能设 90 Hz 就设 90。
 //
-// 本脚本只管：轮询后端、对时、FEA 采集上传、状态回报、阶段分发、注视 / 表演 / 休息 / 结束提示、
+// 本脚本只管：轮询后端、对时、blendshape 采集上传、状态回报、阶段分发、注视 / 表演 / 休息 / 结束提示、
 // 灰屏亮度匹配和全景朝向。具体刺激怎么呈现交给 Assets/Scripts/Stimulus/ 下的呈现器（契约 v2）：
 //   skybox_image  SkyboxImagePresenter   全景图贴天空盒
 //   skybox_video  SkyboxVideoPresenter   全景视频经 RenderTexture 贴天空盒（stim.audio 时带声音）
@@ -48,9 +48,9 @@
 //   state.paused && auto_pause_reason == subject_request 显示同一句，操作员继续后收起（后端 10 秒内一直没暂停也收起）。
 //   已暂停（其它原因）时长按照样打点：后端把原因升级为 subject_request（规格 A6）。
 // 受试者看到的文字默认日语（研究在日本做）；后端 playback 状态的 lang = zh / en 时切换。
-// 连接设置（规格 v3 §P2）：空闲卡片上的「接続設定」按钮打开 ConnectionPanel（USB / Wi-Fi 服务器 / 同一网络的 PC，
-//   测 /health 通了才切换 BackendConfig）；只在空闲时可用，实验一开始（Takeover）就关掉。空闲且连不上后端时也监听
-//   UDP 9599 信标，发现了同一网络的 PC 就在空闲卡片上提示。状态回报 transport / conn_mode = usb | lan | server。
+// 连接设置（规格 v3 §P2；2026-11-26 起只用 USB）：空闲卡片上的「接続設定」按钮打开 ConnectionPanel（只有「USB（PC 経由）」，
+//   测 /health 与 /m1web.json 通了才切换 BackendConfig）；只在空闲时可用，实验一开始（Takeover）就关掉。
+//   状态回报 transport / conn_mode 真机上恒为 usb（Wi-Fi 的 server / lan 方式与 UDP 9599 信标已去掉）。
 //
 // 亮度匹配：注视 / 自评 / 恢复的灰屏亮度 = 即将呈现（或刚呈现）刺激的平均亮度，避免刺激出现时的
 // 明暗突变引起眨眼、眯眼（Eyes_Closed / Lid_Tightener 会把它当成表情记下来）。
@@ -78,7 +78,7 @@
 //     git_rev，dirty 时加 -dirty；M1Build 打包时写）、fea_sensor_hz（最近 5 秒 sdk_ms 去重后的更新率）。
 // 打点事件（场景惊吓、片段播完、视频卡顿 / 循环 / 出错）由 EventReporter 每 0.5 秒批量 POST /api/stimlib/events。
 //
-// FEA（约定 §1.4）：**每帧**（Update）采一行，ValidExpressions 为 false 的帧不记。每行是 84 个元素的 JSON 数组：
+// blendshape（约定 §1.4）：**每帧**（Update）采一行，ValidExpressions 为 false 的帧不记。每行是 84 个元素的 JSON 数组：
 //   0 headset_ms | 1..70 f0..f69 | 71 conf_lower | 72 conf_upper | 73 ft_src（1 视觉 / 2 音频 / 0 未知）
 //   74 eye_valid（EyeFollowingBlendshapesValid）| 75 gaze_l_yaw | 76 gaze_l_pitch | 77 gaze_r_yaw | 78 gaze_r_pitch
 //   79 gaze_conf（两眼置信度较小值）| 80 head_yaw | 81 head_pitch | 82 head_roll | 83 sdk_ms（面部追踪帧时间戳）
@@ -89,12 +89,12 @@
 //   - rate_hz 是本批实测值 = 行数 ÷（末行 headset_ms − 首行 headset_ms）× 1000；
 //   - 时钟偏移未知时不上传，数据留在积压队列；积压上限 120 秒（按 90 Hz 计 10800 行），超出丢最旧的并累加 dropped；
 //   - 上传失败原样重试（同一个 batch_id），后端按 batch_id 去重；
-//   - 超时 = 8 秒 + 每 100 行 1 秒（封顶 30 秒）；后端 failover 切换时在途批次直接中止，下一秒走新地址重发。
-// 后端切换（BackendConfig failover）：旧地址上的在途 FEA 批次、状态回报、刺激下载会被中止并改走新地址；
-// 应用从暂停 / 失焦恢复时重开 failover 计时（OnApplicationPause / OnApplicationFocus → BackendConfig.NotifyResumed）。
+//   - 超时 = 8 秒 + 每 100 行 1 秒（封顶 30 秒）；在连接设置面板上换地址时在途批次直接中止，下一秒走新地址重发。
+// 换后端地址（只有连接设置面板会换；2026-11-26 起没有 failover）：旧地址上的在途 blendshape 批次、状态回报、
+// 刺激下载会被中止并改走新地址。USB 隧道断了不切换，等 quest.ps1 watch 重建，数据留在积压队列。
 // 暂停（OnApplicationPause(true)，摘下头显休眠等）时当场尽力发一次 app_paused = true 的状态回报。
 // 时钟：每次轮询记往返时间，服务器在响应里带 server_ms；取最近 20 次中往返最短那次估计
-// 偏移 = server_ms − (发出+收到)/2，随 FEA 一起上传，后端据此把每帧换算到服务器时钟，
+// 偏移 = server_ms − (发出+收到)/2，随 blendshape 一起上传，后端据此把每帧换算到服务器时钟，
 // 与刺激事件对齐（头显系统时钟与服务器不同步，直接比会差几百毫秒到几秒）。
 
 using System.Collections;
@@ -161,15 +161,15 @@ public class StimulusPlayer : MonoBehaviour
 
     [System.Serializable] private class BuildInfo { public string git_rev; public bool dirty; public long built_ms; }
 
-    // ── FEA 采集 ──
+    // ── blendshape 采集 ──
     private struct FeaRow { public long ms; public string json; }
     private class FeaBatch { public string id; public int count; public string json; }
 
     private const int FeaBacklogMax = 10800;          // 120 秒 × 90 Hz：上传失败 / 时钟未知时最多积压这么多行
     private const int FeaBatchMax = 1200;             // 一批最多这么多行（积压补传时每批约 13 秒）
-    private const int FeaPostTimeoutMaxSec = 30;      // FEA 上传超时：8 秒 + 每 100 行 1 秒，封顶 30 秒
+    private const int FeaPostTimeoutMaxSec = 30;      // blendshape 上传超时：8 秒 + 每 100 行 1 秒，封顶 30 秒
 
-    /// <summary>FEA 批次上传超时（秒）：平时约 90 行的批次 9 秒，积压补传的 1200 行批次 20 秒。</summary>
+    /// <summary>blendshape 批次上传超时（秒）：平时约 90 行的批次 9 秒，积压补传的 1200 行批次 20 秒。</summary>
     public static int FeaTimeoutFor(int rows) => Mathf.Min(FeaPostTimeoutMaxSec, 8 + (Mathf.Max(0, rows) + 99) / 100);
     private const float FeaRateWindow = 5f;           // fea_hz：最近 5 秒的实测采样率
 
@@ -325,8 +325,7 @@ public class StimulusPlayer : MonoBehaviour
         SetGrayLevel(grayLevel);
 
         Debug.Log($"[StimPlayer] 启动 app_version={Application.version} build_rev={BuildRev} instance_id={InstanceId} "
-                  + $"backend={BackendConfig.BaseUrl} transport={BackendConfig.Transport}"
-                  + (BackendConfig.FailoverOff ? "（failover off）" : ""));
+                  + $"backend={BackendConfig.BaseUrl} transport={BackendConfig.Transport}");
         RequestPermissions();
         FindFace();
         EnsureEyeGaze();
@@ -338,7 +337,6 @@ public class StimulusPlayer : MonoBehaviour
         StartCoroutine(_cache.PrefetchLoop(() => _st?.prefetch));
         StartCoroutine(FeaUploadLoop());
         StartCoroutine(_events.Loop(() => _clockKnown ? _clockOffset : (long?)null));
-        StartCoroutine(BackendConfig.ProbeLoop());
         StartCoroutine(HousekeepingLoop());
     }
 
@@ -497,7 +495,7 @@ public class StimulusPlayer : MonoBehaviour
         }
     }
 
-    // ── FEA 采集 ────────────────────────────────────────────────────
+    // ── blendshape 采集 ────────────────────────────────────────────────────
     private static float Fin(float v) => float.IsNaN(v) || float.IsInfinity(v) ? 0f : v;
 
     // 角度：非有限值写 null，其余折算到 −180..180
@@ -521,7 +519,7 @@ public class StimulusPlayer : MonoBehaviour
     }
 
     /// <summary>
-    /// 按约定 §1.4 的固定下标拼一行 FEA（84 个元素的 JSON 数组），写进 sb（先清空）。
+    /// 按约定 §1.4 的固定下标拼一行 blendshape（84 个元素的 JSON 数组），写进 sb（先清空）。
     /// 权重 / 置信度的非有限值写 0；注视、注视置信度、头部角度、sdkMs 传 NaN 表示「无效」，写 null。
     /// </summary>
     public static void BuildFeaRow(StringBuilder sb, long headsetMs, float[] w, float confLower, float confUpper,
@@ -634,7 +632,7 @@ public class StimulusPlayer : MonoBehaviour
         if (_feaDropped != before && Time.realtimeSinceStartup - _feaDropLogAt > 10f)
         {
             _feaDropLogAt = Time.realtimeSinceStartup;
-            Debug.LogWarning($"[StimPlayer] FEA 积压超过 {FeaBacklogMax} 行（约 120 秒），丢弃最旧的行，累计丢弃 {_feaDropped}");
+            Debug.LogWarning($"[StimPlayer] blendshape 积压超过 {FeaBacklogMax} 行（约 120 秒），丢弃最旧的行，累计丢弃 {_feaDropped}");
         }
     }
 
@@ -707,9 +705,31 @@ public class StimulusPlayer : MonoBehaviour
         }
     }
 
+    // 墙钟跳变检测（审查 2026-11-26）：NowMs() 用的是系统墙钟，Android 按网络 / NTP 校时会让它突然跳一段。
+    // 跳变前的往返样本仍可能是「往返最短」的那个，旧偏移会沿用到它被挤出队列（20 次轮询 ≈ 6–8 s），
+    // 这期间上传的 blendshape 行整体错位；轮询途中往回跳还会得到负的往返时间、永远胜出。
+    private double _syncMono = -1;
+    private long _syncWall;
+
     private void UpdateClock(long t0, long t1, long serverMs)
     {
         if (serverMs <= 0) return;
+        if (t1 < t0 || t1 - t0 > 10000) return;          // 轮询途中墙钟往回跳 / 异常往返：样本作废
+        double mono = Time.realtimeSinceStartupAsDouble;
+        if (_syncMono >= 0)
+        {
+            double drift = (t1 - _syncWall) - (mono - _syncMono) * 1000.0;
+            if (drift > 250 || drift < -250)
+            {
+                Debug.LogWarning($"[StimPlayer] 系统时钟跳变约 {drift:F0} ms：丢弃旧的对时样本，重新估计时钟偏移");
+                _sync.Clear();
+                _syncMono = mono;
+                _syncWall = t1;
+                return;                                  // 这一次往返可能跨过了跳变：本样本也不用，下次轮询重新开始
+            }
+        }
+        _syncMono = mono;
+        _syncWall = t1;
         _sync.Enqueue(new[] { t1 - t0, serverMs - (t0 + t1) / 2 });
         while (_sync.Count > 20) _sync.Dequeue();
         long bestRtt = long.MaxValue;
@@ -719,9 +739,8 @@ public class StimulusPlayer : MonoBehaviour
 
     // 换了后端地址：往返时间样本作废（偏移沿用到新样本进来为止，通常同一台服务器）。
     // 旧地址失效（failover）时，还在旧地址上等的请求不会自己改道：中止能安全重发的那些——
-    // FEA 批次（同一 batch_id 下一秒走新地址重发）、状态回报（快照）、正在进行的刺激下载（AssetCache 走新地址重下）。
+    // blendshape 批次（同一 batch_id 下一秒走新地址重发）、状态回报（快照）、正在进行的刺激下载（AssetCache 走新地址重下）。
     // 事件 / 自评不中止：它们不保证幂等，等自己的 8 秒超时后再重试。
-    // 从备用地址切回首选地址时备用地址仍然通，不中止。
     private void OnBackendChanged(string oldUrl, string newUrl)
     {
         _sync.Clear();
@@ -736,16 +755,13 @@ public class StimulusPlayer : MonoBehaviour
                   + (BackendConfig.LastSwitchFromFailure ? $"；中止旧地址上的在途请求 {posts} 个{(dl ? "、下载 1 个" : "")}" : ""));
     }
 
-    // 应用从暂停（摘下头显休眠等）/ 失焦恢复：重开 failover 计时窗口。
-    // realtimeSinceStartup 在暂停期间照样走，不重开的话恢复后第一轮轮询还没回来就会被判成「5 秒没有成功」。
-    // 进入暂停时当场尽力发一次 app_paused = true 的回报：协程要等恢复才会再跑，
+    // 进入暂停（摘下头显休眠等）时当场尽力发一次 app_paused = true 的回报：协程要等恢复才会再跑，
     // 但 StartCoroutine 会同步执行到第一个 yield，请求在那之前已经 SendWebRequest 发出去了。
     private void OnApplicationPause(bool paused)
     {
         if (paused)
         {
             _appPaused = true;
-            _conn?.StopDiscovery();                      // 休眠期间不占 UDP 端口 / MulticastLock；恢复后需要时 Tick 会重新监听
             PollFocus();
             _reportReq = false;
             _lastImmediateAt = Time.realtimeSinceStartup;
@@ -759,14 +775,12 @@ public class StimulusPlayer : MonoBehaviour
         {
             _appPaused = false;
             _reportReq = true;
-            BackendConfig.NotifyResumed("应用从暂停恢复");
         }
     }
 
     private void OnApplicationFocus(bool focus)
     {
         _reportReq = true;
-        if (focus) BackendConfig.NotifyResumed("应用重新获得焦点");
     }
 
     /// <summary>App 有焦点：没暂停、窗口有焦点、XR 输入焦点在本 App（系统菜单 / 系统弹窗会拿走）。编辑器恒为 true。</summary>
@@ -1009,6 +1023,13 @@ public class StimulusPlayer : MonoBehaviour
                 ShowFixation(true, "+", caption);
                 break;
         }
+        // 阶段生效打点（审查 2026-11-26）：后端只知道自己进入阶段的时刻，头显下一次轮询（WAN 下常晚 0.15–0.4 s，
+        // 网络卡顿时可到 3 s）才真正切换画面。表演提示的起点据此校正（capture_io.posed_rows）；不是刺激事件
+        // （prepare_trial_dataset / analyze_yield 的 NON_STIM_EVENTS 里有它）。
+        // 表演 hold 换下一个表情时版本号也会变：极短的 posed_relax 没被轮询到时阶段名不变，照样打点
+        if (_events != null && (st.phase != _phaseSeen || (st.phase == "posed" && st.version != _versionSeen)))
+            _events.Add(Has(st.stimulus) ? st.stimulus.id : "", "phase_applied", st.phase + " v=" + st.version,
+                        StimNet.NowMs());
         MarkApplied(st);
     }
 
@@ -1158,7 +1179,11 @@ public class StimulusPlayer : MonoBehaviour
         _completeSent = false;
         _curId = "";
         _curKind = "";
-        if (_hsState != "error") _hsState = "";
+        // 离开刺激（进入别的阶段 / 换下一个刺激 / 播放结束）时连同错误一起清掉：以前保留 "error" 与 _hsError，
+        // 下一个试次的注视期、甚至下一场的指导语期间还在回报上一个试次的错误，后端按新的试次号再记一次
+        // headset_error（审查 2026-11-26）。该错误在刺激阶段里已经回报过、后端已记事件。
+        _hsState = "";
+        _hsError = "";
     }
 
     private void DropPrepared()
@@ -2008,16 +2033,11 @@ public class StimulusPlayer : MonoBehaviour
         _idleNextRefresh = Time.realtimeSinceStartup + 0.5f;
 
         string url = BackendConfig.BaseUrl;
-        string tr = BackendConfig.Transport;            // usb | lan | server（规格 v3 §P2）
+        string tr = BackendConfig.Transport;            // 真机上恒为 usb（2026-11-26 起只用 USB）
         string trName = _conn != null ? _conn.ModeShort(tr) : tr;
         var sb = new StringBuilder(256);
         bool starting = _lastPollOkAt < 0f && Time.realtimeSinceStartup < 5f;
-        bool failing = !BackendConnected && !starting;
-        if (_conn != null)
-        {
-            _conn.BackgroundDiscovery = failing;         // 空闲且连不上：也监听同一网络里 PC 的信标
-            _conn.UpdateIdleButton(true);
-        }
+        _conn?.UpdateIdleButton(true);
         if (BackendConnected)
         {
             _idleTitle.text = L("请稍候，实验即将开始", "実験の開始までお待ちください", "Please wait for the experiment to start");
@@ -2031,27 +2051,12 @@ public class StimulusPlayer : MonoBehaviour
                                        : L("后端未连接", "サーバーに接続できません", "Backend not connected");
             sb.Append(L("连接：", "接続：", "Connection: ")).Append(trName).Append("  ").Append(url);
             if (!string.IsNullOrEmpty(_lastPollError)) sb.Append("\n  ").Append(_lastPollError);
-            sb.Append('\n').Append(tr == BackendConfig.ModeUsb
-                ? L("  请检查 USB 线，并在电脑上运行 quest.ps1 up",
-                    "  USB ケーブルを確認し、PC で quest.ps1 up を実行してください",
-                    "  Check the USB cable and run quest.ps1 up on the PC")
-                : tr == BackendConfig.ModeLan
-                    ? L("  请检查是否与电脑在同一 Wi-Fi、电脑上的 start_relay.bat",
-                        "  PC と同じ Wi-Fi か、PC の start_relay.bat を確認してください",
-                        "  Check the PC is on the same Wi-Fi and start_relay.bat is running")
-                    : L("  请检查 Wi-Fi 与服务器上的 start.bat",
-                        "  Wi-Fi とサーバーの start.bat を確認してください",
-                        "  Check Wi-Fi and start.bat on the server"));
-            // 同一网络里发现了笔记本网页（中继）：提示可以在「接続設定」里切过去
-            var found = failing && _conn != null ? _conn.Discovered : null;
-            // （旧版 Text 只在空格处换行：分两行写，名字长也不会在奇怪的位置断开）
-            if (found != null && found.Count > 0)
-                sb.Append('\n').Append(L($"  发现电脑：{found[0].name}（{found[0].host}）\n  → 可在「连接设置」中切换",
-                                         $"  PC が見つかりました：{found[0].name}（{found[0].host}）\n  →「接続設定」で切り替えられます",
-                                         $"  Found a PC: {found[0].name} ({found[0].host})\n  -> switch to it under Connection"));
+            sb.Append('\n').Append(L("  请检查 USB 线，并在电脑上运行 quest.ps1 up",
+                                     "  USB ケーブルを確認し、PC で quest.ps1 up を実行してください",
+                                     "  Check the USB cable and run quest.ps1 up on the PC"));
         }
 
-        sb.Append('\n').Append("FEA：");
+        sb.Append('\n').Append("blendshape：");
         float hz = FeaHz;
         string src = FtSrcName;
         if (src == "visual") sb.Append(L("正常", "正常", "OK")).Append(' ').Append(hz.ToString("0", Inv)).Append(" Hz");
@@ -2069,7 +2074,6 @@ public class StimulusPlayer : MonoBehaviour
         sb.Append('\n').Append("v").Append(Application.version);
         if (!string.IsNullOrEmpty(BuildRev)) sb.Append(" (").Append(BuildRev).Append(')');
         sb.Append("  ID ").Append(InstanceId);
-        if (BackendConfig.FailoverOff) sb.Append("  failover off");
         _idleBody.text = sb.ToString();
     }
 
@@ -2154,10 +2158,7 @@ public class StimulusPlayer : MonoBehaviour
         OVRManager.HMDUnmounted -= OnXrStateChanged;
         _cur?.End();
         _preJob?.p?.End();
-        _conn?.StopDiscovery();                          // 关 UDP 端口、释放 MulticastLock
     }
-
-    private void OnApplicationQuit() => _conn?.StopDiscovery();
 
 #if UNITY_EDITOR
     // ── 编辑器截图钩子（Assets/Editor/M1UiSnapshot.cs 用；只在编辑器里编译，设备上不存在）──────
@@ -2202,7 +2203,7 @@ public class StimulusPlayer : MonoBehaviour
     /// <summary>喂一份后端播放状态（与 GET /api/stimlib/playback 同形的 JSON），走真实的 Apply。</summary>
     public void EditorApplyState(string json) => Apply(JsonUtility.FromJson<PbState>(json));
 
-    /// <summary>空闲卡用的连接 / FEA 状态。</summary>
+    /// <summary>空闲卡用的连接 / blendshape 状态。</summary>
     public void EditorSetBackend(bool connected, string pollError, bool feaOk)
     {
         float now = Time.realtimeSinceStartup;

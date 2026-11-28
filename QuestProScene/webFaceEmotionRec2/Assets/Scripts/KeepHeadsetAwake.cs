@@ -1,7 +1,7 @@
 // KeepHeadsetAwake.cs
 // 采集期间不让头显息屏：显示超时关掉，失焦也继续跑。
 //
-// 为什么需要：一次 FEA 时序采集要连续几分钟到十几分钟，中途息屏会让
+// 为什么需要：一次 blendshape 时序采集要连续几分钟到十几分钟，中途息屏会让
 // OVRFaceExpressions 停止更新、/api/fea 断流，时间轴上就多出一段空洞
 // （切窗脚本会因此断段，白采一段）。
 //
@@ -15,7 +15,7 @@
 //     时 App 仍在跑，靠的是 AndroidManifest 里的 com.oculus.vr.focusaware，不是这个属性。下面仍设置它，
 //     只是为了编辑器 / PC 上的行为一致。
 //   ✘ focusaware 只保证 App 继续跑、继续回报，**面部追踪照样停**：受试者按手柄 Meta 键打开系统菜单
-//     （或系统弹窗挡住 App）期间没有 FEA。StimulusPlayer 把它作为 app_focus = false / focus_lost_ms 回报
+//     （或系统弹窗挡住 App）期间没有 blendshape。StimulusPlayer 把它作为 app_focus = false / focus_lost_ms 回报
 //     （约定 §1.5），后端立即按 app_unfocused 自动暂停并提示操作员（以前要等 4 秒、笼统地报 fea_stalled）。
 //   ✘ **摘下头显时的自动休眠管不了**：那是接近传感器 + 系统电源策略，
 //     App 层无权覆盖。需要在设备侧处理：
@@ -23,7 +23,7 @@
 //       - 开发者模式下可用（tools/quest.ps1 prox off|on 封装了这两条）：
 //           adb shell am broadcast -a com.oculus.vrpowermanager.prox_close          # 停用接近传感器（摘下也不睡）
 //           adb shell am broadcast -a com.oculus.vrpowermanager.automation_disable  # 恢复正常
-//         注意 prox_open 不是「恢复」：它模拟「头显被摘下」，会让头显进入休眠、FEA 断流。
+//         注意 prox_open 不是「恢复」：它模拟「头显被摘下」，会让头显进入休眠、blendshape 断流。
 //     停用传感器后，摘下头显就不会在数据里表现为一段干净的暂停（后端靠 user_present 判断戴没戴），
 //     实验中是否停用由操作员权衡。
 

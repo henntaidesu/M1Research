@@ -7,19 +7,26 @@
 
   子命令：
     doctor                          检查电脑电源（睡眠 / 合盖 / 待重启）、adb、设备授权、型号/系统/电量/温度、App 版本、权限、
-                                    Wi-Fi、隧道、网页模式（本机后端 / 中继）、经本机网页 9500 的后端健康
+                                    Wi-Fi（只作信息）、隧道、网页模式（本机后端 / 中继）、经本机网页 9500 的后端健康、
+                                    后端归属（本机网页是否中继到 / 就是 BackendConfig.ServerUrl）、头显经 USB 到后端、
+                                    本机网页的头显画面中继（/m1view/status）
     build                           Unity batchmode 构建 APK（-executeMethod M1Build.BuildAndroid），日志 QuestProScene\Builds\build.log；
-                                    成功后存档到 QuestProScene\Builds\archive\m1collect_<versionName>.apk + 同名 .sha256
+                                    成功后存档到 QuestProScene\Builds\archive\m1collect_<versionName>.apk + 同名 .sha256；
+                                    打包前检查 BackendConfig：DefaultBaseUrl 必须是 http://127.0.0.1:9500（USB），
+                                    ServerUrl 必须等于后端 PUBLIC_BASE_URL 且不是本机 / 局域网地址
     install [-Apk path] [-Reinstall] adb install -r；签名冲突时 -Reinstall 卸载后重装（会丢 App 数据），装完自动 grant
     grant                           pm grant FACE_TRACKING、EYE_TRACKING
     tunnel                          adb reverse tcp:9500 tcp:9500，并从头显侧验证
-    launch [-Usb|-Wifi|-Url <u>] [-NoFailover]
+    launch [-Usb|-Url <u>] [-NoFailover]
                                     am start -S … --es backend_url …；-Usb 先建隧道；用 pidof 确认进程已起。
-                                    App 连不上指定地址时会切到服务器默认地址（同一个后端，无害）；-NoFailover 传 --es failover off 禁止切换
+                                    2026-11-26 起 App 只走 USB（127.0.0.1:9500）：-Wifi 已删除（拒绝执行）；-Url 只接受本机回环地址
+                                    （127.x / localhost / ::1）或 default（清除覆盖），新版 App 在真机上忽略其他地址。
+                                    新版 App 从不 failover；一律传 --es failover off（只有旧版 APK 认它），-NoFailover 只为兼容保留。
+                                    App 回报的 transport / conn_mode 不是 usb 时警告；实验运行中 App 还活着时拒绝（-Force）
     watch [-Seconds n] [-LogFile f] [-AutoRelaunch]
                                     守护循环：每 2 秒检查设备与隧道（丢了就重建），打印头显回报的关键字段；
                                     设备 / 隧道 / App 进程 / 后端 / 头显回报的变化，以及摘下、App 失焦（app_focus）、
-                                    ft_perm、ft_src、fea_ok、FEA < 25 Hz、低电量都记为带时间戳的事件；
+                                    ft_perm、ft_src、fea_ok、blendshape < 25 Hz、低电量、连接方式不是 usb 都记为带时间戳的事件；
                                     重要事件在实验运行时同时写进会话 events.csv（POST /api/stimlib/watch/note；中继模式下不写）；
                                     运行期间阻止电脑睡眠（SetThreadExecutionState）；
                                     -AutoRelaunch：实验运行中 App 进程消失 → 存 logcat 到 QuestProScene\Logs\crash_*.txt，
@@ -34,15 +41,20 @@
                                     只能在服务器（本机有后端）上运行：中继模式下跳过并提示
     up [-Seconds n] [-LogFile f] [-NoAutoRelaunch] [-NoFailover]
                                     一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch -AutoRelaunch；
-                                    不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log
+                                    不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log；-NoFailover 只为兼容保留
 
-  通用参数：-Serial <序列号>（只连一台设备时可省略，自动选）；-Force（up 忽略 doctor 错误 / build 忽略编辑器版本不符）。
+  通用参数：-Serial <序列号>（只连一台设备时可省略，自动选）；-Force（up 忽略 doctor 错误和 prox off / build 忽略编辑器版本不符、
+  后端地址检查 / 实验运行中仍执行 launch、install、build、prox off——审查 2026-11-26 起这几个在实验运行中默认拒绝；
+  build 只在本机 adb 连着设备（会断掉本机 USB 隧道）或判断不了时拒绝）。
   环境变量（可选）：ADB_PATH、UNITY_EXE 指定可执行文件；M1_USER / M1_PASSWORD 在后端开了登录、
   又读不到本机令牌 CoreCode\backend\runtime\local_token.txt（旧后端 / 中继模式）时用于 status / watch / backup。
 
+  连接（2026-11-26 起只有 USB，Wi-Fi / 局域网方式已删除）：头显 → USB（adb reverse tcp:9500）→ 本机网页 9500 → 后端。
+  头显画面也走这条路：App 把 JPEG 帧 POST 到本机网页 /m1view/frame，本机直接显示，中继模式下再转发到服务器网页。
   网页模式（规格 v3 P）：本机 9500 网页的 /m1web.json 报 relay=true（start_relay.bat）→ 中继模式：本机没有后端，
-  /api 经本机网页反代到服务器网页；头显、watch、status 都经 http://127.0.0.1:9500，watch 事件不写进会话、backup 跳过。
-  否则本机有后端（start.bat）：只读请求经 9500，需要登录的请求直连 9501 并带本机令牌。
+  /api 经本机网页反代到服务器网页（必须是 BackendConfig.ServerUrl）；头显、watch、status 都经 http://127.0.0.1:9500，
+  watch 事件不写进会话、backup 跳过。否则本机有后端（start.bat，本机必须就是服务器）：只读请求经 9500，
+  需要登录的请求直连 9501 并带本机令牌。
 
   注意：
     * 本文件必须保存为 UTF-8 带 BOM，否则 Windows PowerShell 5.1 会按 GBK 读，中文全部乱码。
@@ -57,7 +69,7 @@ param(
     [string]$Apk = '',
     [switch]$Reinstall,
     [switch]$Usb,
-    [switch]$Wifi,
+    [switch]$Wifi,                       # 2026-11-26 已删除：保留参数只为拒绝时给出说明
     [string]$Url = '',
     [string]$Subject = '',
     [int]$Seconds = 0,
@@ -65,7 +77,7 @@ param(
     [switch]$Force,
     [switch]$AutoRelaunch,
     [switch]$NoAutoRelaunch,
-    [switch]$NoFailover
+    [switch]$NoFailover                  # 兼容旧命令行：launch 现在一律传 failover off，加不加都一样
 )
 
 # ── 约定常量（与接口约定一致，勿改名）────────────────────────────────
@@ -77,6 +89,8 @@ $PermAudio = 'android.permission.RECORD_AUDIO'
 $TunnelPort = 9500                       # 头显 127.0.0.1:9500 → 本机 9500（Vite，再把 /api 反代到本机 9501 或中继到服务器网页）
 $BackendLocal = 'http://127.0.0.1:9501'  # 本机直连后端：只在本机有后端（start.bat）时存在；需要登录的请求带本机令牌发到这里
 $ViteLocal = 'http://127.0.0.1:9500'     # 本机网页端口（头显走隧道时实际连的就是它）：健康检查和只读请求一律经它（规格 v3 P3）
+$AppUsbUrl = 'http://127.0.0.1:9500'     # 2026-11-26 起 App 只走 USB：BackendConfig.DefaultBaseUrl 必须是它（build 检查）
+$WifiRemovedText = 'launch -Wifi 已删除：2026-11-26 起头显只经 USB 连接（Wi-Fi / 局域网方式已去掉）。用 USB 线连上头显后运行 quest.ps1 up（正式采集），调试时用 launch -Usb。'
 $MinFeaHz = 25                           # 开始前检查 fea_hz 门槛（约定 2.3，后端 MIN_FEA_HZ）
 
 $RepoRoot = Split-Path -Parent $PSScriptRoot
@@ -86,6 +100,9 @@ $DefaultApk = [IO.Path]::Combine($BuildDir, 'm1collect.apk')
 $DefaultLogDir = [IO.Path]::Combine($RepoRoot, 'QuestProScene', 'Logs')   # up 的 watch 日志（.gitignore 的 QuestProScene/**/Logs/ 已忽略）
 # prox off|on 记下的状态（接口约定 §5）：{"state":"off"|"on","serial":…,"ts_ms":…}；后端开始前检查的 prox 项读它
 $ProxStateFile = [IO.Path]::Combine($DefaultLogDir, 'prox_state.json')
+# 审查 2026-11-26：quest.ps1 stop 停掉 App 后写这个标记 {"serial":…,"ts_ms":…}；watch -AutoRelaunch 看到它比本次 watch 开始、
+# 最后一次看到 App 活着、本场实验开始都新，就不把操作员故意停掉的 App 重新拉起来（早于这些时刻的旧标记不算）。launch 时删除
+$AppStopFile = [IO.Path]::Combine($DefaultLogDir, 'app_stop.json')
 $UnityHubEditor = [IO.Path]::Combine($env:ProgramFiles, 'Unity', 'Hub', 'Editor')
 $ArchiveDir = [IO.Path]::Combine($BuildDir, 'archive')                   # build 成功后的 APK 存档（.gitignore 的 QuestProScene/Builds/ 已忽略）
 # 本机令牌（规格 v3 B3）：后端每次启动重新生成；请求头 X-Local-Token 与它一致视同已登录。只发给本机后端，不出本机
@@ -109,6 +126,8 @@ $script:NoteState = ''                             # '' 正常；'missing' 后�
 $script:NoteAuthWarned = $false
 $script:WebMode = ''                               # Resolve-WebMode：'' 未判断；'local' 本机有后端；'relay' 中继；'unknown' 判断不了
 $script:WebTarget = ''                             # 本机网页 /api 的反代目标 host（/m1web.json 的 target）
+$script:WebName = ''                               # 本机网页 /m1web.json 的 name（本机主机名）
+$script:ServerName = $null                         # 服务器网页（BackendConfig.ServerUrl）/m1web.json 的 name；$null = 还没问过
 
 # ── 输出 ─────────────────────────────────────────────────────────────
 function Show-Msg {
@@ -456,53 +475,40 @@ function Test-DeviceHttp {
     return $res
 }
 
-function Get-DefaultBackendUrl {
-    # 与 Unity BackendConfig.DefaultBaseUrl 保持一致：直接从源码读
+function Get-BackendConfigConst {
+    # 从 Unity BackendConfig.cs 源码读一个字符串常量（DefaultBaseUrl / ServerUrl），与 App 保持一致；读不到返回空串。
+    # 值可以是字面量，也可以引用另一个常量（如 DefaultBaseUrl = UsbUrl;），最多跟 3 层
+    param([string]$Name, [int]$Depth = 0)
+    if ($Depth -gt 3) { return '' }
     $f = [IO.Path]::Combine($ProjectDir, 'Assets', 'Scripts', 'BackendConfig.cs')
     try {
-        $m = [regex]::Match([IO.File]::ReadAllText($f), 'DefaultBaseUrl\s*=\s*"([^"]+)"')
-        if ($m.Success) { return $m.Groups[1].Value }
+        $m = [regex]::Match([IO.File]::ReadAllText($f), ('\b' + [regex]::Escape($Name) + '\s*=\s*(?:"([^"]+)"|(?:\w+\.)?([A-Za-z_]\w*)\s*;)'))
+        if ($m.Success) {
+            if ($m.Groups[1].Success) { return $m.Groups[1].Value }
+            return (Get-BackendConfigConst -Name $m.Groups[2].Value -Depth ($Depth + 1))
+        }
     } catch { }
+    return ''
+}
+
+function Get-ServerUrl {
+    # 2026-11-26 起 App 只走 USB（DefaultBaseUrl = http://127.0.0.1:9500，从不 failover），「服务器」是 BackendConfig.ServerUrl：
+    # 本机网页必须中继到它（start_relay.bat），或者本机就是它（start.bat）。
+    # 旧版 BackendConfig 没有 ServerUrl 时退回 DefaultBaseUrl（那时它就是服务器地址；是回环地址就不算）
+    $s = Get-BackendConfigConst 'ServerUrl'
+    if ($s) { return $s }
+    $d = Get-BackendConfigConst 'DefaultBaseUrl'
+    if ($d) {
+        try { if (-not ([Uri]$d).IsLoopback) { return $d } } catch { }
+    }
     return 'http://nas.makurochan.com:9500'
 }
 
-function ConvertTo-UInt32Ip {
-    param([string]$Ip)
-    $b = ([System.Net.IPAddress]::Parse($Ip)).GetAddressBytes()
-    return ([uint64]$b[0] * 16777216 + [uint64]$b[1] * 65536 + [uint64]$b[2] * 256 + [uint64]$b[3])
-}
-
-function Get-HeadsetWlanIp {
-    $r = Invoke-Shell -Cmd 'ip -4 addr show wlan0' -TimeoutMs 8000
-    $m = [regex]::Match($r.Out, 'inet\s+(\d+\.\d+\.\d+\.\d+)/(\d+)')
-    if ($m.Success) { return $m.Groups[1].Value }
-    return ''
-}
-
-function Get-PcLanIpFor {
-    # 找本机与头显同网段的 IPv4（局域网 Wi-Fi 直连用）
-    param([string]$HeadsetIp)
-    if (-not $HeadsetIp) { return '' }
-    try { $h = ConvertTo-UInt32Ip $HeadsetIp } catch { return '' }
-    foreach ($nic in [System.Net.NetworkInformation.NetworkInterface]::GetAllNetworkInterfaces()) {
-        if ($nic.OperationalStatus -ne 'Up') { continue }
-        foreach ($ua in $nic.GetIPProperties().UnicastAddresses) {
-            if ($ua.Address.AddressFamily -ne 'InterNetwork') { continue }
-            $ip = $ua.Address.ToString()
-            if ($ip.StartsWith('127.') -or $ip.StartsWith('169.254.')) { continue }
-            $prefix = 0
-            try { $prefix = [int]$ua.PrefixLength } catch { $prefix = 0 }
-            if ($prefix -le 0 -and $ua.IPv4Mask) {
-                # 老 .NET 没有 PrefixLength，就从掩码数 1 的个数
-                foreach ($mb in $ua.IPv4Mask.GetAddressBytes()) { $x = [int]$mb; while ($x -gt 0) { $prefix += ($x -band 1); $x = $x -shr 1 } }
-            }
-            if ($prefix -le 0 -or $prefix -gt 32) { continue }
-            $mask = ([uint64]4294967295 - ([uint64][math]::Pow(2, 32 - $prefix) - 1))
-            $a = ConvertTo-UInt32Ip $ip
-            if (($a -band $mask) -eq ($h -band $mask)) { return $ip }
-        }
-    }
-    return ''
+function Test-LoopbackUrl {
+    # http(s)://127.x / localhost / [::1] 开头的地址（launch -Url 只接受这些：新版 App 在真机上拒绝其他覆盖地址）
+    param([string]$U)
+    if ($U -notmatch '^https?://[^\s'']+$') { return $false }
+    try { return ([Uri]$U).IsLoopback } catch { return $false }
 }
 
 # ── 后端 HTTP（PS 5.1 的 Invoke-RestMethod 不带 charset 时会把中文按 ISO-8859-1 解码，这里自己读 UTF-8）──
@@ -551,9 +557,11 @@ function Resolve-WebMode {
     if ($script:WebMode -and $script:WebMode -ne 'unknown' -and -not $Force) { return $script:WebMode }
     $mode = 'unknown'
     $target = ''
+    $name = ''
     $w = Get-Http "$ViteLocal/m1web.json" 2000
     if ($w.ok -and $null -ne $w.data -and $null -ne (Get-Prop $w.data 'm1web')) {
         $target = [string](Get-Prop $w.data 'target')
+        $name = [string](Get-Prop $w.data 'name')
         if ((Get-Prop $w.data 'relay') -eq $true) { $mode = 'relay' } else { $mode = 'local' }
     } elseif ((Get-Http "$BackendLocal/health" 1500).ok) {
         $mode = 'local'
@@ -562,7 +570,106 @@ function Resolve-WebMode {
     }
     $script:WebMode = $mode
     $script:WebTarget = $target
+    $script:WebName = $name
     return $mode
+}
+
+function Test-HealthOk {
+    # 审查 2026-11-26：/health 真是 M1 后端回的（{"status":"ok",…}）才算通。中继目标写错指到别的网站、
+    # 会场 Wi-Fi 的登录页（captive portal）都可能回 HTTP 200，只看状态码会把不通当成通
+    param($H)
+    return ([bool]$H.ok -and $null -ne $H.data -and [string](Get-Prop $H.data 'status') -eq 'ok')
+}
+
+function Get-ServerAuthority {
+    # 服务器地址（BackendConfig.ServerUrl）的 host[:port]，小写；与 vite-m1web.js 的 target（URL.host）同格式
+    try { return ([Uri](Get-ServerUrl)).Authority.ToLower() } catch { return '' }
+}
+
+function Get-ServerWebName {
+    # 服务器网页（BackendConfig.ServerUrl）/m1web.json 的 name（服务器主机名）；读不到（没外网、家里路由器不支持 NAT 回环）返回空串。
+    # 每个进程只问一次
+    if ($null -ne $script:ServerName) { return $script:ServerName }
+    $script:ServerName = ''
+    $w = Get-Http ((Get-ServerUrl).TrimEnd('/') + '/m1web.json') 4000
+    if ($w.ok -and $null -ne $w.data -and $null -ne (Get-Prop $w.data 'm1web')) { $script:ServerName = [string](Get-Prop $w.data 'name') }
+    return $script:ServerName
+}
+
+function Get-UpstreamMismatch {
+    # 审查 2026-11-26：本机网页 9500 背后的后端，是不是服务器（BackendConfig.ServerUrl）上的那个后端。
+    # 头显只经 USB 连本机网页，本机网页必须中继到服务器，或者本机就是服务器；否则采集数据写到别的后端。
+    # 返回 '' = 同一个或判断不了；否则返回原因
+    $mode = Resolve-WebMode
+    $def = Get-ServerAuthority
+    if ($mode -eq 'relay') {
+        if ($script:WebTarget -and $def -and ($script:WebTarget.ToLower() -ne $def)) {
+            return ('本机网页中继到 {0}，而服务器地址（BackendConfig.ServerUrl）是 {1}' -f $script:WebTarget, $def)
+        }
+        return ''
+    }
+    if ($mode -eq 'local' -and $script:WebName) {
+        $sn = Get-ServerWebName
+        if ($sn -and ($sn -ne $script:WebName)) {
+            return ('本机后端在 {0} 上，而服务器地址（BackendConfig.ServerUrl）{1} 是 {2}' -f $script:WebName, $def, $sn)
+        }
+    }
+    return ''
+}
+
+function Get-RunState {
+    # 后端 /api/stimlib/playback（经本机网页，只读接口不需要登录）；读不到返回 $null
+    $pb = Get-Http "$ViteLocal/api/stimlib/playback" 3000
+    if ($pb.ok -and $null -ne $pb.data) { return $pb.data }
+    return $null
+}
+
+function Test-RunActive {
+    # 后端正在跑实验（mode=sequence）。读不到后端时返回 $false（判断不了，不拦）
+    param($Pb)
+    return ($null -ne $Pb -and [string](Get-Prop $Pb 'mode') -eq 'sequence')
+}
+
+function Format-RunText {
+    # 审查 2026-11-26：带上受试者，提示里说清是哪一场挡着（中继模式下可能是别的电脑上在跑的那场）
+    param($Pb)
+    $run = Get-Prop $Pb 'run'
+    return ('受试者 {0} 会话 {1} phase={2} 试次 {3}/{4}' -f (Get-Prop $run 'subject_id'), (Get-Prop $run 'session_id'), (Get-Prop $Pb 'phase'), (Get-Prop $run 'index'), (Get-Prop $run 'total'))
+}
+
+function Test-AdbServerRunning {
+    # 本机 adb 服务进程在不在（不拉起它；单独成函数便于测试替换）
+    return [bool](Get-Process -Name adb -ErrorAction SilentlyContinue)
+}
+
+function Get-BuildRunBlock {
+    # 审查 2026-11-26：build 的「实验运行中」检查。打包结束时 Unity 会重启 adb 服务，断掉的只是本机 adb 上的 USB 隧道；
+    # 后端（中继模式下是服务器）在跑的那场如果用的是别的电脑 / 别的连接方式的头显，打包不影响它，不必拦。
+    # 所以只在本机 adb 连着设备时拒绝（这场的头显就是本机连着的那台时必然如此；连着的是别的设备也拒绝，宁可多拦）。
+    # 判断不了（adb 服务在跑但找不到 adb.exe / adb devices 失败）时按「会影响」处理。
+    # 返回 @{ block = 是否拒绝; msg = 说明（不拒绝但实验在跑时也有一句提示；没在跑实验时为空）}
+    param($Pb)
+    if (-not (Test-RunActive $Pb)) { return @{ block = $false; msg = '' } }
+    $run = '后端正在运行实验（' + (Format-RunText $Pb) + '）'
+    if (-not (Test-AdbServerRunning)) {
+        return @{ block = $false; msg = ($run + '，但本机 adb 服务没在运行（本机没有 USB 隧道），打包不影响这场实验：继续') }
+    }
+    if (-not $script:Adb) {
+        return @{ block = $true; msg = ($run + '，本机 adb 服务在运行但找不到 adb.exe，判断不了它是否连着这场实验的头显') }
+    }
+    $r = Invoke-Adb -AdbArgs @('devices') -NoSerial -TimeoutMs 15000
+    if ($r.TimedOut -or [int]$r.Code -ne 0) {
+        return @{ block = $true; msg = ($run + '，本机 adb devices 失败（' + [string]$r.Text + '），判断不了它是否连着这场实验的头显') }
+    }
+    $devs = @()
+    foreach ($line in ([string]$r.Out -split "`r?`n")) {
+        $m = [regex]::Match($line, '^(\S+)\s+(device|unauthorized|offline|authorizing|connecting|recovery|sideload|bootloader|no permissions)\b')
+        if ($m.Success) { $devs += ('{0}({1})' -f $m.Groups[1].Value, $m.Groups[2].Value) }
+    }
+    if ($devs.Count -gt 0) {
+        return @{ block = $true; msg = ($run + '，本机 adb 连着设备 ' + ($devs -join ', ') + '：打包结束时 Unity 会重启 adb 服务，USB 隧道中断') }
+    }
+    return @{ block = $false; msg = ($run + '，但本机 adb 没连任何设备（这场的头显不经本机 USB），打包不影响它：继续') }
 }
 
 function Get-ApiBase {
@@ -605,9 +712,13 @@ function Invoke-Http {
             $req.ReadWriteTimeout = $TimeoutMs
             $req.Proxy = $null
             $req.CookieContainer = $script:Cookies
-            if ($Url.StartsWith($BackendLocal)) {
+            if ($Url.StartsWith($BackendLocal + '/')) {
                 $tok = Get-LocalToken
-                if ($tok) { $req.Headers.Add('X-Local-Token', $tok) }
+                if ($tok) {
+                    $req.Headers.Add('X-Local-Token', $tok)
+                    # 审查 2026-11-26：HttpWebRequest 跟随重定向时会把自定义请求头一起带过去；令牌只发给本机后端，不跟重定向
+                    $req.AllowAutoRedirect = $false
+                }
             }
             if ($null -ne $bytes) {
                 $req.ContentType = 'application/json'
@@ -959,7 +1070,7 @@ function Invoke-Doctor {
         if ($ap) { Add-Check 'info' 'App 进程' ('运行中 pid {0}' -f $ap) } else { Add-Check 'info' 'App 进程' '未运行' }
     }
 
-    # Wi-Fi
+    # Wi-Fi：2026-11-26 起不再是数据通路（App 只走 USB），只作信息
     $wifi = [string]$sec['wifi']
     $headsetIp = ''
     $ipm = [regex]::Match([string]$sec['ip'], 'inet\s+(\d+\.\d+\.\d+\.\d+)')
@@ -971,9 +1082,9 @@ function Invoke-Doctor {
         $t = '已连接 {0}  IP {1}' -f $ssid.Groups[1].Value, $headsetIp
         if ($rssi.Success) { $t += ('  信号 {0} dBm' -f $rssi.Groups[1].Value) }
         if ($freq.Success) { $t += ('  {0} MHz' -f $freq.Groups[1].Value) }
-        Add-Check 'ok' 'Wi-Fi' $t
+        Add-Check 'info' 'Wi-Fi' ($t + '（只作参考：数据只走 USB）')
     } else {
-        Add-Check 'warn' 'Wi-Fi' '未连接：只能走 USB 隧道，隧道断了 App 无法切到备用地址'
+        Add-Check 'info' 'Wi-Fi' '未连接（不影响：数据只走 USB）'
     }
 
     # 隧道
@@ -986,14 +1097,30 @@ function Invoke-Doctor {
     $mode = Resolve-WebMode -Force
     if ($mode -eq 'unknown') { Add-Check 'info' '网页模式' (Get-WebModeText) } else { Add-Check 'ok' '网页模式' (Get-WebModeText) }
     $h2 = Get-Http "$ViteLocal/health" 5000
-    if ($h2.ok) {
+    if (Test-HealthOk $h2) {
         $via = '本机网页 → 本机后端'
         if ($mode -eq 'relay') { $via = '本机网页 → 服务器网页 {0} → 后端' -f $script:WebTarget }
         Add-Check 'ok' '后端' ('{0}/health 正常（{1}，{2}）' -f $ViteLocal, $via, (Get-Prop $h2.data 'device'))
+    } elseif ($h2.ok) {
+        # 审查 2026-11-26：HTTP 200 但不是后端的 {"status":"ok"}：反代目标不是 M1 服务器（写错地址 / 会场登录页）
+        $b = $h2.body
+        if ($b.Length -gt 80) { $b = $b.Substring(0, 80) + '…' }
+        Add-Check 'error' '后端' ('{0}/health 回了 HTTP {1}，但不是 M1 后端的 {{"status":"ok"}}（{2}）：反代 / 中继目标不是 M1 服务器？' -f $ViteLocal, $h2.status, $b) 'backend'
     } else {
         $hint = '：头显所有路径都经 9500，先运行 start.bat（本机后端）或 start_relay.bat（中继到服务器）'
         if ($mode -eq 'relay') { $hint = '：中继模式下检查本机到服务器网页 {0} 的网络（start_relay.bat 启动时会先测一次）、服务器上的后端' -f $script:WebTarget }
         Add-Check 'error' '后端' ((Get-HttpFailText $h2 "$ViteLocal/health") + $hint) 'backend'
+    }
+    # 审查 2026-11-26：本机网页背后的后端是不是服务器（BackendConfig.ServerUrl）上的那个后端
+    if ($mode -ne 'unknown') {
+        $mm = Get-UpstreamMismatch
+        if ($mm -and $mode -eq 'local') {
+            Add-Check 'error' '后端归属' ($mm + '：这台电脑不是服务器，采集数据会写到本机（SOP §2.4 不允许）。外出采集用 start_relay.bat；确实是开发调试时 up 加 -Force') 'notserver'
+        } elseif ($mm) {
+            Add-Check 'warn' '后端归属' ($mm + '：可能不是服务器上的后端，采集数据会写到别处（中继到服务器的另一个地址时也会这样报）。正式采集请把 start_relay.bat 的目标设为服务器地址')
+        } elseif ($mode -eq 'relay' -and $script:WebTarget) {
+            Add-Check 'ok' '后端归属' ('中继目标 {0} = 服务器地址（BackendConfig.ServerUrl）' -f $script:WebTarget)
+        }
     }
     if ($mode -eq 'relay') {
         Add-Check 'info' '本机后端' ('中继模式，本机没有 9501 后端和本机令牌（正常）：watch 事件只记本地日志，不写进会话；backup 只能在服务器上运行')
@@ -1009,31 +1136,38 @@ function Invoke-Doctor {
         }
     }
 
-    # 头显侧到后端的三条路径
-    $targets = @()
-    if ($rev) { $targets += @{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort } }
-    $lanIp = Get-PcLanIpFor $headsetIp
-    if ($lanIp) { $targets += @{ Label = 'lan'; Addr = $lanIp; Port = $TunnelPort } }
-    $du = $null
-    try { $du = [Uri](Get-DefaultBackendUrl) } catch { $du = $null }
-    if ($du) { $targets += @{ Label = 'public'; Addr = $du.Host; Port = $du.Port } }
-    $probe = Test-DeviceHttp -Targets $targets -WaitSec 2
-    $anyOk = $false
-    foreach ($t in $targets) {
-        $resp = [string]$probe[$t.Label]
-        $name = '{0} http://{1}:{2}' -f $t.Label, $t.Addr, $t.Port
-        if ($resp -match '\s200\s') { $anyOk = $true; Add-Check 'ok' '头显→后端' ('{0} 通' -f $name) }
+    # USB 头显画面（2026-11-26）：App 把 JPEG 帧 POST 到本机网页 /m1view/frame，Vite 插件在本机 /m1view/stream 显示，
+    # 中继模式下再转发到服务器网页。/m1view/status 由 Vite 自己回答（不反代）；没有它（404 / 不是 JSON）= 网页是旧版
+    $mv = Get-Http "$ViteLocal/m1view/status" 3000
+    if ($mv.ok -and $null -ne (Get-Prop $mv.data 'has_frame')) {
+        $t = '{0}/m1view/status 正常' -f $ViteLocal
+        foreach ($k in @('has_frame', 'age_ms', 'viewers', 'want', 'relay')) {
+            $v = Get-Prop $mv.data $k
+            if ($null -ne $v -and "$v" -ne '') { $t += ('  {0}={1}' -f $k, (Format-Val $v)) }
+        }
+        Add-Check 'ok' '头显画面' $t
+    } elseif ($mv.status -eq 0) {
+        Add-Check 'info' '头显画面' ('{0}/m1view/status 未测：本机网页不通（见上）' -f $ViteLocal)
+    } else {
+        $why = 'HTTP {0}' -f $mv.status
+        if ($mv.ok) { $why += '，不是 m1view 的 JSON' }
+        Add-Check 'warn' '头显画面' ('{0}/m1view/status 没有（{1}）：本机网页早于 USB 头显画面中继，看不到头显画面。拉取新代码后重启 start.bat / start_relay.bat' -f $ViteLocal, $why)
+    }
+
+    # 头显侧到后端：2026-11-26 起只有 USB 一条路（Wi-Fi / 局域网 / 公网直连已删除），必须通
+    if ($rev) {
+        $probe = Test-DeviceHttp -Targets @(@{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort }) -WaitSec 2
+        $resp = [string]$probe['usb']
+        $name = 'usb http://127.0.0.1:{0}' -f $TunnelPort
+        if ($resp -match '\s200\s') { Add-Check 'ok' '头显→后端' ('{0} 通' -f $name) }
         else {
             $why = $resp
             if (-not $why) { $why = '无响应' }
-            $more = ''
-            # 局域网直连本机网页不通：多半是 Windows 防火墙（node.exe 入站 9500，会场 Wi-Fi 常被归为「公用网络」）或会场 Wi-Fi 禁止终端间通信
-            if ($t.Label -eq 'lan' -and $h2.ok) { $more = '：本机网页正常，检查 Windows 防火墙是否允许 node.exe 入站 TCP 9500（公用网络也要允许），或 Wi-Fi 是否禁止终端间通信（AP 隔离）——不通就用 USB' }
-            Add-Check 'warn' '头显→后端' ('{0} 不通（{1}）{2}' -f $name, $why, $more)
+            Add-Check 'error' '头显→后端' ('{0} 不通（{1}）：头显没有别的路到后端，先修好本机网页 / 隧道' -f $name, $why) 'reach'
         }
+    } else {
+        Add-Check 'error' '头显→后端' 'USB 隧道还没建，头显没有路到后端（Wi-Fi 已不是数据通路）→ quest.ps1 tunnel，或直接 up（它会自动建）' 'reach'
     }
-    if (-not $rev) { Add-Check 'info' '头显→后端' 'usb 路径未测：隧道还没建' }
-    if (-not $anyOk -and $targets.Count -gt 0) { Add-Check 'error' '头显→后端' '头显到后端没有一条路径是通的' 'reach' }
 
     # 头显 App 的回报（经本机网页 → 后端；只读接口不需要登录）
     $hs = Get-Http "$ViteLocal/api/stimlib/playback/headset" 5000
@@ -1168,6 +1302,68 @@ function Invoke-Build {
         Show-Msg ('Unity 已经打开了本工程（{0}），batchmode 无法再打开同一工程。先关掉编辑器，或在编辑器里用菜单 M1/Build Android APK。' -f $holder) 'error'
         return 1
     }
+    # 审查 2026-11-26：打包前确认 APK 里的后端地址。2026-11-26 起 App 只走 USB、从不 failover：
+    #   BackendConfig.DefaultBaseUrl 必须是 http://127.0.0.1:9500（adb reverse 到本机网页）；
+    #   BackendConfig.ServerUrl 是本机网页必须中继到的服务器，必须和后端 config.PUBLIC_BASE_URL（及本机环境变量 PUBLIC_BASE_URL）一致，
+    #   且不能是本机 / 局域网地址
+    $badAddr = @()
+    $defUrl = Get-BackendConfigConst 'DefaultBaseUrl'
+    if (-not $defUrl) { $badAddr += 'BackendConfig.cs 里读不到 DefaultBaseUrl' }
+    elseif ($defUrl.TrimEnd('/') -ne $AppUsbUrl) {
+        $badAddr += ('BackendConfig.DefaultBaseUrl={0}，必须是 {1}（2026-11-26 起 App 只经 USB 隧道连本机网页）' -f $defUrl, $AppUsbUrl)
+    }
+    $srvUrl = Get-BackendConfigConst 'ServerUrl'
+    if (-not $srvUrl) {
+        $badAddr += 'BackendConfig.cs 里读不到 ServerUrl（旧版 BackendConfig？应有 public const string ServerUrl = "http://nas.makurochan.com:9500";）'
+    } else {
+        $su = $null
+        try { $su = [Uri]$srvUrl } catch { $su = $null }
+        if ($null -eq $su) { $badAddr += ('BackendConfig.ServerUrl 不是合法地址：{0}' -f $srvUrl) }
+        elseif ($su.IsLoopback -or $su.Host -match '^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|169\.254\.|localhost$)') {
+            $badAddr += ('BackendConfig.ServerUrl 是本机 / 局域网地址 {0}：外出采集时笔记本的中继到不了它' -f $srvUrl)
+        }
+        $pubs = @()
+        try {
+            $cm = [regex]::Match([IO.File]::ReadAllText([IO.Path]::Combine($RepoRoot, 'CoreCode', 'backend', 'src', 'config.py')), 'PUBLIC_BASE_URL\s*=\s*os\.getenv\(\s*"PUBLIC_BASE_URL"\s*,\s*"([^"]+)"')
+            if ($cm.Success) { $pubs += $cm.Groups[1].Value }
+        } catch { }
+        if ($env:PUBLIC_BASE_URL) { $pubs += $env:PUBLIC_BASE_URL }
+        foreach ($pu in $pubs) {
+            if ($pu.TrimEnd('/') -ne $srvUrl.TrimEnd('/')) { $badAddr += ('BackendConfig.ServerUrl={0} 与后端 PUBLIC_BASE_URL={1} 不一致' -f $srvUrl, $pu) }
+        }
+    }
+    # 场景 / 预制体里序列化的后端地址字段：新 App 在真机上一律忽略（BackendConfig.Resolve），旧代码会直接用它，这里提示一下
+    $sceneUrls = @()
+    try {
+        $assets = [IO.Path]::Combine($ProjectDir, 'Assets')
+        foreach ($f in @(Get-ChildItem -Path $assets -Recurse -File -Include '*.unity', '*.prefab' -ErrorAction SilentlyContinue)) {
+            foreach ($mt in @(Select-String -LiteralPath $f.FullName -Pattern '^\s*(backendUrl|backendBaseUrl|backendBase)\s*:\s*(\S+)' -ErrorAction SilentlyContinue)) {
+                $sceneUrls += ('{0}:{1} {2}' -f $f.Name, $mt.LineNumber, $mt.Line.Trim())
+            }
+        }
+    } catch { }
+    foreach ($s in $sceneUrls) { Show-Msg ('  注意：场景里填了后端地址（真机上会被忽略，改用 BackendConfig）：{0}' -f $s) 'warn' }
+    if ($badAddr.Count -gt 0) {
+        foreach ($b in $badAddr) { Show-Msg ('  ' + $b) 'error' }
+        if (-not $Force) {
+            Show-Msg '后端地址不对，拒绝打包（打出来的 APK 不走 USB，或认错服务器、数据送到别处）。改 Assets\Scripts\BackendConfig.cs 或 config.py，确有需要加 -Force。' 'error'
+            return 1
+        }
+        Show-Msg '-Force：照样打包。' 'warn'
+    }
+    # 审查 2026-11-26：Unity batchmode 结束时会重启 adb 服务，所有 adb reverse 消失（README「注意」）。
+    # 实验运行中只在本机 adb 连着设备（会断掉本机的 USB 隧道）时拒绝，见 Get-BuildRunBlock
+    $pbB = Get-RunState
+    $bb = Get-BuildRunBlock $pbB
+    if ($bb.block) {
+        if (-not $Force) {
+            Show-Msg ($bb.msg + '。实验结束后再 build；确有需要加 -Force（USB 隧道会中断，watch 会重建）。') 'error'
+            return 1
+        }
+        Show-Msg ($bb.msg + '。-Force：照样打包（USB 隧道会中断，watch 会重建）。') 'warn'
+    } elseif ($bb.msg) {
+        Show-Msg $bb.msg 'warn'
+    }
     if (-not (Test-Path $BuildDir)) { [void](New-Item -ItemType Directory -Force -Path $BuildDir) }
     $log = Join-Path $BuildDir 'build.log'
     $t0 = Get-Date
@@ -1284,6 +1480,12 @@ function Invoke-Install {
         return 1
     }
     $path = (Resolve-Path $path).Path
+    # 审查 2026-11-26：adb install -r（以及 -Reinstall 的卸载）会杀掉正在跑的 App：实验运行中不装
+    $pbI = Get-RunState
+    if ((Test-RunActive $pbI) -and -not $Force) {
+        Show-Msg ('后端正在运行实验（{0}）：安装会杀掉头显上的 App、中断当前试次。实验结束后再装，确有需要加 -Force。' -f (Format-RunText $pbI)) 'error'
+        return 1
+    }
     $info = Get-ApkInfo $path
     if ($info) {
         Show-Msg ('APK：{0}  包名 {1}  versionName {2}  versionCode {3}' -f $path, $info.Package, $info.VersionName, $info.VersionCode)
@@ -1358,6 +1560,11 @@ function Invoke-Tunnel {
         Show-Msg ((Get-HttpFailText $v "本机 $ViteLocal/health") + '：隧道另一头的网页 / 后端不通，先运行 start.bat（本机后端）或 start_relay.bat（中继到服务器）。') 'error'
         return 1
     }
+    if (-not (Test-HealthOk $v)) {
+        # 审查 2026-11-26：HTTP 200 却不是后端的 {"status":"ok"}：中继目标指到了别的网站
+        Show-Msg ('本机 {0}/health 回了 HTTP {1}，但不是 M1 后端的 {{"status":"ok"}}：start_relay.bat 的目标不是 M1 服务器？' -f $ViteLocal, $v.status) 'error'
+        return 1
+    }
     $res = Test-DeviceHttp -Targets @(@{ Label = 'usb'; Addr = '127.0.0.1'; Port = $TunnelPort }) -WaitSec 2
     $resp = [string]$res['usb']
     if ($resp -match '\s200\s') {
@@ -1376,6 +1583,19 @@ function Invoke-Launch {
         Show-Msg ('{0} 未安装，先 install。' -f $Pkg) 'error'
         return 1
     }
+    # 审查 2026-11-26：实验运行中 App 还活着时，am start -S 会把它杀掉、中断当前试次（README 只是叮嘱「不要重跑 up」）。
+    # watch -AutoRelaunch 只在 App 已经不在时才调这里，不受影响；确实要重启加 -Force
+    if (-not $Force) {
+        $pbL = Get-RunState
+        if (Test-RunActive $pbL) {
+            $livePid = Get-AppPid
+            if ($livePid) {
+                Show-Msg ('后端正在运行实验（{0}），头显 App 还在运行（pid {1}）：am start -S 会杀掉它、中断当前试次，已取消。' -f (Format-RunText $pbL), $livePid) 'error'
+                Show-Msg '  watch 窗口被关掉时改运行 watch -AutoRelaunch（或直接 up，它会跳过重启）；确实要重启 App 加 -Force。' 'warn'
+                return 1
+            }
+        }
+    }
     $backend = ''
     switch ($Mode) {
         'usb' {
@@ -1386,24 +1606,20 @@ function Invoke-Launch {
             $backend = "http://127.0.0.1:$TunnelPort"
         }
         'wifi' {
-            $lan = Get-PcLanIpFor (Get-HeadsetWlanIp)
-            if ($lan) {
-                $backend = 'http://{0}:{1}' -f $lan, $TunnelPort
-                Show-Msg ('Wi-Fi 局域网直连 {0}（连不上时 App 会自动切到默认地址）。' -f $backend)
-            } else {
-                $backend = 'default'
-                Show-Msg ('没找到与头显同网段的本机地址，清除覆盖、用默认地址 {0}。' -f (Get-DefaultBackendUrl))
-            }
+            # 入口已拦下 -Wifi；这里只防直接调用
+            Show-Msg $WifiRemovedText 'error'
+            return 2
         }
         'url' {
-            if ($TargetUrl -ne 'default' -and $TargetUrl -notmatch '^https?://[^\s'']+$') {
-                Show-Msg ('-Url 要以 http:// 或 https:// 开头（或写 default 清除覆盖）：{0}' -f $TargetUrl) 'error'
+            # 2026-11-26 起新版 App 在真机上拒绝非回环的覆盖地址（照旧用 127.0.0.1:9500），传了也没用
+            if ($TargetUrl -ne 'default' -and -not (Test-LoopbackUrl $TargetUrl)) {
+                Show-Msg ('-Url 只接受本机回环地址（http://127.x / localhost / [::1]）或 default（清除覆盖）：{0}。2026-11-26 起 App 只走 USB，在真机上忽略其他地址；正常用 -Usb 或 up。' -f $TargetUrl) 'error'
                 return 1
             }
             $backend = $TargetUrl
         }
         default {
-            Show-Msg '未指定 -Usb / -Wifi / -Url：沿用头显上次保存的后端地址。' 'dim'
+            Show-Msg '未指定 -Usb / -Url：沿用头显上次保存的后端地址（新版 App 在真机上只认 127.0.0.1:9500）。' 'dim'
         }
     }
     Invoke-Wake
@@ -1417,9 +1633,16 @@ function Invoke-Launch {
     $devTs = (Invoke-Shell -Cmd "date '+%m-%d %H:%M:%S.000'" -TimeoutMs 8000).Out.Trim()
     $cmd = "am start -S -n $Pkg/$Activity"
     if ($backend) { $cmd += " --es backend_url '$backend'" }
-    # 规格 v3 P3：不再默认禁止 failover——USB / 局域网（本机网页）和服务器默认地址最终都到同一个后端，隧道断了切到服务器无害。
-    # 只有 -NoFailover 时才传 failover off（规格 v3 K7：只用覆盖地址，不切到默认地址；旧版 App 不认这个 extra，照旧会切）
-    if ($NoFailover) { $cmd += ' --es failover off' }
+    # 2026-11-26 起只走 USB：新版 App 从不 failover（忽略 failover extra）；旧版 APK 连不上时会切到 Wi-Fi 上的服务器地址，
+    # 那条路已经不用了，所以一律传 failover off（-NoFailover 只为兼容保留，加不加都一样）
+    # 审查 2026-11-26：本机网页背后不是服务器（BackendConfig.ServerUrl）上的后端时提醒：数据会写到别处
+    if ($Mode -eq 'usb') {
+        $mm = Get-UpstreamMismatch
+        if ($mm) { Show-Msg ('{0}：这次采集的数据会写到本机网页背后的那个后端，可能不是服务器（见 doctor 的「后端归属」）。' -f $mm) 'warn' }
+    }
+    $cmd += ' --es failover off'
+    # 显式 launch = 要 App 运行：撤销 stop 留下的「不要自动重启」标记
+    Clear-AppStopMark
     Show-Msg ('adb shell {0}' -f $cmd) 'dim'
     $r = Invoke-Shell -Cmd $cmd -TimeoutMs 30000
     foreach ($l in ($r.Text -split "`r?`n")) { if ($l.Trim()) { Show-Msg ('  ' + $l.Trim()) 'dim' } }
@@ -1476,23 +1699,21 @@ function Invoke-Launch {
             }
             if ($isNew) {
                 $t = '后端已收到新实例的回报'
-                foreach ($k in @('instance_id', 'app_version', 'transport', 'backend_url')) {
+                foreach ($k in @('instance_id', 'app_version', 'transport', 'conn_mode', 'backend_url')) {
                     $v = Get-Prop $h.data $k
                     if ($null -ne $v -and "$v" -ne '') { $t += ('  {0}={1}' -f $k, $v) }
                 }
                 Show-Msg $t 'ok'
                 if (-not $inst) { Show-Msg '  回报里没有 instance_id：头显装的是旧版 App（约定 1.5），只能按回报时间判断。' 'warn' }
-                # backend_url intent 是否生效（约定 1.2）：App 连不上指定地址时会自己切到默认地址，这里要指出来
+                # 2026-11-26 起新版 App 的 transport / conn_mode 恒为 usb（不管怎么启动）；不是 usb = 旧版 APK（还会走 Wi-Fi），
+                # 或旧版 App 被 intent / backend_url.txt 覆盖了地址
                 $tr = [string](Get-Prop $h.data 'transport')
+                $cmo = [string](Get-Prop $h.data 'conn_mode')
                 $bu = [string](Get-Prop $h.data 'backend_url')
-                if ($Mode -eq 'usb' -and $tr -and $tr -ne 'usb') {
-                    if ($NoFailover) {
-                        Show-Msg ('  要求走 USB 隧道（failover off），但 App 回报 transport={0}：backend_url 没生效、隧道对 App 不通，或 App 是不认 failover 的旧版，已切到 {1}。' -f $tr, $bu) 'warn'
-                    } else {
-                        Show-Msg ('  要求走 USB 隧道，但 App 回报 transport={0}、backend_url={1}：隧道 / 本机网页对 App 不通，App 已切到服务器默认地址。数据照样到同一个后端，只是不经本机；修好隧道后重新 launch -Usb，或加 -NoFailover 禁止切换。' -f $tr, $bu) 'warn'
-                    }
+                if (($tr -and $tr -ne 'usb') -or ($cmo -and $cmo -ne 'usb')) {
+                    Show-Msg ('  App 回报 transport={0}、conn_mode={1}、backend_url={2}，不是 usb：2026-11-26 起只允许 USB。头显装的多半是旧版 APK（还会走 Wi-Fi / 切到服务器地址），install 新版后重新 up。' -f $tr, $cmo, $bu) 'warn'
                 } elseif ($backend -and $backend -ne 'default' -and $bu -and ($bu.TrimEnd('/') -ne $backend.TrimEnd('/'))) {
-                    Show-Msg ('  传入的 backend_url={0}，但 App 当前用的是 {1}（指定地址连不上时 App 会切到默认地址）。' -f $backend, $bu) 'warn'
+                    Show-Msg ('  传入的 backend_url={0}，但 App 当前用的是 {1}（新版 App 在真机上只用 {2}）。' -f $backend, $bu, $AppUsbUrl) 'warn'
                 }
                 return 0
             }
@@ -1507,12 +1728,70 @@ function Invoke-Launch {
     return 0
 }
 
+function Save-AppStopMark {
+    # 审查 2026-11-26：记下「App 是操作员用 stop 停的」，watch -AutoRelaunch 据此不重启（UTF-8 无 BOM）
+    try {
+        if (-not (Test-Path $DefaultLogDir)) { [void](New-Item -ItemType Directory -Force -Path $DefaultLogDir) }
+        $json = ([ordered]@{ serial = [string]$script:Serial; ts_ms = (Get-NowMs) }) | ConvertTo-Json -Compress
+        [IO.File]::WriteAllText($AppStopFile, $json, (New-Object Text.UTF8Encoding $false))
+        return $true
+    } catch {
+        Show-Msg ('写不进 {0}：{1}（正在运行的 watch -AutoRelaunch 可能会把 App 重新拉起来）' -f $AppStopFile, $_.Exception.Message) 'warn'
+        return $false
+    }
+}
+
+function Get-AppStopMarkMs {
+    # stop 标记的时刻（本机毫秒）；没有 / 读不出 / 是别的设备的返回 0
+    try {
+        if (-not (Test-Path -LiteralPath $AppStopFile)) { return [int64]0 }
+        $o = [IO.File]::ReadAllText($AppStopFile) | ConvertFrom-Json
+        $sn = [string](Get-Prop $o 'serial')
+        if ($sn -and $script:Serial -and $sn -ne $script:Serial) { return [int64]0 }
+        return [int64](Get-Prop $o 'ts_ms')
+    } catch { return [int64]0 }
+}
+
+function Clear-AppStopMark {
+    try { if (Test-Path -LiteralPath $AppStopFile) { Remove-Item -LiteralPath $AppStopFile -Force -ErrorAction Stop } } catch { }
+}
+
+function Get-RunStartLocalMs {
+    # 审查 2026-11-26：本场 run.started_ms（后端时钟）换算到本机时钟 = started_ms − (server_ms − 本机收到回复的时刻)。
+    # 中继模式下后端在服务器上，两台机器的钟可能差几分钟，不换算直接比会误判；没有 server_ms（旧后端）或没在跑时返回 0（不参与）
+    param($Pb, [int64]$LocalNowMs)
+    $run = Get-Prop $Pb 'run'
+    $st = [int64]0
+    $srv = [int64]0
+    try { $st = [int64](Get-Prop $run 'started_ms') } catch { $st = [int64]0 }
+    try { $srv = [int64](Get-Prop $Pb 'server_ms') } catch { $srv = [int64]0 }
+    if ($st -le 0 -or $srv -le 0 -or $LocalNowMs -le 0) { return [int64]0 }
+    return [int64]($st - ($srv - $LocalNowMs))
+}
+
+function Test-AppStopMarkActive {
+    # 审查 2026-11-26：stop 标记还挡不挡自动重启。只有比下面三个时刻都新（>=）的标记才算数：
+    #   本次 watch 开始的时刻（重新开 watch -AutoRelaunch = 操作员又要自动重启了；以前旧标记一直挡着，重开 watch 也不重启）、
+    #   最后一次看到 App 活着的时刻（之后被重新拉起过 = 标记已过时）、
+    #   本场实验开始的时刻（run.started_ms 换算到本机时钟，见 Get-RunStartLocalMs；标记是上一场留下的就不算）
+    param([int64]$StopMs, [int64]$WatchStartMs, [int64]$LastAliveMs, [int64]$RunStartMs)
+    if ($StopMs -le 0) { return $false }
+    $floor = [Math]::Max([Math]::Max([int64]$WatchStartMs, [int64]$LastAliveMs), [int64]$RunStartMs)
+    return ($StopMs -ge $floor)
+}
+
 function Invoke-Stop {
     Show-Msg '== stop：force-stop ==' 'title'
+    $pbS = Get-RunState
+    if (Test-RunActive $pbS) {
+        Show-Msg ('注意：后端仍在运行实验（{0}）。App 停掉后后端会以 headset_offline 自动暂停；要结束这一场请在网页上点「停止」。' -f (Format-RunText $pbS)) 'warn'
+    }
     [void](Invoke-Shell -Cmd "am force-stop $Pkg" -TimeoutMs 15000)
     for ($i = 0; $i -lt 10; $i++) {
         if (-not (Get-AppPid)) {
             Show-Msg ('{0} 已停止。' -f $Pkg) 'ok'
+            # 进程确认已退出后再写标记：之后 watch 看到的「App 不在」都晚于最后一次看到它活着，-AutoRelaunch 不会把它拉起来
+            if (Save-AppStopMark) { Show-Msg ('已记下 {0}：正在运行的 watch -AutoRelaunch 不会自动重启它（之后重开的 watch 不受它影响），下次 launch / up 时撤销' -f $AppStopFile) 'dim' }
             return 0
         }
         Start-Sleep -Milliseconds 500
@@ -1571,11 +1850,24 @@ function Invoke-Prox {
         Show-Msg '用法：quest.ps1 prox off|on' 'error'
         return 2
     }
+    if ($a -eq 'off' -and -not $Force) {
+        # 审查 2026-11-26：实验中途停用距离传感器 = 受试者摘下头显也不会触发 user_absent 自动暂停
+        $pbP = Get-RunState
+        if (Test-RunActive $pbP) {
+            Show-Msg ('后端正在运行实验（{0}）：prox off 会让摘下头显不再自动暂停，已取消（确有需要加 -Force）。' -f (Format-RunText $pbP)) 'error'
+            return 1
+        }
+    }
     $r = Invoke-Shell -Cmd "am broadcast -a $action" -TimeoutMs 15000
     if ($r.Text -match 'Broadcast completed') {
         Show-Msg $desc 'ok'
         # 只在广播成功后记状态：开始前检查的 prox 项（警告）和 doctor / status / watch 的提示读它
         if (Save-ProxState $a) { Show-Msg ('状态已记到 {0}' -f $ProxStateFile) 'dim' }
+        elseif ($a -eq 'off') {
+            # 审查 2026-11-26：传感器已停用却没记下来 = doctor / up / watch / 后端检查都不会再提醒，不能当成功
+            Show-Msg '距离传感器已停用，但状态没记下来：之后 doctor / up / watch 都不会提醒。采集前务必 prox on。' 'error'
+            return 1
+        }
         return 0
     }
     Show-Msg ('广播失败：{0}' -f $r.Text) 'error'
@@ -1672,7 +1964,7 @@ function Format-HeadsetLine {
     $st = Get-Prop $D 'state'; if ($st) { $parts += ('state=' + $st) }
     $sid = Get-Prop $D 'stimulus_id'; if ($sid) { $parts += ('stim=' + $sid) }
     $ph = Get-Prop $D 'phase_seen'; if ($ph) { $parts += ('phase=' + $ph) }
-    $hz = Get-Prop $D 'fea_hz'; if ($null -ne $hz) { $parts += ('FEA {0}Hz' -f $hz) }
+    $hz = Get-Prop $D 'fea_hz'; if ($null -ne $hz) { $parts += ('blendshape {0}Hz' -f $hz) }
     $fo = Get-Prop $D 'fea_ok'; if ($null -ne $fo) { $parts += ('fea_ok=' + (Format-Val $fo)) }
     $bl = Get-Prop $D 'backlog'; if ($null -ne $bl) { $parts += ('积压' + $bl) }
     $dr = Get-Prop $D 'dropped'; if ($null -ne $dr) { $parts += ('丢' + $dr) }
@@ -1820,12 +2112,26 @@ function Invoke-AutoRelaunch {
     if ($null -ne $S.last -and ($now - $S.last).TotalSeconds -lt $RelaunchGapSec) { return }
     if (-not (Test-AppGone)) { return }
     $pb = Get-Http "$ViteLocal/api/stimlib/playback" 3000
+    $pbAtMs = Get-NowMs
     if (-not ($pb.ok -and $pb.data)) { return }
     $mode = [string](Get-Prop $pb.data 'mode')
     if ($mode -ne 'sequence') {
         if (-not $S.idleNoted) {
             $S.idleNoted = $true
             Write-WatchEvent ('App 进程不在，但后端没有正在运行的实验（mode={0}），不自动重启；需要时手动 launch -Usb' -f $mode)
+        }
+        return
+    }
+    # 审查 2026-11-26：操作员用 quest.ps1 stop 停掉的（标记比本次 watch 开始、最后一次看到 App 活着、本场开始都新）→ 不自动重启。
+    # 早于本次 watch 开始 / 本场开始的旧标记不再挡着（以前 stop 之后重开 watch -AutoRelaunch 也一直不重启）
+    $stopMs = Get-AppStopMarkMs
+    $runStartMs = Get-RunStartLocalMs $pb.data $pbAtMs
+    if (Test-AppStopMarkActive -StopMs $stopMs -WatchStartMs ([int64]$S.watchStartMs) -LastAliveMs ([int64]$S.lastAliveMs) -RunStartMs $runStartMs) {
+        if (-not $S.stopNoted) {
+            $S.stopNoted = $true
+            $at = ''
+            try { $at = [DateTimeOffset]::FromUnixTimeMilliseconds($stopMs).LocalDateTime.ToString('HH:mm:ss') } catch { }
+            Write-WatchEvent ('App 是 {0} 用 quest.ps1 stop 停的：实验仍在运行，但不自动重启；要继续就手动 launch -Usb，要结束就在网页上点「停止」' -f $at) -Note
         }
         return
     }
@@ -1903,7 +2209,20 @@ function Invoke-Watch {
     $appPid = ''
     $lastPid = ''         # 最近一次看到的 App pid（存崩溃日志时写进文件头）
     $missN = 0            # App 进程连续几轮不在：至少 2 轮（约 2–4 秒）才考虑自动重启
-    $relaunch = @{ times = (New-Object System.Collections.ArrayList); last = $null; limitWarned = $false; idleNoted = $false }
+    # lastAliveMs：最近一次看到 App 进程的本机时刻；watchStartMs：本次 watch 开始的本机时刻（都和 stop 标记比，见 Invoke-AutoRelaunch）
+    $relaunch = @{ times = (New-Object System.Collections.ArrayList); last = $null; limitWarned = $false; idleNoted = $false
+        stopNoted = $false; lastAliveMs = [int64]0; watchStartMs = [int64](Get-NowMs) }
+    if ($script:WatchAutoRelaunch) {
+        # 审查 2026-11-26：本次 watch 之前留下的 stop 标记不再挡自动重启，开头说一声
+        $oldStop = Get-AppStopMarkMs
+        if ($oldStop -gt 0 -and $oldStop -lt $relaunch.watchStartMs) {
+            $at = ''
+            try { $at = [DateTimeOffset]::FromUnixTimeMilliseconds($oldStop).LocalDateTime.ToString('MM-dd HH:mm:ss') } catch { }
+            Show-Msg ('发现 {0} 的 stop 标记（{1}），早于本次 watch：不再挡自动重启（实验运行中 App 不在时会重启它）' -f $at, $AppStopFile) 'dim'
+        }
+    }
+    $proxAt = [datetime]::MinValue   # 审查 2026-11-26：prox 记录为 off 时每 10 秒查一次后端是否在跑实验
+    $proxRunWarned = $null
     try {
         while ($true) {
             $loop = Get-Date
@@ -1938,6 +2257,8 @@ function Invoke-Watch {
                     $missN = 0
                     $lastPid = $appPid
                     $relaunch.idleNoted = $false
+                    $relaunch.stopNoted = $false
+                    $relaunch.lastAliveMs = Get-NowMs
                     $seg += ('App:' + $appPid)
                 } else {
                     $missN++
@@ -1999,7 +2320,7 @@ function Invoke-Watch {
                 $apz = Get-Prop $D 'app_paused'
                 if ($null -ne $af -or $null -ne $apz) {
                     $focused = ($af -ne $false) -and ($apz -ne $true)
-                    Update-WatchFlag $flags 'app_focus' $focused (-not $focused) 'App 失去焦点（app_focus=false / app_paused=true）：按了 Meta 键或系统菜单 / 弹窗挡住了 App，FEA 停止；后端会以 app_unfocused 自动暂停，让受试者再按一次 Meta 键回到 App' 'App 回到前台（app_focus=true）'
+                    Update-WatchFlag $flags 'app_focus' $focused (-not $focused) 'App 失去焦点（app_focus=false / app_paused=true）：按了 Meta 键或系统菜单 / 弹窗挡住了 App，blendshape 停止；后端会以 app_unfocused 自动暂停，让受试者再按一次 Meta 键回到 App' 'App 回到前台（app_focus=true）'
                 }
             }
 
@@ -2009,11 +2330,21 @@ function Invoke-Watch {
                 $up = Get-Prop $D 'user_present'
                 if ($null -ne $up) { Update-WatchFlag $flags 'user_present' ([bool]$up) (-not $up) '头显被摘下（user_present=false）' '头显已戴上（user_present=true）' }
                 $fp = Get-Prop $D 'ft_perm'
-                if ($null -ne $fp) { Update-WatchFlag $flags 'ft_perm' ([bool]$fp) (-not $fp) '面部追踪权限 ft_perm=false：采不到 FEA → quest.ps1 grant 后重新 launch' '面部追踪权限已授予（ft_perm=true）' }
+                if ($null -ne $fp) { Update-WatchFlag $flags 'ft_perm' ([bool]$fp) (-not $fp) '面部追踪权限 ft_perm=false：采不到 blendshape → quest.ps1 grant 后重新 launch' '面部追踪权限已授予（ft_perm=true）' }
                 $tr = [string](Get-Prop $D 'transport')
-                if ($tr) {
+                $cmo = [string](Get-Prop $D 'conn_mode')
+                if ($tr -or $cmo) {
+                    # 2026-11-26 起只走 USB：新版 App 的 transport / conn_mode 恒为 usb。不是 usb（第一次看到就不是也算）记警告：
+                    # 头显装的是旧版 APK（还会走 Wi-Fi / 切到服务器地址），或旧版 App 被 intent / backend_url.txt 覆盖了地址
+                    $trv = $tr
+                    if (-not $trv) { $trv = $cmo }
+                    elseif ($cmo -and $cmo -ne $tr) { $trv = 'transport={0} conn_mode={1}' -f $tr, $cmo }
+                    $notUsb = (($tr -and $tr -ne 'usb') -or ($cmo -and $cmo -ne 'usb'))
                     $oldTr = [string]$flags['transport']
-                    Update-WatchFlag $flags 'transport' $tr $false '' ('连接方式 {0} → {1}（backend_url={2}）' -f $oldTr, $tr, (Get-Prop $D 'backend_url')) -Note
+                    $txt = '连接方式 {0}（backend_url={1}）' -f $trv, (Get-Prop $D 'backend_url')
+                    if ($oldTr) { $txt = '连接方式 {0} → {1}（backend_url={2}）' -f $oldTr, $trv, (Get-Prop $D 'backend_url') }
+                    $badTxt = $txt + '：不是 usb（2026-11-26 起只允许 USB）——头显装的是旧版 APK，或 intent / backend_url.txt 覆盖了地址；install 新版后重新 up'
+                    Update-WatchFlag $flags 'transport' $trv $notUsb $badTxt $txt -Note
                 }
                 if ($up -eq $false) {
                     # 没戴时面部数据本来就没有：不判断 ft_src / fea_ok / fea_hz，免得一摘头显刷出一串事件
@@ -2033,8 +2364,8 @@ function Invoke-Watch {
                     if ($appHz -and $null -ne $hz) {
                         if ([double]$hz -lt $MinFeaHz) { $feaLowN++ } else { $feaLowN = 0 }
                         # 连续 3 次（约 6 秒）低于门槛才报：App 刚启动时它的 5 秒统计窗口还没填满
-                        if ($feaLowN -ge 3) { Update-WatchFlag $flags 'fea_hz' 'low' $true ('FEA 采样率 {0} Hz，低于开始前检查门槛 {1} Hz' -f $hz, $MinFeaHz) }
-                        elseif ($feaLowN -eq 0) { Update-WatchFlag $flags 'fea_hz' 'ok' $false '' ('FEA 采样率恢复到 {0} Hz' -f $hz) }
+                        if ($feaLowN -ge 3) { Update-WatchFlag $flags 'fea_hz' 'low' $true ('blendshape 采样率 {0} Hz，低于开始前检查门槛 {1} Hz' -f $hz, $MinFeaHz) }
+                        elseif ($feaLowN -eq 0) { Update-WatchFlag $flags 'fea_hz' 'ok' $false '' ('blendshape 采样率恢复到 {0} Hz' -f $hz) }
                     }
                 }
                 $v = Get-Prop $D 'battery'
@@ -2061,6 +2392,22 @@ function Invoke-Watch {
                 if ($batText) { $hsText += (' ' + $batText) }
             }
             if ($null -ne $batLow) { Update-WatchFlag $flags 'battery_low' $batLow $batLow '电量低于 30% 且没在充电' '电量已回到 30% 以上或开始充电' -Note }
+
+            # 审查 2026-11-26：距离传感器记录为停用（prox off）时开始了实验 → 摘下头显不会触发 user_absent 自动暂停。
+            # 中继模式下后端的开始前检查读的是服务器上的 prox_state.json，看不到笔记本上的 prox off，这里是唯一的提醒
+            if ($beOk -and ((Get-Date) - $proxAt).TotalSeconds -ge 10) {
+                $proxAt = Get-Date
+                if (Get-ProxWarnText) {
+                    $pbx = Get-RunState
+                    if (Test-RunActive $pbx) {
+                        $sidx = [string](Get-Prop (Get-Prop $pbx 'run') 'session_id')
+                        if ($sidx -ne $proxRunWarned) {
+                            $proxRunWarned = $sidx
+                            Write-WatchEvent ('实验在运行，但距离传感器记录为停用（prox off）：摘下头显不会自动暂停。暂停实验 → quest.ps1 prox on（头显要戴着或挡住传感器，否则会休眠）→ 继续') -Note -Level 'error'
+                        }
+                    }
+                }
+            }
 
             $line = '{0} {1} | {2}' -f $loop.ToString('HH:mm:ss'), ($seg -join ' '), $hsText
             if ($online -and $devOk) { Show-Msg $line 'ok' } elseif ($devOk) { Show-Msg $line 'warn' } else { Show-Msg $line 'error' }
@@ -2209,20 +2556,41 @@ function Invoke-Up {
         }
         Show-Msg ('doctor 有错误（{0}），-Force 继续。' -f ($blocking -join ', ')) 'warn'
     }
+    # 审查 2026-11-26：up 是每场采集的入口。距离传感器记录为停用时，摘下头显不会触发 user_absent 自动暂停；
+    # 中继模式下后端的开始前检查看不到笔记本上的 prox 状态，所以这里拦下（桌面调试确实要停用时加 -Force）
+    $pxw = Get-ProxWarnText
+    if ($pxw) {
+        if (-not $Force) {
+            Show-Msg ($pxw + '。已停止：先运行 quest.ps1 prox on（头显要戴着或挡住传感器）；桌面调试确实要停用时加 -Force。') 'error'
+            return 1
+        }
+        Show-Msg '距离传感器记录为停用，-Force 继续（只用于桌面调试）。' 'warn'
+    }
     Write-Host ''
     if ($script:DoctorNeedGrant) {
         $g = Invoke-Grant
         if ($g -ne 0 -and -not $Force) {
-            Show-Msg 'FACE_TRACKING 授权失败，采不到 FEA，已停止（-Force 可跳过）。' 'error'
+            Show-Msg 'FACE_TRACKING 授权失败，采不到 blendshape，已停止（-Force 可跳过）。' 'error'
             return 1
         }
         Write-Host ''
     }
-    $l = Invoke-Launch -Mode 'usb'
-    if ($l -ne 0) { return 1 }
+    # 审查 2026-11-26：实验运行中重跑 up（watch 窗口被误关）时，App 还活着就不要 am start -S 把它杀掉：
+    # 只确认隧道，直接进入 watch -AutoRelaunch
+    $pbU = Get-RunState
+    $livePid = ''
+    if (Test-RunActive $pbU) { $livePid = Get-AppPid }
+    if ($livePid) {
+        # -Force 也不重启（up 的 -Force 只用来跳过 doctor / prox 检查）；确实要重启用 launch -Usb -Force
+        Show-Msg ('后端正在运行实验（{0}），App 在运行（pid {1}）：不重启 App（am start -S 会中断当前试次），只检查隧道后进入 watch。' -f (Format-RunText $pbU), $livePid) 'warn'
+        if ((Invoke-Tunnel) -ne 0) { Show-Msg '隧道检查没通过：watch 每 2 秒会重建隧道，同时看头显回报。' 'warn' }
+    } else {
+        $l = Invoke-Launch -Mode 'usb'
+        if ($l -ne 0) { return 1 }
+    }
     Write-Host ''
     # up 是每场采集的入口：没给 -LogFile 时默认按天写到 QuestProScene\Logs（已被 .gitignore 忽略），
-    # 事后对照 events.csv 解释掉线 / 隧道重建 / FEA 异常的空档
+    # 事后对照 events.csv 解释掉线 / 隧道重建 / blendshape 异常的空档
     if (-not $LogFile) { $script:LogFile = [IO.Path]::Combine($DefaultLogDir, ('watch_{0}.log' -f (Get-Date).ToString('yyyyMMdd'))) }
     # up 默认 watch -AutoRelaunch（规格 v3 N）：实验运行中 App 崩了自动存 logcat 并重启；-NoAutoRelaunch 关掉
     $script:WatchAutoRelaunch = -not $NoAutoRelaunch
@@ -2402,32 +2770,41 @@ Quest Pro 设备脚本（接口约定 2026-11-22 第 5 节）
 
 用法：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> [参数]
 
-  doctor                           全面检查：电脑睡眠 / 合盖 / 待重启 / adb / 授权 / 型号系统 / 电量温度 / App 版本 / 权限 / Wi-Fi / 隧道 / 后端
+  doctor                           全面检查：电脑睡眠 / 合盖 / 待重启 / adb / 授权 / 型号系统 / 电量温度 / App 版本 / 权限 / Wi-Fi（只作信息）/
+                                   隧道 / 后端 / 后端归属 / 头显经 USB 到后端（必须通）/ 本机网页的头显画面中继（/m1view/status）
   build                            Unity batchmode 构建 → QuestProScene\Builds\m1collect.apk（日志 build.log），
-                                   并存档 Builds\archive\m1collect_<versionName>.apk + .sha256
-  install [-Apk path] [-Reinstall] adb install -r，装完自动 grant；签名冲突时用 -Reinstall（会清空 App 数据）
+                                   并存档 Builds\archive\m1collect_<versionName>.apk + .sha256；
+                                   BackendConfig.DefaultBaseUrl 不是 http://127.0.0.1:$TunnelPort、ServerUrl 与 PUBLIC_BASE_URL 不一致 /
+                                   是局域网地址、或实验运行中时拒绝（-Force）
+  install [-Apk path] [-Reinstall] adb install -r，装完自动 grant；签名冲突时用 -Reinstall（会清空 App 数据）；实验运行中拒绝（-Force）
   grant                            pm grant FACE_TRACKING、EYE_TRACKING
   tunnel                           adb reverse tcp:$TunnelPort tcp:$TunnelPort，并从头显侧验证
-  launch [-Usb|-Wifi|-Url <u>] [-NoFailover]
-                                   am start -S 启动 App 并传 backend_url；-Usb 先建隧道。指定地址不通时 App 会切到服务器默认地址
-                                   （同一个后端）；-NoFailover 传 failover off 禁止切换
+  launch [-Usb|-Url <u>] [-NoFailover]
+                                   am start -S 启动 App 并传 backend_url；-Usb 先建隧道（正常用法）。-Url 只接受本机回环地址或 default；
+                                   -Wifi 已删除（2026-11-26 起只走 USB）。新版 App 从不 failover，一律传 failover off（给旧版 APK），
+                                   -NoFailover 只为兼容保留；App 回报的连接方式不是 usb 时警告；实验运行中 App 还活着时拒绝（-Force 强制）
   watch [-Seconds n] [-LogFile f] [-AutoRelaunch]
-                                   守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / App 失焦 / FEA 异常 / 低电量记为带时间戳的事件，
+                                   守护：隧道丢了就重建，每 2 秒打印头显状态；掉线 / 摘下 / App 失焦 / blendshape 异常 / 低电量 /
+                                   连接方式不是 usb 记为带时间戳的事件，
                                    重要事件在实验运行时写进会话 events.csv；运行期间阻止电脑睡眠；
                                    -AutoRelaunch：实验运行中 App 进程消失 → 存 logcat（Logs\crash_*.txt）→ 以 -Usb 重启（10 分钟内最多 3 次）
   logs [-Seconds n]                logcat，只看 Unity 与本包（含崩溃；先回放最近 2000 行）
-  prox off|on                      停用 / 恢复距离传感器，状态记到 QuestProScene\Logs\prox_state.json（正式采集前要 prox on）
+  prox off|on                      停用 / 恢复距离传感器，状态记到 QuestProScene\Logs\prox_state.json（正式采集前要 prox on；
+                                   实验运行中拒绝 prox off，-Force 强制）
   status [-Subject id]             打印头显状态和开始前检查（preflight）
-  stop                             停止 App
+  stop                             停止 App，并记下 Logs\app_stop.json：正在运行的 watch -AutoRelaunch 不再把它拉起来
+                                   （之后重开的 watch、新开始的一场不受它影响；launch / up 撤销）
   backup [目标目录] [-Seconds n]    让后端备份采集数据并显示进度（目标为 conf.ini [backup] targets；给目录时只备份其中这一个；实验运行中不能备份）；
                                    只在服务器（本机有后端）上运行，中继模式下跳过
   up [-Seconds n] [-LogFile f] [-Force] [-NoAutoRelaunch] [-NoFailover]
                                    doctor → grant（需要时）→ tunnel → launch -Usb → watch -AutoRelaunch；
-                                   watch 日志默认 QuestProScene\Logs\watch_yyyyMMdd.log
+                                   watch 日志默认 QuestProScene\Logs\watch_yyyyMMdd.log。prox off 时拒绝（-Force）；
+                                   实验运行中 App 还活着时不重启 App，直接进 watch；-NoFailover 只为兼容保留
 
 通用：-Serial <序列号>（只连一台设备时可省略）
-网页：后端检查一律经本机网页 http://127.0.0.1:$TunnelPort。本机有后端（start.bat）或只跑中继网页（start_relay.bat，
-      /api 反代到服务器网页）都可以；中继模式下 watch 事件不写进会话、backup 跳过（见 tools\README.md「连接方式」）
+连接：2026-11-26 起只有 USB（Wi-Fi / 局域网已删除）：头显 → USB → 本机网页 http://127.0.0.1:$TunnelPort → 后端，头显画面同路。
+网页：后端检查一律经本机网页。本机就是服务器（start.bat）或只跑中继网页（start_relay.bat，/api 反代到 BackendConfig.ServerUrl
+      的服务器网页）；中继模式下 watch 事件不写进会话、backup 跳过（见 tools\README.md「连接方式」）
 "@
 }
 
@@ -2451,6 +2828,10 @@ try {
         $exitCode = 2
     } elseif ($cmd -eq 'help') {
         Show-Help
+    } elseif ($cmd -eq 'launch' -and $Wifi) {
+        # 2026-11-26：Wi-Fi 连接已删除。-Wifi 参数保留只为给出这条说明（不选设备、不动头显）
+        Show-Msg $WifiRemovedText 'error'
+        $exitCode = 2
     } else {
         $script:Adb = Find-Adb
         $needDevice = @('install', 'grant', 'tunnel', 'launch', 'watch', 'logs', 'prox', 'stop')
@@ -2473,7 +2854,7 @@ try {
             if ($Wifi) { $mode = 'wifi'; $n++ }
             if ($Url) { $mode = 'url'; $n++ }
             if ($cmd -eq 'launch' -and $n -gt 1) {
-                Show-Msg '-Usb / -Wifi / -Url 只能选一个。' 'error'
+                Show-Msg '-Usb / -Url 只能选一个。' 'error'
                 $r = 2
             } else {
                 switch ($cmd) {

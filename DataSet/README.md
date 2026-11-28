@@ -4,7 +4,7 @@
 
 | 目录 | 内容 | 用途 |
 |---|---|---|
-| `MyDataSet/` | 自采 Quest Pro 数据（70 维 FEA 时序 + 自评 + 刺激图） | 本研究的主数据集，训练 FEA 时序情绪预测模型 |
+| `MyDataSet/` | 自采 Quest Pro 数据（70 维 blendshape 时序 + 自评 + 刺激图） | 本研究的主数据集，训练 blendshape 时序情绪预测模型 |
 | `PublicDataSet/` | FER2013 / FER+ / RAF-DB / AffectNet（7 类 ImageFolder） | 图像 FER 训练与评测（网页「模型训练」「模型评测」页） |
 
 7 类固定顺序：`angry disgust fear happy neutral sad surprise`。
@@ -30,7 +30,7 @@ MyDataSet/
 python DataSet/MyDataSet/export_affect_timeline.py --require-selfreport
 # 2.（可选）自动标注微表情事件 / 校准规则分类器
 python DataSet/MyDataSet/label_microevents.py --root DataSet/MyDataSet/Capture
-python DataSet/MyDataSet/calibrate_classify_fea.py --root DataSet/MyDataSet/Capture
+python DataSet/MyDataSet/calibrate_classify_fea.py --dataset DataSet/MyDataSet/trial_dataset   # 读 prepare_trial_dataset 的输出（按试次绑定）
 # 3. 按受试者切滑窗（标签默认用自评）
 python DataSet/MyDataSet/prepare_timeline_dataset.py --root DataSet/MyDataSet/Capture --out DataSet/MyDataSet/timeline_sliced
 # 4.（建议）可预测性预检
@@ -39,7 +39,7 @@ python DataSet/MyDataSet/predictability_check.py --dataset DataSet/MyDataSet/tim
 python CoreCode/backend/train_timeline.py DataSet/MyDataSet/timeline_sliced --loso
 ```
 
-`check_rule_parity.py`：改动 FEA→情绪规则表后运行，确认离线标签与线上 `classify_fea` 一致。
+`check_rule_parity.py`：改动 blendshape→情绪规则表后运行，确认离线标签与线上 `classify_fea` 一致。
 
 ## PublicDataSet
 

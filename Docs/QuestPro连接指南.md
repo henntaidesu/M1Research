@@ -1,11 +1,11 @@
-# Meta Quest Pro 连接指南（FEA → 后端 → 微情感生成）
+# Meta Quest Pro 连接指南（blendshape → 后端 → 微情感生成）
 
 > **历史文档（2026-11-23 标注）**：当前构建 / 安装 / 启动一律用 `tools/quest.ps1`（build → install → up），见 [tools/README.md](../tools/README.md) 与 [采集链路真机化_接口约定_2026-11-22.md](采集链路真机化_接口约定_2026-11-22.md) §1.1、§5。下面的局域网 IP 直连、`QuestProFaceCapture` → `/api/fea` 推流（采集模式下已停用）、Build And Run 步骤已不再使用。正式采集的操作见 [图片刺激实验_操作流程.md](图片刺激实验_操作流程.md)。
 
-目标：头显读取 70 维 FEA（面部混合形状）→ 通过 `QuestProFaceCapture.cs` 实时 POST 到 PC 后端
-`/api/fea` → 网页「微情感生成」（数据来源选 **Quest Pro 头显 (FEA)**）实时驱动 ComfyUI 生成。
+目标：头显读取 70 维 blendshape（面部混合形状）→ 通过 `QuestProFaceCapture.cs` 实时 POST 到 PC 后端
+`/api/fea` → 网页「微情感生成」（数据来源选 **Quest Pro 头显 (blendshape)**）实时驱动 ComfyUI 生成。
 
-> Quest Pro **不开放机内摄像头原始图像**（隐私），只提供抽象 FEA——这是唯一可行路径。
+> Quest Pro **不开放机内摄像头原始图像**（隐私），只提供抽象 blendshape——这是唯一可行路径。
 
 本机后端地址：`http://10.0.10.10:9501`（以太网 IP）。同机（Quest Link）用 `http://127.0.0.1:9501`。
 
@@ -50,15 +50,15 @@
 6. **脚本**：`Backend Url` = `http://10.0.10.10:9501/api/fea`（PC 的 LAN IP，非 127.0.0.1）。
 7. **开发者模式 + 连线**：Meta Horizon 手机 App 开头显开发者模式；USB-C 连 PC，头显里允许 USB 调试。（可选装 Meta Quest Developer Hub。）
 8. **打包安装**：Build Settings → **Build And Run**（或 Build 出 apk 后 `adb install` / MQDH / SideQuest 安装）。
-9. **运行验证**：先做 §0 第 2 步防火墙放行 9501、确保后端已重启；头显里从「未知来源」启动 App → 允许面部追踪；头显浏览器开 `http://10.0.10.10:9501/health` 出 JSON = 通；PC 网页 `/cn/comfyui/affective` 选 Quest FEA 来源 → 开始。
+9. **运行验证**：先做 §0 第 2 步防火墙放行 9501、确保后端已重启；头显里从「未知来源」启动 App → 允许面部追踪；头显浏览器开 `http://10.0.10.10:9501/health` 出 JSON = 通；PC 网页 `/cn/comfyui/affective` 选 Quest blendshape 来源 → 开始。
 
 ## 验证
 1. 网页打开 `http://10.0.10.10:9500/cn/comfyui/affective`（或 localhost:9500）。
-2. 「数据来源」选 **Quest Pro 头显 (FEA)** → 点「开始」。
+2. 「数据来源」选 **Quest Pro 头显 (blendshape)** → 点「开始」。
 3. 戴头显做表情 → 页面概率条实时变化；开「自动随情感生成」即随情绪出图。
    （Qwen-only 环境：生成方式选「服务器工作流」。）
 
 ## 常见问题
 - **页面情绪不动**：确认 Unity 控制台在推、`/api/fea` 自测通、后端已重启、Path B 已放行防火墙。
-- **FEA 无效**：头显要戴稳、已授权面部追踪、OVRManager 已启用 Face Tracking（`ValidExpressions=false` 会跳过）。
+- **blendshape 无效**：头显要戴稳、已授权面部追踪、OVRManager 已启用 Face Tracking（`ValidExpressions=false` 会跳过）。
 - **数据采集**：实时驱动之外要存数据集时，仍用按键 `CaptureSample`（写 JSON）+ 外接相机拍下半脸图；离线用 `DataSet/sync_quest_pro_capture.py` 对齐。

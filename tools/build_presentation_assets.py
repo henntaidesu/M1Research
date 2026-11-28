@@ -5,7 +5,7 @@
   cand/<scene>_<n>.jpg      一个场景的全部候选全景缩略图（演示「生成多张 → 人工选一张」）
   pano/<scene>.jpg          每个场景已选刺激的整张全景（2048×1024，演示页点开做 360° 查看）
   video/<scene>.mp4         少数场景的循环视频片段：从第 0 帧起截整数个循环周期（无缝循环），缩到 1536×768
-  fea_pilot.json            pilot01 表演表情段的 FEA 时序（降采样）与各表情的平均激活，以及采样率统计
+  fea_pilot.json            pilot01 表演表情段的 blendshape 时序（降采样）与各表情的平均激活，以及采样率统计
 
 刺激或 pilot 数据变了就重跑：
   C:\\Users\\49879\\miniconda3\\envs\\webFaceEmotionRec\\python.exe tools/build_presentation_assets.py
@@ -123,7 +123,7 @@ def build_fea():
         posed = list(csv.DictReader(f))
     with open(PILOT / "events.csv", encoding="utf-8") as f:
         ev = list(csv.DictReader(f))
-    # auto_pause → resume 之间是暂停（pilot 里 angry 段 FEA 中断触发了 fea_stalled），不算表情
+    # auto_pause → resume 之间是暂停（pilot 里 angry 段 blendshape 中断触发了 fea_stalled），不算表情
     paused, start = [], None
     for e in ev:
         if e["event"] == "auto_pause":

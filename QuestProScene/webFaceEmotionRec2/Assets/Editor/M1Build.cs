@@ -20,9 +20,10 @@
 //     （Meta 编辑器反复改写、打包时被 M1DevAgentScrub 清空，不影响 APK）和 build_info.json 自己。
 //     打包结束（成功或失败）后删掉该文件：它只属于这一个 APK，不留在工作区里（否则 git status 永远不干净）。
 //     git 不可用时 git_rev 为空串（头显报 build_rev ""），照常打包。
-//   - 规格 v3 §P2（2026-11-25）：局域网自动发现要 ACCESS_WIFI_STATE + CHANGE_WIFI_MULTICAST_STATE（WifiManager.MulticastLock）。
-//     它们写在 Assets/Plugins/Android/AndroidManifest.xml（ProjectSettings useCustomMainManifest: 1 = 打包用的主清单）；
-//     M1ManifestGuard 在 Gradle 工程生成后（排在 Meta / Oculus 的清单补丁之后）再检查一遍 unityLibrary 的清单，缺了就补上并写日志。
+//   - App 运行时要的权限（INTERNET：经 USB 的 127.0.0.1:9500 也是 HTTP）写在 Assets/Plugins/Android/AndroidManifest.xml
+//     （ProjectSettings useCustomMainManifest: 1 = 打包用的主清单）；M1ManifestGuard 在 Gradle 工程生成后（排在 Meta / Oculus 的
+//     清单补丁之后）再检查一遍 unityLibrary 的清单，缺了就补上并写日志。2026-11-26 只用 USB 后去掉了局域网发现用的
+//     ACCESS_WIFI_STATE / CHANGE_WIFI_MULTICAST_STATE。
 // 失败时 batchmode 下 EditorApplication.Exit(1)。
 // Meta DevAgent 的 accessToken / 本机 IP 不会打进 APK：M1DevAgentScrub 在每次打包（不只是这里的入口）时清空，
 // 打完再还原（见 M1DevAgentScrub.cs）。
@@ -245,7 +246,7 @@ public static class M1Build
 }
 
 /// <summary>
-/// Gradle 工程生成后确认 unityLibrary/src/main/AndroidManifest.xml 里有 App 运行时要用的权限（规格 v3 §P2：局域网发现）。
+/// Gradle 工程生成后确认 unityLibrary/src/main/AndroidManifest.xml 里有 App 运行时要用的权限（INTERNET）。
 /// 正常情况下它们来自 Assets/Plugins/Android/AndroidManifest.xml，这里只是兜底：缺了就补上并写日志（不让打出的 APK 静默缺权限）。
 /// callbackOrder 排在 OVRGradleGeneration（99999）之后。
 /// </summary>
@@ -254,8 +255,6 @@ public class M1ManifestGuard : UnityEditor.Android.IPostGenerateGradleAndroidPro
     public static readonly string[] RequiredPermissions =
     {
         "android.permission.INTERNET",
-        "android.permission.ACCESS_WIFI_STATE",
-        "android.permission.CHANGE_WIFI_MULTICAST_STATE",
     };
 
     public int callbackOrder => 100000;

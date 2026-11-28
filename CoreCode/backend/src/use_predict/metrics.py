@@ -1,9 +1,15 @@
 """分类评测指标（纯 Python，不依赖 sklearn / numpy；train_trial.py 与 train_predict.py 共用）。
 
-macro-F1 与 balanced accuracy **只对 y_true 里出现过的类别取平均**（审查 D11）：
-LOSO 的一名留出受试者只有十几个试次，往往只覆盖 7 类中的几类；把没出现的类按 F1=0 算进分母，
-3 类全对也只有 3/7 = 0.43，而且分数取决于这名受试者碰巧报了几类。
-没出现在 y_true、却被预测出来的类别，误报照样计入出现类别的 precision，所以不会白占便宜。
+balanced accuracy **只对 y_true 里出现过的类别取召回率均值**（审查 D11；与 sklearn 的 balanced_accuracy_score
+相同）：没出现的类别没有召回率可言。
+
+macro-F1（2026-11-26 修正）：
+  macro_f1          标准定义——对 **y_true ∪ y_pred** 里出现过的类别取 F1 均值（同 sklearn f1_score(average="macro")
+                    的默认 labels）。预测成留出受试者没报过的类别时，该类 F1 = 0 计入分母。
+  macro_f1_present  旧口径（D11）：只对 y_true 里出现过的类别取均值。旧文档说「误报照样计入出现类别的
+                    precision」不成立——误报落在没出现的那一类的列里，只扣真值类别的召回率，不扣任何出现类别的
+                    precision；所以它 = 标准值 × |真值 ∪ 预测| / |真值|，受试者只报 3–4 类时会明显偏高，各折也
+                    不在同一尺度。只作次要参考，与文献比较用 macro_f1。
 """
 
 
@@ -34,8 +40,21 @@ def present_classes(cm):
     return [k for k in range(len(cm)) if sum(cm[k]) > 0]
 
 
+def used_classes(cm):
+    """真值或预测里出现过的类别（标准 macro-F1 的平均范围）。"""
+    c = len(cm)
+    return [k for k in range(c) if sum(cm[k]) > 0 or sum(cm[t][k] for t in range(c)) > 0]
+
+
 def macro_f1(cm):
-    """出现在真值里的类别的 F1 均值；真值为空返回 0。"""
+    """标准 macro-F1：真值 ∪ 预测里出现过的类别的 F1 均值；都为空返回 0。"""
+    pcs = per_class(cm)
+    ks = used_classes(cm)
+    return sum(pcs[k]["f1"] for k in ks) / len(ks) if ks else 0.0
+
+
+def macro_f1_present(cm):
+    """旧口径：只对真值里出现过的类别取 F1 均值（偏高，见模块说明）。"""
     pcs = per_class(cm)
     ks = present_classes(cm)
     return sum(pcs[k]["f1"] for k in ks) / len(ks) if ks else 0.0
@@ -54,8 +73,9 @@ def accuracy(cm):
 
 
 def evaluate(y_true, y_pred, n_classes, digits=4):
-    """→ {n, acc, bacc, macro_f1, present, support}。"""
+    """→ {n, acc, bacc, macro_f1, macro_f1_present, present, support}。"""
     cm = confusion(y_true, y_pred, n_classes)
     return {"n": int(sum(sum(r) for r in cm)), "acc": round(accuracy(cm), digits),
             "bacc": round(balanced_accuracy(cm), digits), "macro_f1": round(macro_f1(cm), digits),
+            "macro_f1_present": round(macro_f1_present(cm), digits),
             "present": present_classes(cm), "support": [sum(r) for r in cm]}

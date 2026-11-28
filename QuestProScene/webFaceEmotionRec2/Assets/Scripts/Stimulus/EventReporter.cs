@@ -38,7 +38,7 @@ public class EventReporter
             var batch = new List<Ev>(_q);
             _q.Clear();
             var sb = new StringBuilder(64 + batch.Count * 96);
-            // instance_id：实例绑定（规格 v3 §H），与状态回报 / FEA 同一个；后端不写别的实例的打点
+            // instance_id：实例绑定（规格 v3 §H），与状态回报 / blendshape 同一个；后端不写别的实例的打点
             sb.Append("{\"offset_ms\":").Append(off.Value)
               .Append(",\"instance_id\":\"").Append(StimulusPlayer.InstanceId).Append('"')
               .Append(",\"events\":[");

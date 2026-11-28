@@ -13,6 +13,7 @@ async function call(path, { method = 'GET', body } = {}) {
     const detail = typeof data?.detail === 'string' ? data.detail : ''
     const err = new Error(data?.error || detail || `[${res.status}]`)
     err.status = res.status          // 调用方据此区分「旧后端没有这个接口」（404）和其他错误
+    err.data = data                  // 错误体的其他字段（如开始失败时的 failed_checks；审查 2026-11-26）
     throw err
   }
   return data
@@ -37,9 +38,11 @@ export const setQc = (pairId, qc, note = '') =>
   call(`/api/stimlib/items/${enc(pairId)}`, { method: 'PATCH', body: { qc, note } })
 export const deletePair = (pairId) => call(`/api/stimlib/items/${enc(pairId)}`, { method: 'DELETE' })
 /** 视频线逐个复核（接口约定 2.11）：verdict 'ok' / 'reject' / ''（清除）。只在 sha == meta.sha.video 时有效，
- *  重新生成视频后自动失效。和 setQc（整对剔除，图片线视频线都不能用）互不影响。 */
-export const setVideoReview = (pairId, verdict, note = '') =>
-  call(`/api/stimlib/items/${enc(pairId)}/video_review`, { method: 'POST', body: { verdict, note } })
+ *  重新生成视频后自动失效。和 setQc（整对剔除，图片线视频线都不能用）互不影响。
+ *  sha（审查 2026-11-26，必填）：页面上显示的那个视频的 meta.sha.video；与后端当前视频不一致、
+ *  或该对正在替换文件（meta.replacing）→ 409（err.message 是中文说明），缺 sha → 400。 */
+export const setVideoReview = (pairId, verdict, note = '', sha = '') =>
+  call(`/api/stimlib/items/${enc(pairId)}/video_review`, { method: 'POST', body: { verdict, note, sha } })
 export const genStatus = () => call('/api/stimlib/generate/status')
 export const genStart = (params) => call('/api/stimlib/generate', { method: 'POST', body: params })
 export const genStop = () => call('/api/stimlib/generate/stop', { method: 'POST' })
@@ -74,12 +77,17 @@ export const prefetch = (ids) => call('/api/stimlib/playback/prefetch', { method
 export const preflight = (subjectId = '', purpose = '', resumeSession = '') =>
   call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}` + (purpose ? `&purpose=${enc(purpose)}` : '')
     + (resumeSession ? `&resume_session=${enc(resumeSession)}` : ''))
-/** body：{kind, subject_id, seed, consent_tier2, force, purpose, pilot, cb_index?, subject_info, resume_session?, ...}。
- *  purpose：formal / pilot / norming（pilot 字段照旧发 = purpose != formal，旧后端只认 pilot）。 */
+/** body：{kind, subject_id, seed, consent_tier2, force, force_keys, purpose, pilot, cb_index?, subject_info,
+ *  resume_session?, resume_override_reason?, ...}。
+ *  purpose：formal / pilot / norming（pilot 字段照旧发 = purpose != formal，旧后端只认 pilot）。
+ *  force_keys：操作员在确认框里看到并确认强制越过的检查项 key；后端只越过这些，剩下的不通过项仍 400，
+ *  错误体带 failed_checks [{key, level, msg}]（err.data.failed_checks；审查 2026-11-26）。 */
 export const seqStart = (params) => call('/api/stimlib/sequence/start', { method: 'POST', body: params })
-export const seqSkip = () => call('/api/stimlib/sequence/skip', { method: 'POST' })
+/** 跳过：seen = {phase, index, phase_started_ms}（网页显示并让操作员确认的状态）；与后端当前状态不一致 → 409，不跳过。 */
+export const seqSkip = (seen = {}) => call('/api/stimlib/sequence/skip', { method: 'POST', body: seen })
 export const seqItems = () => call('/api/stimlib/sequence/items')
-/** 操作员代评（受试者手柄失灵时）：{stimulus_id, valence, arousal, label7, src: 'operator', ...}。 */
+/** 操作员代评（受试者手柄失灵时）：{stimulus_id, valence, arousal, label7, src: 'operator', trial, ...}。
+ *  trial = 网页确认时显示的试次号；已不是当前试次 → 409（审查 2026-11-26）。 */
 export const submitRating = (body) => call('/api/stimlib/rating', { method: 'POST', body })
 /** 运行中标注（规格 v3 B2）：{kind: talk|cough|laugh|adjust|noise|sickness|fms|other, text?, value?}。
  *  kind=fms 时 value 为 0–20 的整数。没有在运行的实验 → 409；旧后端没有该接口 → 404。返回 {ok, ts_ms}。 */
@@ -107,7 +115,8 @@ export const listInstruments = async () => {
 /** {entries: [...], summary: {"pre:ssq": {complete, scores, ts_ms}, ...}} */
 export const getQuestionnaires = (subject) => call(`/api/stimlib/questionnaires/${enc(subject)}`)
 /** body：{phase: pre|post|other, instrument, items: {code: 值}, source?, session_id?, administered_ms?, entered_by?}。
- *  同一 (phase, instrument, session_id) 再提交 → 旧条目 superseded。越界 400。返回新条目。 */
+ *  同一 (phase, instrument, session_id) 再提交 → 旧条目 superseded；session_id 为空（前测）时只取代同一施测日
+ *  （administered_ms，没有用 ts_ms）的，别的日子（上一次来访）的保留（审查 2026-11-26）。越界 400。返回新条目。 */
 export const submitQuestionnaire = (subject, body) =>
   call(`/api/stimlib/questionnaires/${enc(subject)}`, { method: 'POST', body })
 

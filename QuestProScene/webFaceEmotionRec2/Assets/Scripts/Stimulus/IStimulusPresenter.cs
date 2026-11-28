@@ -1,5 +1,5 @@
 // IStimulusPresenter.cs
-// 一种刺激 kind 的呈现器。StimulusPlayer 只管轮询 / 对时 / FEA / 阶段分发，具体怎么把刺激
+// 一种刺激 kind 的呈现器。StimulusPlayer 只管轮询 / 对时 / blendshape / 阶段分发，具体怎么把刺激
 // 呈现出来交给这里的实现（SkyboxImage / SkyboxVideo / MimicryClip / ScenePrefab）。
 //
 // 生命周期（每个刺激 new 一个实例，用完即弃）：

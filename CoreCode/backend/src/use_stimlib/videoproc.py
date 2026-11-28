@@ -24,12 +24,17 @@ PIPELINE = "wan22_i2v+unwrap+qc_gate+stabilise+best_cut_flow_vp+whole_periods"
 VERSION = 2
 LOOP_MODES = ("best_cut_flow_vp", "crossfade")
 CROSSFADE_K = 12            # 兜底 crossfade_loop 的过渡帧数（= 旧管线）
-GHOST_FLAG_PX = 4.0         # 过渡中点残余错位 > 4 px @512 宽：可见双影，只记入 meta 供质检
+GHOST_FLAG_PX = 4.0         # 过渡中点残余错位 > 4 px @512 宽：可见双影，记入 meta.video_loop.ghost_flag，
+                            # 生成器另在 qc_note 前加 "auto: loop ghost"（审查 2026-11-26；不改 video_qc.pass）
 
 
-def qc(frames: list) -> tuple:
-    """(qc_max, qc_mean)：原始帧结构漂移，px @512 宽。"""
-    qmax, qmean = stablib.structure_drift_qc(frames)
+def qc(frames: list, return_info: bool = False) -> tuple:
+    """(qc_max, qc_mean)：原始帧结构漂移，px @512 宽。
+    return_info=True 时多一项 {samples, measured, measured_frac, offset_absmax}（审查 2026-11-26：
+    可信像素太少的采样帧不再记 0 px，measured_frac 低说明这段片段的漂移量不出来，见 generator.QC_MIN_MEASURED）。"""
+    qmax, qmean, info = stablib.structure_drift_qc(frames, return_info=True)
+    if return_info:
+        return float(qmax), float(qmean), info
     return float(qmax), float(qmean)
 
 
@@ -66,6 +71,13 @@ def build_loop(frames: list, vp: dict) -> tuple:
               "ghost_px_mid": _r(ghost, 2), "ghost_flag": bool(ghost > GHOST_FLAG_PX)}
     else:
         loop = postprocess.crossfade_loop(st, CROSSFADE_K)
-        lp = {"mode": "crossfade", "k": min(CROSSFADE_K, len(st) // 3), "period_frames": len(loop),
+        kc = min(CROSSFADE_K, len(st) // 3)
+        lp = {"mode": "crossfade", "k": kc, "period_frames": len(loop),
               "reason": "loop_mode" if mode == "crossfade" else f"clip too short ({len(st)} < {min_p + k + 2})"}
+        # 审查 2026-11-26：兜底的 crossfade 以前不量双影（ghost_flag 缺省 = 永远不报），而它正是已知会出双影的那种过渡。
+        # 过渡第 t 帧 = (1-t/kc)·st[n-kc+t] + (t/kc)·st[t]，取 alpha≈0.5 的中点
+        if kc >= 2:
+            n, t = len(st), kc // 2
+            ghost = looplib.ghost_offset_px(st[n - kc + t], st[t], t / kc, "linear")
+            lp.update(ghost_px_mid=_r(ghost, 2), ghost_flag=bool(ghost > GHOST_FLAG_PX))
     return loop, {"video_stab": stab, "video_loop": lp}, st[0]

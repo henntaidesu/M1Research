@@ -6,7 +6,7 @@
 纳入：purpose == "norming" 的会话（--include-formal 再加正式会话，--include-pilot 再加 pilot）；
 capture_io 的其他跳过规则照旧（withdrawn / meta_unreadable / exclude / compare / no_consent）。
 每个试次要：正式试次（不是 practice / closing）、真的呈现过（exposed）、已评分、attempt == 1、
-quality 是 ok 或 bad（bad = 只是 FEA 覆盖率不足，评分照样有效；interrupted / skipped / not_shown / aborted 不要），
+quality 是 ok 或 bad（bad = 只是 blendshape 覆盖率不足，评分照样有效；interrupted / skipped / not_shown / aborted 不要），
 且该受试者更早的会话里没看过（prior_exposures == 0，--allow-prior-exposure 放开）。旧数据没有 quality 列时只要求已评分。
 
 每个 (stimulus_id, sha)（同一 id 重新生成过 = 不同的刺激）一行：
@@ -39,6 +39,46 @@ def _mean(xs):
 
 def _sd(xs):
     return float(np.std(xs, ddof=1)) if len(xs) > 1 else None
+
+
+def wilson(k, n, z=1.96):
+    """命中率的 Wilson 95% 区间 → (下限, 上限)；n = 0 返回 (None, None)。"""
+    if not n:
+        return None, None
+    p = k / n
+    den = 1 + z * z / n
+    c = (p + z * z / (2 * n)) / den
+    h = z * ((p * (1 - p) / n + z * z / (4 * n * n)) ** 0.5) / den
+    return max(0.0, c - h), min(1.0, c + h)
+
+
+def part_hits(cond, v, a):
+    """命中拆成效价 / 唤醒两部分（cond_hit 是两者同时成立）→ (效价命中, 唤醒命中)；条件未知为 (None, None)。
+    NEU：效价 4–6、唤醒 ≤ 4。唤醒中点 5（「ふつう」）对高 / 低唤醒都算没命中，单独报出来便于诊断。"""
+    if cond not in cio.CONDITION_KEYS or v is None or a is None:
+        return None, None
+    if cond == "NEU":
+        return 4 <= v <= 6, a <= 4
+    return (v >= 6 if cond[0] == "H" else v <= 4), (a >= 6 if cond[2] == "H" else a <= 4)
+
+
+def subject_contrast(trials, hi, lo, key, n_boot=2000, seed=0):
+    """以受试者为单位的条件对比：每名受试者 mean(hi 条件) − mean(lo 条件)，再对受试者取均值 + bootstrap 95% CI。
+    → (均值, 下限, 上限, 受试者数)；没有同时评过两组的受试者时全 None。"""
+    per = defaultdict(lambda: ([], []))
+    for t in trials:
+        if t[key] is None:
+            continue
+        if t["condition"] in hi:
+            per[t["subject"]][0].append(t[key])
+        elif t["condition"] in lo:
+            per[t["subject"]][1].append(t[key])
+    d = np.array([np.mean(a) - np.mean(b) for a, b in per.values() if a and b])
+    if not len(d):
+        return None, None, None, 0
+    rng = np.random.default_rng(seed)
+    bs = rng.choice(d, size=(n_boot, len(d)), replace=True).mean(axis=1)
+    return float(d.mean()), float(np.percentile(bs, 2.5)), float(np.percentile(bs, 97.5)), len(d)
 
 
 def _r(v, nd=3):
@@ -106,12 +146,19 @@ def summarize(trials, min_n, min_hit):
         l7 = Counter(t["label7"] or "(未选)" for t in ts)
         top, top_n = (l7.most_common(1)[0] if l7 else ("", 0))
         hit_rate = (sum(hits) / len(hits)) if hits else None
+        lo95, hi95 = wilson(sum(hits), len(hits))
+        parts = [part_hits(t["condition"], t["valence"], t["arousal"]) for t in ts]
+        vh = [p[0] for p in parts if p[0] is not None]
+        ah = [p[1] for p in parts if p[1] is not None]
         conds = Counter(t["condition"] for t in ts)
         row = {"stimulus_id": sid, "sha": sha, "pair_id": sid.partition(":")[0] if ":" in sid else sid,
                "line": ts[0]["line"], "scene_id": ts[0]["scene_id"], "condition": conds.most_common(1)[0][0],
                "n": len(ts), "n_subjects": len({t["subject"] for t in ts}),
                "v_mean": _mean(vs), "v_sd": _sd(vs), "a_mean": _mean(as_), "a_sd": _sd(as_),
-               "hit_rate": hit_rate, "top_label7": top, "top_label7_frac": top_n / len(ts) if ts else None,
+               "hit_rate": hit_rate, "hit_lo95": lo95, "hit_hi95": hi95,
+               "v_hit_rate": (sum(vh) / len(vh)) if vh else None, "a_hit_rate": (sum(ah) / len(ah)) if ah else None,
+               "a_mid_frac": (sum(1 for t in ts if t["arousal"] == 5) / len(ts)) if ts else None,
+               "top_label7": top, "top_label7_frac": top_n / len(ts) if ts else None,
                "purposes": ";".join(f"{k}:{v}" for k, v in sorted(Counter(t["purpose"] for t in ts).items()))}
         for c in cio.CLASS_NAMES + ["(未选)"]:
             row[f"label7_{c if c != '(未选)' else 'none'}"] = l7.get(c, 0)
@@ -119,6 +166,8 @@ def summarize(trials, min_n, min_hit):
             row["go"] = f"n<{min_n}"
         else:
             row["go"] = "go" if hit_rate is not None and hit_rate >= min_hit else "no-go"
+            if row["go"] == "go" and lo95 is not None and lo95 < min_hit:
+                row["go"] = "go?"           # 点估计达标、但 95% 区间下限低于标准：样本太少，不确定
         rows.append(row)
     return rows
 
@@ -130,18 +179,43 @@ def criteria(trials, rows, min_hit, min_n):
     ha, la = vals(("HVHA", "LVHA"), "arousal"), vals(("HVLA", "LVLA"), "arousal")
     neu = vals(("NEU",), "valence")
     elig = [r for r in rows if r["n"] >= min_n]
-    bad = [r["stimulus_id"] for r in elig if r["hit_rate"] is None or r["hit_rate"] < min_hit]
+
+    def passed(r):
+        return r["hit_rate"] is not None and r["hit_rate"] >= min_hit
+
+    def label(r):
+        return f"{r['stimulus_id']}@{r['sha'][:8]}" if r.get("sha") else r["stimulus_id"]
+    bad = [label(r) for r in elig if not passed(r)]
+    # 审查 2026-11-26：达标集合按 (stimulus_id, sha) 记，与逐刺激的行一致——以前只按 stimulus_id，同一 id 旧 sha 不达标、
+    # 重新生成的新 sha 达标时，替代判据把旧 sha 那行也算成达标，受试者层面对比也把旧 sha 的试次算进「达标刺激」
+    go_keys = {(r["stimulus_id"], r["sha"]) for r in elig if passed(r)}
     out = []
     out.append(("每个刺激命中率 ≥ {:.0%}（n ≥ {}）".format(min_hit, min_n),
                 bool(elig) and not bad,
                 f"{len(elig) - len(bad)}/{len(elig)} 个达标" + (f"；不达标：{', '.join(bad[:8])}"
                                                                f"{'…' if len(bad) > 8 else ''}" if bad else "")))
+    # 替代判据（审查 2026-11-26）：「所有刺激都达标」在 8 名评定者下过严（真实命中率都是 70% 时全部达标的概率约 0.3），
+    # 另报「每个条件至少 3/4（75%）的刺激达标」；用哪条作 go / no-go 由研究者在预注册里定
+    by_c = defaultdict(list)
+    for r in elig:
+        by_c[r["condition"]].append((r["stimulus_id"], r["sha"]) in go_keys)
+    frac = {c: sum(v) / len(v) for c, v in by_c.items() if v}
+    out.append(("（替代判据）每个条件 ≥ 75% 的刺激达标", bool(frac) and all(f >= 0.75 for f in frac.values()),
+                "；".join(f"{c} {sum(by_c[c])}/{len(by_c[c])}" for c in sorted(by_c)) or "–"))
     d_v = (_mean(hv) - _mean(lv)) if hv and lv else None
     out.append(("HV − LV 愉快度 ≥ 2", d_v is not None and d_v >= 2,
                 "–" if d_v is None else f"{_mean(hv):.2f} − {_mean(lv):.2f} = {d_v:.2f}（n {len(hv)} / {len(lv)}）"))
     d_a = (_mean(ha) - _mean(la)) if ha and la else None
     out.append(("HA − LA 唤醒度 ≥ 1.5", d_a is not None and d_a >= 1.5,
                 "–" if d_a is None else f"{_mean(ha):.2f} − {_mean(la):.2f} = {d_a:.2f}（n {len(ha)} / {len(la)}）"))
+    # 审查 2026-11-26：只用达标刺激（按 (id, sha)）；没有达标刺激时报「–」，不再悄悄退回用全部试次（以前的 `or trials`）
+    go_trials = [t for t in trials if (t["stimulus_id"], t["sha"]) in go_keys]
+    for name, hi, lo, key in (("HV − LV 愉快度（受试者层面）", ("HVHA", "HVLA"), ("LVHA", "LVLA"), "valence"),
+                              ("HA − LA 唤醒度（受试者层面）", ("HVHA", "LVHA"), ("HVLA", "LVLA"), "arousal")):
+        m, lo95, hi95, n_s = subject_contrast(go_trials, hi, lo, key)
+        out.append((name + "：bootstrap 95% CI 下限 > 0（只用达标刺激；参考，不进总判定）", None,
+                    ("–（没有达标的刺激）" if not go_keys else "–") if m is None
+                    else f"{m:.2f} [{lo95:.2f}, {hi95:.2f}]（{n_s} 名受试者）"))
     m_n = _mean(neu)
     out.append(("NEU 愉快度均值 4–6", m_n is not None and 4 <= m_n <= 6,
                 "–" if m_n is None else f"{m_n:.2f}（n {len(neu)}）"))
@@ -156,7 +230,8 @@ def main():
     ap.add_argument("--include-formal", action="store_true", help="正式会话也算进常模")
     ap.add_argument("--include-pilot", action="store_true", help="pilot 会话也算进常模")
     ap.add_argument("--allow-prior-exposure", action="store_true", help="以前看过的刺激的评分也算")
-    ap.add_argument("--min-n", type=int, default=1, help="刺激至少几次评分才判 go / no-go")
+    ap.add_argument("--min-n", type=int, default=8,
+                    help="刺激至少几次评分才判 go / no-go（默认 8 = SOP 的最少评定人数；以前默认 1，一个人就能定 go）")
     ap.add_argument("--min-hit", type=float, default=0.5, help="单个刺激命中率下限")
     args = ap.parse_args()
 
@@ -170,26 +245,35 @@ def main():
         print("[无数据] 没有可用的常模评分（norming 会话；正式会话加 --include-formal）", file=sys.stderr)
         return 1
     rows = summarize(trials, args.min_n, args.min_hit)
-    print("\n| stimulus | sha | cond | n | subj | V | A | hit | top label7 | go |")
-    print("|---|---|---|---|---|---|---|---|---|---|")
+    print("\n| stimulus | sha | cond | n | subj | V | A | hit [95% CI] | V-hit / A-hit | A=5 | top label7 | go |")
+    print("|---|---|---|---|---|---|---|---|---|---|---|---|")
     for r in rows:
         v = "–" if r["v_mean"] is None else f"{r['v_mean']:.1f}±{r['v_sd'] if r['v_sd'] is not None else 0:.1f}"
         a = "–" if r["a_mean"] is None else f"{r['a_mean']:.1f}±{r['a_sd'] if r['a_sd'] is not None else 0:.1f}"
-        hr = "–" if r["hit_rate"] is None else f"{r['hit_rate']:.0%}"
+        hr = "–" if r["hit_rate"] is None else f"{r['hit_rate']:.0%} [{r['hit_lo95']:.0%}, {r['hit_hi95']:.0%}]"
+        ph = "–" if r["v_hit_rate"] is None else f"{r['v_hit_rate']:.0%} / {r['a_hit_rate']:.0%}"
+        mid = "–" if r["a_mid_frac"] is None else f"{r['a_mid_frac']:.0%}"
         print(f"| {r['stimulus_id']} | {r['sha'][:8] or '–'} | {r['condition'] or '–'} | {r['n']} | {r['n_subjects']} "
-              f"| {v} | {a} | {hr} | {r['top_label7'] or '–'} {r['top_label7_frac']:.0%} | "
+              f"| {v} | {a} | {hr} | {ph} | {mid} | {r['top_label7'] or '–'} {r['top_label7_frac']:.0%} | "
               f"{r['go'] if r['go'] == 'go' else '**' + r['go'] + '**'} |")
     print("\n## 预设标准")
     crit = criteria(trials, rows, args.min_hit, args.min_n)
     for name, ok, detail in crit:
-        print(f"- [{'GO' if ok else 'NO-GO'}] {name}：{detail}")
-    overall = all(ok for _n, ok, _d in crit)
-    print(f"\n总判定：{'GO' if overall else 'NO-GO'}")
+        tag = "参考" if ok is None else ("GO" if ok else "NO-GO")
+        print(f"- [{tag}] {name}：{detail}")
+    overall = all(ok for n_, ok, _d in crit if ok is not None and not n_.startswith("（替代判据）"))
+    alt = [ok for n_, ok, _d in crit if n_.startswith("（替代判据）")]
+    print(f"\n总判定（原判据：所有刺激达标 + 三项条件对比）：{'GO' if overall else 'NO-GO'}")
+    if alt:
+        alt_ok = alt[0] and all(ok for n_, ok, _d in crit[1:] if ok is not None and not n_.startswith("（替代判据）"))
+        print(f"总判定（替代判据：每条件 ≥ 75% 刺激达标 + 三项条件对比）：{'GO' if alt_ok else 'NO-GO'}"
+              "（用哪一条由预注册决定；go? = 点估计达标但 95% 区间下限低于标准）")
     for w in cio.sha_warnings([(t["stimulus_id"], t["sha"], f"{t['subject']}/{t['session']}") for t in trials]):
         print(f"[警告] {w}")
     os.makedirs(os.path.dirname(os.path.abspath(args.out)), exist_ok=True)
     cols = ["stimulus_id", "sha", "pair_id", "line", "scene_id", "condition", "n", "n_subjects", "v_mean", "v_sd",
-            "a_mean", "a_sd", "hit_rate", "top_label7", "top_label7_frac"] + \
+            "a_mean", "a_sd", "hit_rate", "hit_lo95", "hit_hi95", "v_hit_rate", "a_hit_rate", "a_mid_frac",
+            "top_label7", "top_label7_frac"] + \
            [f"label7_{c}" for c in cio.CLASS_NAMES + ["none"]] + ["purposes", "go"]
     with open(args.out, "w", encoding="utf-8-sig", newline="") as f:
         w = csv.writer(f)

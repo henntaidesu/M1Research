@@ -9,7 +9,7 @@
 //
 // 注意：头显看不到自己的脸，图像需由【外接相机】拍 224×224 下半脸，按同一 sampleId 命名同步：
 //   <sampleId>_central.jpg / <sampleId>_side.jpg
-// 本脚本只负责 FEA + 元数据 JSON；图像采集在 Unity 外部完成（或另接 webcam 管线）。
+// 本脚本只负责 blendshape + 元数据 JSON；图像采集在 Unity 外部完成（或另接 webcam 管线）。
 
 using System;
 using System.Collections;
@@ -35,7 +35,7 @@ public class QuestProFaceCapture : MonoBehaviour
     public string currentLabel = "neutral";
 
     [Header("实时推送（驱动网页「微情感生成」）")]
-    [Tooltip("开启后每帧把 70 维 FEA POST 到后端 /api/fea")]
+    [Tooltip("开启后每帧把 70 维 blendshape POST 到后端 /api/fea")]
     public bool enableLiveStream = true;
 
     [Tooltip("留空＝用 BackendConfig.BaseUrl + /api/fea（服务器公网地址）。" +
@@ -121,7 +121,7 @@ public class QuestProFaceCapture : MonoBehaviour
         return weights;
     }
 
-    /// <summary>按 streamFps 频率把 FEA 推送到后端 /api/fea，驱动网页实时生成。</summary>
+    /// <summary>按 streamFps 频率把 blendshape 推送到后端 /api/fea，驱动网页实时生成。</summary>
     private IEnumerator StreamLoop()
     {
         var wait = new WaitForSeconds(1f / Mathf.Max(1f, streamFps));
@@ -149,7 +149,7 @@ public class QuestProFaceCapture : MonoBehaviour
 
     /// <summary>
     /// 采集模式（AppMode.CollectionOnly）下由 StimulusPlayer 在启动时调用：停掉 /api/fea 单帧推流，
-    /// 禁用组件（A 键也不再写 capture JSON——A 同时是自评面板的点击键）。FEA 改由 StimulusPlayer 批量上传。
+    /// 禁用组件（A 键也不再写 capture JSON——A 同时是自评面板的点击键）。blendshape 改由 StimulusPlayer 批量上传。
     /// </summary>
     public void SuspendForCollection()
     {

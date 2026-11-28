@@ -23,7 +23,7 @@ public class SkyboxImagePresenter : IStimulusPresenter
     public IEnumerator Prepare(StimSpec spec, StimContext ctx)
     {
         _ctx = ctx;
-        yield return ctx.Cache.Ensure(spec);
+        yield return ctx.Cache.Ensure(spec, () => _ended);   // 被丢掉（End）时中止下载，不占住唯一的下载位挡下一个刺激
         if (_ended) yield break;
         string path = ctx.CachePath;
         if (!File.Exists(path))
@@ -35,6 +35,8 @@ public class SkyboxImagePresenter : IStimulusPresenter
         if (!tex.LoadImage(File.ReadAllBytes(path)))
         {
             Object.Destroy(tex);
+            // 坏文件删掉：否则 IsCached 一直为真、cached_keys 照样通过开始前检查，每次重试都读同一个坏文件（审查 2026-11-26）
+            try { File.Delete(path); } catch (System.Exception e) { Debug.LogWarning($"[StimPlayer] 删不掉坏的缓存图 {path}：{e.Message}"); }
             ctx.Fail("image decode failed");
             yield break;
         }

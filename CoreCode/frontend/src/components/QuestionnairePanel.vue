@@ -46,7 +46,8 @@
       <template v-if="inst">
         <p v-if="inst.translation_status === 'draft'" class="warn small">⚠ {{ T.qnDraft }}</p>
         <p v-if="instNote" class="hint">{{ instNote }}</p>
-        <p v-if="existing" class="warn small">{{ T.qnReplaceNote.replace('{t}', fmtTime(existing.ts_ms)) }}</p>
+        <p v-if="prefillSrc" class="warn small">{{ T.qnReplaceNote.replace('{t}', fmtTime(existing.ts_ms)) }}</p>
+        <p v-else-if="existing" class="warn small">{{ T.qnOldNotPrefilled.replace('{t}', fmtTime(existing.ts_ms)) }}</p>
         <div class="row">
           <span class="field-label">{{ T.qnScale }}</span>
           <span v-for="(v, i) in scaleVals" :key="v" class="muted small">{{ v }}<template v-if="scaleLabels[i]"> = {{ scaleLabels[i] }}</template>{{ i < scaleVals.length - 1 ? ' ·' : '' }}</span>
@@ -106,7 +107,8 @@
 
 <script setup>
 // ⑥ 问卷逐题录入（规格 v3 F）：GET /instruments → 量表定义；GET / POST /questionnaires/{subject}。
-// 同一 (phase, instrument, session_id) 再提交时后端把旧条目标 superseded；这里选中已有条目时预填它的作答。
+// 同一 (phase, instrument, session_id) 再提交时后端把旧条目标 superseded（前测只取代同一施测日的，审查 2026-11-26）；
+// 这里选中已有条目时预填它的作答。
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import * as api from '../api/stimlib.js'
 
@@ -117,9 +119,12 @@ const props = defineProps({
   sessions: { type: Array, default: () => [] },
   required: { type: Array, default: () => [] },
   target: { type: Object, default: null },        // {subject_id, phase, session_id, n}：⑤ 结束横幅「录入问卷」跳过来
+  defaultSubject: { type: String, default: '' },  // 没有跳转目标时的缺省受试者（⑤ 的受试者 ID），阶段缺省前测
   operator: { type: String, default: '' },
 })
-const emit = defineEmits(['saved'])
+// target-applied：跳转目标已经用过（父组件据此清掉 target，免得下次打开又预选成同一位 / 后测；审查 2026-11-26）
+const emit = defineEmits(['saved', 'target-applied'])
+const Q_PHASES = ['pre', 'post', 'other']
 
 const fmtTime = (ms) => (ms ? new Date(ms).toLocaleString() : '')
 const normId = (s) => String(s || '').normalize('NFKC').replace(/[^A-Za-z0-9_-]/g, '').toLowerCase()
@@ -168,8 +173,32 @@ const subjectSessions = computed(() => props.sessions
   .slice().sort((a, b) => (b.created_ms || 0) - (a.created_ms || 0)))
 const entries = computed(() => (Array.isArray(data.value?.entries) ? data.value.entries : []))
 const entriesSorted = computed(() => entries.value.slice().sort((a, b) => (b.ts_ms || 0) - (a.ts_ms || 0)))
-const existing = computed(() => entries.value.find((e) => !e.superseded && e.phase === phase.value
-  && e.instrument === instId.value && (e.session_id || '') === (sessionId.value || '')) || null)
+// 能预填的已有条目（审查 2026-11-26）：关联了会话的（后测）= 同一场的更正，照常预填；不关联会话的（前测）只预填今天录的——
+// 以前别的日子（上一次来访）的前测也会预填，操作员一不留神就把旧答案当今天的交上去
+const dayKey = (ms) => { const d = new Date(ms); return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}` }
+// 审查 2026-11-26：与后端 submit 同一口径——不关联会话的条目按施测日（administered_ms，没有用 ts_ms）分组，
+// 只有同一天的会被新提交取代；别的日子（上一次来访）的前测仍有效，所以同一组可能有几条有效条目
+const entryDay = (e) => dayKey(e.administered_ms || e.ts_ms)
+const newDay = computed(() => {
+  const adm = administered.value ? new Date(administered.value).getTime() : NaN
+  return dayKey(Number.isFinite(adm) ? adm : Date.now())
+})
+const matching = computed(() => entries.value.filter((e) => !e.superseded && e.phase === phase.value
+  && e.instrument === instId.value && (e.session_id || '') === (sessionId.value || ''))
+  .sort((a, b) => (b.ts_ms || 0) - (a.ts_ms || 0)))
+// 已有条目：关联会话的取最新一条；不关联会话的优先取与这次施测同一天的（会被这次提交取代的那条），没有就取最新的（只提示，不预填）
+const existing = computed(() => {
+  const ms = matching.value
+  if (!ms.length) return null
+  if (sessionId.value) return ms[0]
+  return ms.find((e) => entryDay(e) === newDay.value) || ms[0]
+})
+const prefillSrc = computed(() => {
+  const e = existing.value
+  if (!e) return null
+  if (e.session_id) return e
+  return entryDay(e) === newDay.value ? e : null
+})
 
 function scoresText(sc) {
   if (!sc || typeof sc !== 'object') return ''
@@ -210,13 +239,18 @@ function applyQuick() {
     }
     out.push(v)
   }
-  instItems.value.forEach((item, i) => { if (i < out.length) values[item.code] = out[i] })
-  if (out.length !== instItems.value.length) quickErr.value = t.qnQuickLen.replace('{n}', out.length).replace('{m}', instItems.value.length)
+  // 全有或全无（审查 2026-11-26）：个数对不上就什么都不填。以前只填前 n 个、其余保持原值，
+  // 短一截的输入会让后面的题留着旧答案（预填的 / 上一位的）一起提交
+  if (out.length !== instItems.value.length) {
+    quickErr.value = t.qnQuickLen.replace('{n}', out.length).replace('{m}', instItems.value.length)
+    return
+  }
+  instItems.value.forEach((item, i) => { values[item.code] = out[i] })
 }
-// 选到已录入过的 (阶段, 量表, 会话)：预填它的作答，便于更正
+// 选到已录入过的 (阶段, 量表, 会话)：预填它的作答，便于更正（不关联会话的只预填今天的，见 prefillSrc）
 function prefill() {
   clearVals()
-  const e = existing.value
+  const e = prefillSrc.value
   if (e && e.items && typeof e.items === 'object') {
     for (const item of instItems.value) {
       const v = e.items[item.code]
@@ -227,7 +261,8 @@ function prefill() {
   err.value = ''
   lastScores.value = e ? scoresText(e.scores) : ''
 }
-watch([phase, instId, sessionId], prefill)
+// 施测时间也会改变「同一天的哪条条目」：改了日期要重新判断预填（审查 2026-11-26 收尾）
+watch([phase, instId, sessionId, administered], prefill)
 watch(() => data.value, prefill)
 
 async function loadInstruments() {
@@ -256,24 +291,47 @@ async function loadSubject() {
   }
 }
 let subjTimer = null
+// 跳转目标换了受试者时，subject watcher 按目标设阶段 / 会话（而不是回到前测）
+let pendingTarget = null
 watch(subject, (sid) => {
-  // 后测缺省关联这名受试者最近的会话；前测在实验前录入，缺省不关联
-  sessionId.value = phase.value === 'pre' ? '' : (subjectSessions.value[0]?.session_id || '')
+  const tg = pendingTarget
+  pendingTarget = null
+  if (tg && tg.subject === sid) {
+    phase.value = tg.phase
+    sessionId.value = tg.phase === 'pre' ? '' : (tg.session_id || subjectSessions.value[0]?.session_id || '')
+  } else {
+    // 手动换了受试者（审查 2026-11-26）：回到前测、不关联会话。以前沿用上一位的阶段（常是后测）和会话缺省
+    phase.value = 'pre'
+    sessionId.value = ''
+  }
   clearTimeout(subjTimer)
   subjTimer = setTimeout(loadSubject, sid ? 300 : 0)
 })
 watch(phase, (p) => {
+  // 后测缺省关联这名受试者最近的会话；前测在实验前录入，缺省不关联
   if (p === 'pre') sessionId.value = ''
   else if (!sessionId.value) sessionId.value = subjectSessions.value[0]?.session_id || ''
 })
 watch(() => props.operator, (op) => { if (!enteredBy.value) enteredBy.value = op || '' })
-watch(() => props.target?.n, () => {
-  const tg = props.target
-  if (!tg) return
-  subjectRaw.value = tg.subject_id || ''
-  if (tg.phase) phase.value = tg.phase
-  setTimeout(() => { if (tg.session_id != null) sessionId.value = tg.session_id }, 0)   // 等 subject watcher 设完缺省值
-}, { immediate: true })
+function applyTarget(tg) {
+  const sid = normId(tg.subject_id)
+  const ph = Q_PHASES.includes(tg.phase) ? tg.phase : 'pre'
+  const sess = ph === 'pre' ? '' : String(tg.session_id || '')
+  if (sid !== subject.value) {
+    pendingTarget = { subject: sid, phase: ph, session_id: sess }
+    subjectRaw.value = tg.subject_id || ''
+  } else {
+    phase.value = ph
+    sessionId.value = ph === 'pre' ? '' : (sess || subjectSessions.value[0]?.session_id || '')
+  }
+  emit('target-applied')
+}
+watch(() => props.target?.n, () => { if (props.target) applyTarget(props.target) })
+onMounted(() => {
+  // 打开面板：有跳转目标按目标；否则缺省 ⑤ 的受试者 + 前测
+  if (props.target) applyTarget(props.target)
+  else if (props.defaultSubject && !subjectRaw.value) applyTarget({ subject_id: props.defaultSubject, phase: 'pre' })
+})
 
 async function submit() {
   const t = props.T

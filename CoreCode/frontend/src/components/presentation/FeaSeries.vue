@@ -60,7 +60,7 @@
 </template>
 
 <script setup>
-// pilot01 表演表情段的 FEA 时序（tools/build_presentation_assets.py → fea_pilot.json）。
+// pilot01 表演表情段的 blendshape 时序（tools/build_presentation_assets.py → fea_pilot.json）。
 // 颜色取深色分类色板前 5 槽（dataviz validate_palette：深色底 #121317 全部通过）；5 条线 → 图例常驻 + 悬停十字线。
 import { computed, ref } from 'vue'
 import { tr } from '../../presentation/deck.js'

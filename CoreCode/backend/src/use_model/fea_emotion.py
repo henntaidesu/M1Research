@@ -5,7 +5,7 @@ Meta XR Core SDK `OVRPlugin.FaceExpression2` 顺序，即 OpenXR `XrFaceExpressi
 本模块把这些权重按 FACS 动作单元（Ekman）映射到 7 类情绪。
 
 这是**规则式基线**（无需训练即可用）；将来可换成 train_multimodal_fer_vr.ipynb
-训练出的 FEA 分支模型（接口保持 classify_fea(list[70]) -> dict 即可）。
+训练出的 blendshape 分支模型（接口保持 classify_fea(list[70]) -> dict 即可）。
 """
 from . import labels
 

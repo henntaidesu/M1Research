@@ -25,7 +25,7 @@ if __name__ == "__main__":
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
-    ap = argparse.ArgumentParser(description="【旧滑窗链路】训练 FEA 时序情绪预测模型（GRU）；正式评测用 train_trial.py")
+    ap = argparse.ArgumentParser(description="【旧滑窗链路】训练 blendshape 时序情绪预测模型（GRU）；正式评测用 train_trial.py")
     ap.add_argument("dataset", help="切窗数据集目录（含 meta.json + *.npz）")
     ap.add_argument("--loso", action="store_true", help="留一受试者交叉验证（受试者 <3 人时必须）")
     ap.add_argument("--epochs", type=int, default=15)

@@ -176,19 +176,25 @@ def frame_stats(rgb: np.ndarray) -> dict:
     return {"luminance": mean_y, "contrast": contrast, "colorfulness": colorfulness}
 
 
-def video_stats(frames: list, step: int = 4) -> dict:
-    """平均画面统计 + 运动能量（相邻帧亮度绝对差的加权均值，0–1）。"""
+def video_stats(frames: list, step: int = 4, cyclic: bool = True) -> dict:
+    """平均画面统计 + 运动能量（相邻帧亮度绝对差的加权均值，0–1）。
+
+    cyclic=True（循环周期，生成器的用法）：运动能量也算上周期末帧 → 首帧这一步——文件里每个周期都要经过它，
+    以前漏掉了，接缝处的跳变不进 motion（审查 2026-11-26）。"""
     sample = frames[::max(1, step)]
     stats = [frame_stats(f) for f in sample]
     out = {k: float(np.mean([s[k] for s in stats])) for k in stats[0]}
     w = _lat_weights(frames[0].shape[0])
+    luma = lambda f: (0.2126 * f[..., 0] + 0.7152 * f[..., 1] + 0.0722 * f[..., 2]) / 255.0  # noqa: E731
     motion = []
     prev = None
     for f in frames:
-        y = (0.2126 * f[..., 0] + 0.7152 * f[..., 1] + 0.0722 * f[..., 2]) / 255.0
+        y = luma(f)
         if prev is not None:
             motion.append(_wmean(np.abs(y - prev), w))
         prev = y
+    if cyclic and len(frames) > 2:
+        motion.append(_wmean(np.abs(luma(frames[0]) - prev), w))
     out["motion"] = float(np.mean(motion)) if motion else 0.0
     return out
 

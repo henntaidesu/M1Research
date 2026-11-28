@@ -1,7 +1,7 @@
 // QuestFeaCollector.cs
 // 自包含的 VR 数据采集（无需后端/网络）：
 //   在头显里循环展示刺激图（360° 全景 skybox），同时把 Meta Quest Pro 的
-//   70 维 FEA（OVRPlugin.FaceExpression2）+ 时间戳 + 当前图片名 记录到头显本地 CSV，用于训练模型。
+//   70 维 blendshape（OVRPlugin.FaceExpression2）+ 时间戳 + 当前图片名 记录到头显本地 CSV，用于训练模型。
 //
 // 前置：场景里有 OVRCameraRig，且 OVRManager 的 Face Tracking Support = Supported。
 //
@@ -32,7 +32,7 @@ public class QuestFeaCollector : MonoBehaviour
     [Header("采集参数")]
     [Tooltip("每张刺激图停留秒数")]
     public float dwellSeconds = 8f;
-    [Tooltip("FEA 记录频率（帧/秒）")]
+    [Tooltip("blendshape 记录频率（帧/秒）")]
     public float logFps = 10f;
     [Tooltip("图片放完后是否循环")]
     public bool loop = true;

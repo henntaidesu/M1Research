@@ -27,6 +27,13 @@ manifest.json = {release_id, created_ms, allow_unreviewed, line, protocol（prot
     - practice / closing 刺激与正式刺激相同（看过的刺激再做正式试次就不可用了）
 --set-protocol：冻结成功后把 protocol.json 的 stimulus_release 设为该 id（只改这一个键，原子写）。
 --stimulus-dir 默认是本脚本旁边的 Stimulus/（测试时指向临时副本）。只读其他文件，不改 lib/ 与 catalog/。
+
+审查 2026-11-26：
+  - 复制后除了 sha256(副本) == sha256(源)，还核对每个刺激的素材副本与该行的 sha（刺激库 md5 / catalog sha1；
+    头显缓存与开始前检查都按这个 sha 认版本）——计划阶段之后、复制之前文件被替换（生成器又写了一版）时拒绝冻结；
+  - 冻结完成后把 release 里的文件设为只读（防手滑改动；备份也按 manifest 校验）；
+  - --verify <release>：按 manifest.json 重新核对一个已冻结的版本（文件齐全、sha256 / 字节数、素材的 sha、
+    没有 manifest 之外的文件、是否只读），不改任何文件；不通过返回 1。
 """
 import argparse
 import csv
@@ -35,6 +42,7 @@ import json
 import os
 import re
 import shutil
+import stat
 import sys
 import time
 
@@ -150,6 +158,9 @@ def plan_library(stim_dir, role, stim_id, scene, scenes_by_pair):
     meta = read_json(os.path.join(pdir, "meta.json"))
     if not isinstance(meta, dict):
         return None, {}, [f"{role} 刺激 {stim_id}：lib/{pid}/meta.json 不存在或读不出"], False
+    if meta.get("replacing"):                         # 生成器替换文件中断，文件与 meta 可能不一致（审查 2026-11-26）
+        return None, {}, [f"{role} 刺激 {stim_id}：lib/{pid} 处在「替换文件」的中断状态（meta.replacing），"
+                          "先让后端收尾（打开 ③ 生成状态）再冻结"], False
     label = f"{role} {stim_id}"
     if meta.get("qc") == "reject":
         probs.append(f"{label}：该对已被质检剔除（qc=reject）")
@@ -252,10 +263,108 @@ def write_json_atomic(path, obj):
     os.replace(tmp, path)
 
 
+class FreezeError(Exception):
+    """复制后的核对不通过（审查 2026-11-26）：删掉临时目录、什么都不留，返回 1。"""
+
+
+def sha_algo(row):
+    """该行 sha 的算法：catalog 素材 = sha1（同后端 catalog._sha1），刺激库 = md5（meta.sha）。"""
+    return "sha1" if row.get("line") == "catalog" else "md5"
+
+
+def check_row_sha(row, pdir):
+    """素材副本（pdir/<file 的文件名>）的 md5 / sha1 必须等于该行的 sha → 错误说明（通过为 ""）。"""
+    media = os.path.basename(row.get("file") or "")
+    want = str(row.get("sha") or "")
+    if not media or not want:
+        return ""
+    p = os.path.join(pdir, media)
+    if not os.path.isfile(p):
+        return f"{row['stimulus_id']}：素材副本 {media} 不存在"
+    algo = sha_algo(row)
+    got = digest(p, algo)
+    if got != want:
+        return (f"{row['stimulus_id']}：素材副本 {media} 的 {algo} {got} 与该行 sha {want} 对不上"
+                "（文件被替换 / 改过；冻结时出现 = 检查之后、复制之前生成器又写了一版，重新冻结）")
+    return ""
+
+
+def mark_read_only(root):
+    """release 里的文件设为只读（目录不动）→ (设好的个数, 失败的路径)。"""
+    n, bad = 0, []
+    for dirpath, _dirs, files in os.walk(root):
+        for fn in files:
+            p = os.path.join(dirpath, fn)
+            try:
+                os.chmod(p, stat.S_IREAD | stat.S_IRGRP | stat.S_IROTH)
+                n += 1
+            except OSError:
+                bad.append(p)
+    return n, bad
+
+
+def verify_release(stim_dir, rel):
+    """--verify：按 releases/<rel>/manifest.json 重新核对 → 返回码（0 通过 / 1 有问题 / 2 读不出）。"""
+    dest = os.path.join(stim_dir, "releases", rel)
+    man = read_json(os.path.join(dest, "manifest.json"))
+    if not isinstance(man, dict) or not isinstance(man.get("stimuli"), list):
+        print(f"[错误] 读不出 {os.path.join(dest, 'manifest.json')}", file=sys.stderr)
+        return 2
+    problems, listed, n_files = [], {"manifest.json", "manifest.csv"}, 0
+    for r in man["stimuli"]:
+        pid = str(r.get("pair_id") or "")
+        files = r.get("files") if isinstance(r.get("files"), dict) else {}
+        if not pid or not files:
+            problems.append(f"{r.get('stimulus_id')}：manifest 行没有 pair_id / files")
+            continue
+        for name, info in files.items():
+            rp = f"{pid}/{name}"
+            if rp in listed:
+                continue
+            listed.add(rp)
+            p = os.path.join(dest, pid, name)
+            if not os.path.isfile(p):
+                problems.append(f"{rp}：文件不在")
+                continue
+            n_files += 1
+            want = (info or {}).get("sha256") if isinstance(info, dict) else None
+            if not want or digest(p, "sha256") != want:
+                problems.append(f"{rp}：sha256 与 manifest 不符")
+            elif isinstance(info, dict) and info.get("bytes") is not None and os.path.getsize(p) != info["bytes"]:
+                problems.append(f"{rp}：字节数与 manifest 不符")
+        err = check_row_sha(r, os.path.join(dest, pid))
+        if err:
+            problems.append(err)
+    extra, writable = [], []
+    for dirpath, _dirs, fns in os.walk(dest):
+        for fn in fns:
+            p = os.path.join(dirpath, fn)
+            rp = os.path.relpath(p, dest).replace(os.sep, "/")
+            if rp not in listed:
+                extra.append(rp)
+            if os.access(p, os.W_OK):
+                writable.append(rp)
+    if extra:
+        problems.append(f"manifest 之外的文件 {len(extra)} 个：{', '.join(extra[:6])}{'…' if len(extra) > 6 else ''}")
+    print(f"刺激集 {rel}：manifest {len(man['stimuli'])} 个刺激、{n_files} 个文件")
+    if writable:
+        print(f"  [提醒] {len(writable)} 个文件不是只读（{', '.join(writable[:4])}{'…' if len(writable) > 4 else ''}）"
+              "——2026-11-26 以前冻结的版本没设只读，内容核对通过就没问题")
+    if problems:
+        print("\n[核对不通过]", file=sys.stderr)
+        for p in problems:
+            print(f"  - {p}", file=sys.stderr)
+        return 1
+    print("[核对通过] 文件齐全，sha256 / 字节数 / 素材 sha 都与 manifest 一致")
+    return 0
+
+
 def main():
     _utf8_stdout()
     ap = argparse.ArgumentParser(description="冻结刺激集：按当前 protocol 复制刺激文件到 Stimulus/releases/<id>/ 并写 manifest")
-    ap.add_argument("--release", required=True, help="版本 id（字母数字 _ . -，如 r2026_11_25）")
+    ap.add_argument("--release", help="版本 id（字母数字 _ . -，如 r2026_11_25）")
+    ap.add_argument("--verify", metavar="RELEASE",
+                    help="不冻结，只按 manifest 重新核对已冻结的 releases/<RELEASE>/（审查 2026-11-26）")
     ap.add_argument("--set-protocol", action="store_true", help="成功后把 protocol.json 的 stimulus_release 设为该 id")
     ap.add_argument("--allow-unreviewed", action="store_true",
                     help="视频线有没人工复核的视频也冻结（manifest 记 allow_unreviewed: true）")
@@ -264,7 +373,15 @@ def main():
     args = ap.parse_args()
 
     stim_dir = os.path.abspath(args.stimulus_dir)
+    if args.verify:
+        if not SAFE_ID.match(args.verify) or args.verify.startswith("."):
+            print(f"[错误] release id 不合法：{args.verify!r}", file=sys.stderr)
+            return 2
+        return verify_release(stim_dir, args.verify)
     rel = args.release
+    if not rel:
+        print("[错误] 要给 --release <id>（冻结）或 --verify <id>（核对已冻结的版本）", file=sys.stderr)
+        return 2
     if not SAFE_ID.match(rel) or rel.startswith("."):
         print(f"[错误] release id 只能是字母数字 _ . -（1–64 字符，不以 . 开头）：{rel!r}", file=sys.stderr)
         return 2
@@ -329,10 +446,16 @@ def main():
                     if s256 != digest(src, "sha256"):
                         raise OSError(f"复制后校验不一致：{src}")
                     file_info[(pid, name)] = {"sha256": s256, "bytes": os.path.getsize(dst)}
+        sha_errs = []
         for r, (pid, files) in zip(rows, copies):
             r["files"] = {name: file_info[(pid, name)] for name in files}
             media = os.path.basename(r["file"]) if r["file"] else ""
             r["sha256"] = r["files"][media]["sha256"] if media in r["files"] else ""
+            err = check_row_sha(r, os.path.join(tmp, pid))      # 审查 2026-11-26：副本 md5 / sha1 == 该行 sha
+            if err:
+                sha_errs.append(err)
+        if sha_errs:
+            raise FreezeError("\n".join(f"  - {e}" for e in sha_errs))
         manifest = {"release_id": rel, "created_ms": int(time.time() * 1000), "created_by": "freeze_stimuli.py",
                     "allow_unreviewed": bool(args.allow_unreviewed and unreviewed), "unreviewed": unreviewed,
                     "line": line, "protocol": proto, "n_stimuli": len(rows), "stimuli": rows}
@@ -343,11 +466,19 @@ def main():
             for r in rows:
                 w.writerow(["" if r.get(c) is None else r.get(c) for c in CSV_COLS])
         os.replace(tmp, dest)
+    except FreezeError as e:
+        shutil.rmtree(tmp, ignore_errors=True)
+        print(f"\n[拒绝冻结] 复制后的核对不通过（没有留下任何文件）：\n{e}", file=sys.stderr)
+        return 1
     except Exception:
         shutil.rmtree(tmp, ignore_errors=True)
         raise
     total = sum(v["bytes"] for v in file_info.values())
-    print(f"\n[已冻结] {dest}（{len(file_info)} 个文件，{total / 1e6:.1f} MB）")
+    n_ro, ro_bad = mark_read_only(dest)                       # 审查 2026-11-26：冻结后只读
+    print(f"\n[已冻结] {dest}（{len(file_info)} 个文件，{total / 1e6:.1f} MB；{n_ro} 个文件已设为只读）")
+    if ro_bad:
+        print(f"  [警告] {len(ro_bad)} 个文件没能设为只读：{', '.join(ro_bad[:4])}", file=sys.stderr)
+    print(f"  以后可随时核对：python DataSet/MyDataSet/freeze_stimuli.py --verify {rel}")
     if manifest["allow_unreviewed"]:
         print(f"  [注意] 含 {len(unreviewed)} 个没有人工复核的视频（manifest allow_unreviewed: true）")
     if args.set_protocol:

@@ -16,6 +16,10 @@
                           administered_ms, ts_ms, superseded}]}
   同一 (phase, instrument, session_id) 再提交 → 旧条目 superseded=true（附 superseded_by / superseded_ms），新条目追加；
   条目从不删除（转录错误的修改轨迹留着）。
+  审查 2026-11-26：session_id 为空的条目（前测，不关联会话）只取代同一施测日（administered_ms，没有用 ts_ms；
+  后端本地时间的日历日）的空 session_id 条目——以前第二次来访的前测会把第一次来访的前测标成 superseded。
+  别的日子的条目保持有效，所以同一 phase:instrument 可能有多条有效条目（每次来访一条）；summary_of 仍取其中
+  最新（ts_ms）的完整条目，早先来访的前测留在 entries 里（数据脚本 / 人工核对按 administered_ms 区分）。
 """
 import copy
 import json
@@ -232,6 +236,35 @@ def _subject_dir(subject_id: str) -> Path:
     return config.CAPTURE_DIR / sid
 
 
+def _check_not_withdrawn(subject_id: str) -> None:
+    """审查 2026-11-26：撤回同意的受试者不能再录入问卷——录入会 mkdir 重建 Capture/<id>，撤回过的 ID 悄悄回来。
+
+    撤回名单 Capture/_withdrawn.json 里有该 ID（不分大小写），或与名单里某个 ID 归一后相同（p7 / P07 / P-007）
+    → ValueError（400）；该受试者某场会话 review.json 勾了 withdrawn → 同样拒绝。
+    名单文件存在却读不出 → RuntimeError（409）：读不出时不能当成没人撤回（fail closed）。
+    """
+    sid = str(subject_id or "").strip()
+    reg = safe_io.read_withdrawn(config.CAPTURE_DIR)
+    if reg["error"]:
+        raise RuntimeError(f"撤回名单读不出（{reg['error']}）：修好 Capture/{safe_io.WITHDRAWN_FILE} 之前不能录入问卷")
+    if safe_io.withdrawn_match(reg, sid):
+        exact = any(n.lower() == sid.lower() for n in reg["names"])
+        near = None if exact else next((n for n in reg["names"]
+                                        if safe_io.norm_subject(n) == safe_io.norm_subject(sid)), None)
+        same = f"（与撤回名单里的 {near} 归一后相同，视为同一人）" if near else ""
+        raise ValueError(f"受试者 {sid} 已撤回同意{same}：不能再录入问卷（撤回的数据不得重新产生）")
+    low = sid.lower()
+    try:
+        dirs = [d for d in config.CAPTURE_DIR.iterdir() if d.is_dir() and d.name.lower() == low]
+    except OSError:
+        dirs = []
+    for d in dirs:
+        for rp in d.glob("*/review.json"):
+            rv = safe_io.read_json_with_bak(rp)
+            if isinstance(rv, dict) and rv.get("withdrawn") is True:
+                raise ValueError(f"受试者 {sid} 的会话 {rp.parent.name} 复核里已标记撤回同意（withdrawn）：不能再录入问卷")
+
+
 def _load(path: Path, subject_id: str) -> tuple:
     """(数据, 读得出)。文件不存在 → 空数据、True；存在但主文件和 .bak 都读不出 → 空数据、False（不许覆盖）。"""
     if not path.exists() and not safe_io.bak_path(path).exists():
@@ -266,7 +299,10 @@ def _pick(entries: list):
 
 
 def summary_of(entries: list) -> dict:
-    """{"pre:ssq": {complete, scores, ts_ms, entry_id, session_id, version, n_entries}, ...}（只看未被取代的条目）。"""
+    """{"pre:ssq": {complete, scores, ts_ms, entry_id, session_id, version, n_entries}, ...}（只看未被取代的条目）。
+
+    审查 2026-11-26：不关联会话的前测按施测日分别保留（见 submit），同一 phase:instrument 可能有几次来访各一条
+    有效条目；这里仍取最新（ts_ms）的完整条目，n_entries 是有效条目数（含早先来访的），早先的条目仍在 entries 里。"""
     groups = {}
     for e in entries:
         if e.get("superseded"):
@@ -312,10 +348,43 @@ def _opt_ms(v):
     return int(f)
 
 
+def _local_day(ms) -> str:
+    """毫秒时间戳 → 后端本地时间的日历日 "YYYY-MM-DD"；没有 / 不合法返回空串。"""
+    try:
+        v = float(ms)
+        if not math.isfinite(v) or v <= 0:
+            return ""
+        return time.strftime("%Y-%m-%d", time.localtime(v / 1000.0))
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def entry_day(e: dict) -> str:
+    """条目的施测日（审查 2026-11-26）：administered_ms，没有用 ts_ms，按后端本地时间取日历日。"""
+    return _local_day(e.get("administered_ms")) or _local_day(e.get("ts_ms"))
+
+
+def _supersedes(new: dict, old: dict) -> bool:
+    """new 提交后 old 要不要标 superseded（审查 2026-11-26）：同一 (phase, instrument, session_id)、old 还有效；
+    session_id 为空（前测）时还要同一施测日——别的日子（上一次来访）的前测不取代，两条都有效。"""
+    if old.get("superseded"):
+        return False
+    if (old.get("phase"), old.get("instrument"), old.get("session_id") or "") != \
+            (new["phase"], new["instrument"], new["session_id"]):
+        return False
+    if new["session_id"]:
+        return True
+    d_new, d_old = entry_day(new), entry_day(old)
+    return bool(d_new) and d_new == d_old
+
+
 def submit(subject_id: str, body: dict) -> dict:
     """POST /api/stimlib/questionnaires/{subject_id}：{phase, instrument, items, source?, session_id?,
     administered_ms?, entered_by?} → 校验（越界 / 未知题号 ValueError → 400）、计分、追加条目，返回新条目。
-    文件读不出或写不进 → RuntimeError（409），绝不拿空列表覆盖已有录入。"""
+    同一 (phase, instrument, session_id) 的旧条目标 superseded；session_id 为空时只取代同一施测日的（审查 2026-11-26）。
+    文件读不出或写不进 → RuntimeError（409），绝不拿空列表覆盖已有录入。
+    撤回同意的受试者（撤回名单 / 归一后相同的 ID / review withdrawn）→ ValueError（400）；撤回名单读不出 → RuntimeError
+    （409）（审查 2026-11-26）。"""
     body = body or {}
     if not isinstance(body, dict):
         raise ValueError("请求体必须是对象")
@@ -335,6 +404,7 @@ def submit(subject_id: str, body: dict) -> dict:
     administered_ms = _opt_ms(body.get("administered_ms"))
     entered_by = str(body.get("entered_by") or "").strip()[:40]
     d = _subject_dir(subject_id)
+    _check_not_withdrawn(subject_id)               # 审查 2026-11-26：在 mkdir 之前拦住撤回的 ID
     path = d / FILE_NAME
     now = _now_ms()
     entry = {"entry_id": f"{now}-{secrets.token_hex(2)}", "phase": phase, "instrument": defn["id"],
@@ -343,14 +413,13 @@ def submit(subject_id: str, body: dict) -> dict:
              "administered_ms": administered_ms, "ts_ms": now, "superseded": False}
     if defn.get("translation_status"):
         entry["translation_status"] = defn["translation_status"]
-    key = (phase, defn["id"], session_id)
     with _LOCK:
         data, ok = _load(path, d.name)
         if not ok:
             raise RuntimeError(f"{FILE_NAME} 读不出（主文件与 .bak 都坏了），先手工修复再录入")
         for e in data["entries"]:
-            if (not e.get("superseded")
-                    and (e.get("phase"), e.get("instrument"), e.get("session_id") or "") == key):
+            # 审查 2026-11-26：前测（session_id 为空）只取代同一施测日的，见 _supersedes
+            if _supersedes(entry, e):
                 e["superseded"] = True
                 e["superseded_by"] = entry["entry_id"]
                 e["superseded_ms"] = now

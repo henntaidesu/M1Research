@@ -5,7 +5,11 @@ REM  start_relay.bat - laptop RELAY mode (spec v3 P1, see tools\README.md "Conne
 REM
 REM  Starts ONLY the web frontend (Vite, port 9500). No local backend: /api and /health
 REM  are proxied to the server web, so the data path is
-REM      headset (USB tunnel or venue Wi-Fi) - this laptop :9500 - server web :9500 - backend
+REM      headset (USB, adb reverse tcp:9500) - this laptop :9500 - server web :9500 - backend
+REM  The headset view takes the same way: the app POSTs JPEG frames to this laptop's
+REM  /m1view/frame, shown here at /m1view/stream and forwarded to the server web.
+REM  Since 2026-11-26 the headset connects over USB only (Wi-Fi / LAN mode was removed),
+REM  so there is no LAN beacon and no inbound firewall rule is needed.
 REM  The backend and all data stay on the home server.
 REM
 REM  Target (first match wins):
@@ -57,12 +61,22 @@ echo ===========================================================================
 echo  M1 RELAY - web only, no local backend
 echo  /api and /health on this laptop are proxied to: %TARGET%   [from %TARGET_SRC%]
 echo ===========================================================================
+REM Review 2026-11-26: the headset app's built-in server is BackendConfig.ServerUrl = %DEFAULT_TARGET%.
+REM The app never fails over (USB only), so a relay to a DIFFERENT backend means the session's
+REM data goes there; the in-VR connection panel refuses this laptop and quest.ps1 doctor warns.
+if /i not "!TARGET!"=="%DEFAULT_TARGET%" (
+    echo [WARN]  The relay target is not the headset's built-in server %DEFAULT_TARGET%.
+    echo         Formal collection must relay to that server, or the session's data goes to another backend.
+    echo         The in-VR connection panel will refuse this laptop; quest.ps1 doctor reports it.
+)
 
 REM ===================== Node.js / frontend deps =====================
 if exist "%NODE_PORTABLE_DIR%\npm.cmd" set "PATH=%NODE_PORTABLE_DIR%;%PATH%"
 call :check_node
 if errorlevel 1 (
-    echo [ERROR] Node.js 18+ not found. Install the LTS version from https://nodejs.org (do NOT run start.bat on the laptop: it starts a local backend)
+    REM Review 2026-11-26: no parentheses in echo text inside a block - an unescaped ")" ends the
+    REM block early, and the "exit /b 1" below then ran unconditionally, so the relay never started.
+    echo [ERROR] Node.js 18+ not found. Install the LTS version from https://nodejs.org - do NOT run start.bat on the laptop, it starts a local backend.
     exit /b 1
 )
 if not exist "%WEBSITE_DIR%\node_modules\.bin\vite.cmd" (
@@ -131,13 +145,11 @@ del "%AUTH_FILE%" >nul 2>nul
 REM ===================== reminders =====================
 echo.
 echo Notes:
-echo  * Windows Firewall: node.exe must be allowed INBOUND on TCP %WEB_PORT% for the headset over Wi-Fi,
-echo    and outbound UDP 9599 broadcast for the LAN beacon - outbound is allowed by default.
-echo    When Windows asks on the first start, tick BOTH "Private" and "Public" networks:
-echo    venue Wi-Fi is usually classified as Public. Or once, in an administrator prompt:
-echo      netsh advfirewall firewall add rule name="M1 relay web %WEB_PORT%" dir=in action=allow protocol=TCP localport=%WEB_PORT%
-echo  * Venue Wi-Fi often blocks device-to-device traffic (client isolation). If the headset cannot
-echo    find this PC, use USB: powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 up
+echo  * The headset connects over USB only (Wi-Fi / LAN mode was removed on 2026-11-26). Plug it into
+echo    this laptop, then run this in another window and keep that window open for the whole session:
+echo      powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 up
+echo    No inbound firewall rule is needed: the headset reaches this web through the adb tunnel.
+echo  * Headset view: shown on this laptop at http://localhost:%WEB_PORT%/m1view/stream and forwarded to the server web.
 echo  * External venues: a login password MUST be set on the server, see above.
 echo  * Operator page on this laptop: http://localhost:%WEB_PORT%  - log in there, same as on the server.
 echo  * Keep this window open during the session. Ctrl+C stops the relay.
@@ -146,7 +158,12 @@ echo.
 REM ===================== start =====================
 title M1 RELAY - web %WEB_PORT% to %TARGET%
 set "VITE_API_PROXY_TARGET=%TARGET%"
-set "VITE_LAN_BEACON=1"
+REM 2026-11-26: USB only, the LAN beacon (UDP 9599) is no longer enabled; clear a value inherited
+REM from the parent environment
+set "VITE_LAN_BEACON="
+REM Review 2026-11-26: tells vite.config.js this is relay mode, so it refuses a loopback target
+REM (that would store data on this laptop and /m1web.json would say relay=false)
+set "M1_RELAY=1"
 cd /d "%WEBSITE_DIR%"
 call npm run dev
 endlocal

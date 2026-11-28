@@ -21,12 +21,12 @@ trial_class 为 practice（练习）/ closing（结束时的情绪恢复片段�
                  NEU 要求效价 4–6 且唤醒 ≤ 4
     agree        自评 7 类 == 刺激的 target_emotion（从 --catalog 的 <id>.json 读；旧会话 target_emotion
                  列里若本来就是 7 类名也认）
-    reactivity   面部反应度 = 刺激期每帧 Σ|FEA − 注视期均值|（70 维 L1）的均值。注视期取该试次自己的
+    reactivity   面部反应度 = 刺激期每帧 Σ|blendshape − 注视期均值|（70 维 L1）的均值。注视期取该试次自己的
                  [fixation 开始, 进入 stimulus 阶段)——不含等头显确认首帧的加载期（D15）；找不到时用 onset 前 --fix-s 秒
 事件锁定（events.csv 里头显打点的 evt:*，NON_STIM_EVENTS 里的诊断 / 控制打点除外）：
-    evt_peak     事件后 0–3 s 内 L1(FEA − 事件前 1 s 均值) 的峰值（5 帧滑动平均后）减去事件前 1 s 内同一量的均值，
+    evt_peak     事件后 0–3 s 内 L1(blendshape − 事件前 1 s 均值) 的峰值（5 帧滑动平均后）减去事件前 1 s 内同一量的均值，
                  即扣掉噪声底；evt_latency_s 是峰值时刻
-表演段（posed.csv）：每段 Σ|FEA − 静息期均值| 的均值，按提示类别汇总（表演能动到多大，作为自发反应的参照尺度）。
+表演段（posed.csv）：每段 Σ|blendshape − 静息期均值| 的均值，按提示类别汇总（表演能动到多大，作为自发反应的参照尺度）。
             静息期去掉暂停与 App 失焦区间（capture_io.rest_spans）。
             只算可用段（capture_io.posed_usable）：短于 max(200 ms, posed_hold_s × 0.5)（被停止 / 跳过截断）、
             hold 期间暂停过（interrupted / paused_ms 列，旧数据按 events.csv 暂停区间）、长于 posed_hold_s × 1.5 + 0.5 s
@@ -63,7 +63,7 @@ FEA_DIM = 70
 # 头显诊断打点（不是刺激事件）：片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误；
 # v3 控制打点：指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause；与 prepare_trial_dataset 同一集合
 NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
-                   "instructions_done", "subject_pause"}
+                   "instructions_done", "subject_pause", "phase_applied", "door_closed"}
 # 与 prepare_timeline_dataset.py 的 OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2；定义在 capture_io）
 OVR_FACE_EXPRESSIONS = cio.OVR_FACE_EXPRESSIONS
 assert len(OVR_FACE_EXPRESSIONS) == FEA_DIM
@@ -188,7 +188,7 @@ def analyze_session(sdir, subject, cat, args, meta=None, seen_before=None, nonma
         cov = _float(r.get("fea_cov"))
         if cov is None:
             cov = cio.coverage_bins(ts, on, off)        # 不再按名义帧率算（D1）
-        fs, fe, _src = cio.baseline_window(prows, r.get("trial"), on, args.fix_s)
+        fs, fe, _src = cio.baseline_window(prows, r.get("trial"), on, args.fix_s, tail_s=args.fix_tail_s)
         _, bf = window(ts, feats, fs, fe)
         react, react_dims = None, None
         if wf is not None and len(wf) >= MIN_FRAMES and bf is not None and len(bf) >= MIN_FRAMES:
@@ -301,15 +301,26 @@ def _rate(xs):
     return (sum(1 for x in xs if x) / len(xs)) if xs else None
 
 
+STATS_BASIS = {"usable": True}       # main() 按 --all-rated 改；summarize 用
+
+
 def summarize(ts):
-    rated = [t for t in ts if t["rated"]]
-    ok = [t for t in ts if t["quality_ok"]]
     usable = [t for t in ts if t.get("usable")]
+    # 刺激 / 条件层面的评分统计（V/A 均值、命中率、一致率）与反应度默认只用「可用」试次（与训练集同一规则：
+    # quality=ok、attempt=1、已评分、以前没看过）——重看会习惯化、被打断的评分不可靠（审查 2026-11-26）；
+    # --all-rated 退回旧口径（所有已评分 / 所有 quality ok 的试次）。
+    if STATS_BASIS["usable"]:
+        rated = [t for t in usable if t["rated"]]
+        ok = usable
+    else:
+        rated = [t for t in ts if t["rated"]]
+        ok = [t for t in ts if t["quality_ok"]]
     evp = [e["peak"] for t in ts for e in t["evt"]]
     return {
         "n": len(ts), "n_subjects": len({t["subject"] for t in ts}),
-        "rated_pct": len(rated) / len(ts) if ts else None,
-        "ok_pct": len(ok) / len(ts) if ts else None,
+        "rated_pct": sum(1 for t in ts if t["rated"]) / len(ts) if ts else None,
+        "stats_basis": "usable" if STATS_BASIS["usable"] else "all_rated", "n_stats": len(rated),
+        "ok_pct": sum(1 for t in ts if t["quality_ok"]) / len(ts) if ts else None,
         "usable_pct": len(usable) / len(ts) if ts else None,
         "onset_src": dict(Counter(t["onset_src"] for t in ts)),
         "quality": dict(Counter(t.get("quality") or "?" for t in ts)),
@@ -345,27 +356,35 @@ def top_dims(trials, k=5):
     return out
 
 
-def flag_drops(per_stim, stim_class, min_n, drop_hit):
-    """n ≥ min_n 的刺激：hit 率 < drop_hit，或反应度在同 trial_class 下四分位（同类 < 4 个时与全部比）。"""
-    elig = {s: r for s, r in per_stim.items() if r["n"] >= min_n}
+def flag_drops(per_stim, stim_class, min_n, drop_hit, stim_cond=None):
+    """n ≥ min_n 的刺激：hit 率 < drop_hit，或反应度在同 trial_class **同条件**的下四分位（同组 < 4 个时退回同
+    trial_class，再退回全部）。2026-11-26：以前只按 trial_class 比，全部场景都是 immersive，低唤醒 / 中性场景的
+    反应度天然低，按全体下四分位淘汰会系统性删掉这些条件、破坏条件平衡。"""
+    stim_cond = stim_cond or {}
+    # 资格看「参与统计的试次数」：默认 hit / 反应度只用可用试次（STATS_BASIS），n 是全部呈现次数，
+    # 用 n 判资格会让 1–2 个可用试次就触发淘汰建议（审查 2026-11-26 复审）
+    elig = {s: r for s, r in per_stim.items() if (r.get("n_stats", r["n"]) if STATS_BASIS["usable"] else r["n"]) >= min_n}
     reac_all = [r["reactivity"] for r in elig.values() if r["reactivity"] is not None]
     by_cls = defaultdict(list)
+    by_cc = defaultdict(list)
     for s, r in elig.items():
         if r["reactivity"] is not None:
             by_cls[stim_class[s]].append(r["reactivity"])
+            by_cc[(stim_class[s], stim_cond.get(s, ""))].append(r["reactivity"])
     for s, r in per_stim.items():
         r["drop"], r["drop_reason"] = False, ""
         if s not in elig:
-            r["drop_reason"] = f"n<{min_n}"
+            r["drop_reason"] = f"n_stats<{min_n}" if STATS_BASIS["usable"] else f"n<{min_n}"
             continue
         why = []
         if r["hit"] is not None and r["hit"] < drop_hit:
             why.append(f"hit {r['hit']:.2f}<{drop_hit}")
-        ref = by_cls[stim_class[s]] if len(by_cls[stim_class[s]]) >= 4 else reac_all
+        cc = by_cc[(stim_class[s], stim_cond.get(s, ""))]
+        ref = cc if len(cc) >= 4 else (by_cls[stim_class[s]] if len(by_cls[stim_class[s]]) >= 4 else reac_all)
         if r["reactivity"] is not None and len(ref) >= 2:
             q1 = float(np.percentile(ref, 25))
             if r["reactivity"] <= q1:
-                why.append(f"reactivity≤Q1 {q1:.3f}" + ("" if ref is not reac_all else " (all)"))
+                why.append(f"reactivity≤Q1 {q1:.3f}" + (" (同条件)" if ref is cc else ("" if ref is not reac_all else " (all)")))
         r["drop"] = bool(why)
         r["drop_reason"] = "; ".join(why)
     return per_stim
@@ -418,13 +437,18 @@ def main():
     ap.add_argument("--allow-prior-exposure", action="store_true",
                     help="以前的会话里看过的刺激也算可用（默认不算：prior_exposures > 0 → 不可用）")
     ap.add_argument("--fix-s", type=float, default=3.0, help="找不到注视阶段时，用 onset 前多少秒作基线")
+    ap.add_argument("--fix-tail-s", type=float, default=3.0,
+                    help="反应度基线只取注视阶段的最后多少秒（0 = 整个注视阶段；默认 3，与 prepare_trial_dataset 一致）")
     ap.add_argument("--evt-pre-s", type=float, default=1.0)
     ap.add_argument("--evt-post-s", type=float, default=3.0)
     ap.add_argument("--first-attempt-only", action="store_true", help="只统计 attempt=1（默认重看试次也算一次呈现）")
+    ap.add_argument("--all-rated", action="store_true",
+                    help="V/A、命中率、反应度用所有已评分 / quality ok 的试次（默认只用可用试次，与训练集同一规则）")
     ap.add_argument("--min-n", type=int, default=3, help="刺激至少呈现几次才给淘汰建议")
     ap.add_argument("--drop-hit", type=float, default=0.5, help="hit 率低于此值建议淘汰")
     ap.add_argument("--out", help="另存结果：.json = 全部汇总 + 每试次；.csv = 每刺激一行（另写 <stem>_trials.csv）")
     args = ap.parse_args()
+    STATS_BASIS["usable"] = not args.all_rated
     cio.utf8_stdout()
 
     cat = load_catalog(args.catalog)
@@ -474,7 +498,7 @@ def main():
     stim_kind = {t["stim_key"]: t["kind"] for t in trials}
     stim_cond = {t["stim_key"]: t["condition"] for t in trials}
     stim_target = {t["stim_key"]: t["target_emotion"] for t in trials}
-    flag_drops(per_stim, stim_class, args.min_n, args.drop_hit)
+    flag_drops(per_stim, stim_class, args.min_n, args.drop_hit, stim_cond)
     for s, r in per_stim.items():
         r.update(kind=stim_kind[s], trial_class=stim_class[s], condition=stim_cond[s], target_emotion=stim_target[s])
     per_kind = group(trials, lambda t: f"{t['kind']} / {t['trial_class']}")
@@ -529,8 +553,8 @@ def main():
            f"usable = ok 且 attempt == 1 且已评分且以前没看过"
            f"{'（--allow-prior-exposure：以前看过的也算）' if args.allow_prior_exposure else ''}；"
            f"hit：高 ≥ 6、低 ≤ 4，NEU 为 V 4–6 且 A ≤ 4；"
-           f"反应度 = 刺激期 Σ|FEA − 注视基线|（70 维 L1）均值，只算 quality ok 的试次",
-           f"- 淘汰建议：n ≥ {args.min_n} 且（hit < {args.drop_hit:.0%} 或反应度 ≤ 同 trial_class 下四分位）"]
+           f"反应度 = 刺激期 Σ|blendshape − 注视基线|（70 维 L1）均值；V/A、hit、反应度默认只用 usable 试次（--all-rated 用全部已评分 / ok 试次），注视基线取最后 --fix-tail-s 秒",
+           f"- 淘汰建议：n ≥ {args.min_n} 且（hit < {args.drop_hit:.0%} 或反应度 ≤ 同 trial_class 同条件的下四分位）"]
     if sha_warns:
         out.append("- **刺激版本混用**：" + "；".join(sha_warns) + "（「按刺激」表按 `<id>@<sha 前 8 位>` 分行）")
     drops = [s for s, r in per_stim.items() if r["drop"]]
@@ -553,7 +577,7 @@ def main():
         for c, r in tab.items():
             out.append(f"| {c} | " + " | ".join(str(r[k]) for k in l7_cols) + f" | {sum(r.values())} |")
     out.append(md_table("按受试者", per_subj, "subject"))
-    out.append("\n### 各 kind 反应最大的 5 个 blendshape（刺激期 |FEA − 注视基线| 均值）\n")
+    out.append("\n### 各 kind 反应最大的 5 个 blendshape（刺激期 |blendshape − 注视基线| 均值）\n")
     for kind, lst in tops.items():
         out.append(f"- {kind}: " + ", ".join(f"{n} {v:.3f}" for n, v in lst))
     out.append("\n### 事件锁定反应（事件后 0–3 s 峰值 − 事件前 1 s 噪声底）\n")

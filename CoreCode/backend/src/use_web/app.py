@@ -1,4 +1,4 @@
-"""FastAPI 应用：Quest Pro 数据采集（刺激下发 / FEA / 会话 / 自评）+ 模型训练与评测。"""
+"""FastAPI 应用：Quest Pro 数据采集（刺激下发 / blendshape / 会话 / 自评）+ 模型训练与评测。"""
 import asyncio
 import base64
 import binascii
@@ -532,11 +532,13 @@ async def stimlib_items(condition: str = "", qc: str = ""):
 
 @app.post("/api/stimlib/items/{pair_id}/video_review")
 async def stimlib_item_video_review(pair_id: str, body: dict = Body(default=None)):
-    """视频线人工复核：{verdict: "ok"（视频可用）| "reject"（视频剔除）| ""（撤销）, note?}。
-    写 meta.video_review（带当前 sha.video，重新生成后失效），不改整对的 qc；返回该对。"""
+    """视频线人工复核：{verdict: "ok"（视频可用）| "reject"（视频剔除）| ""（撤销）, note?, sha}。
+    写 meta.video_review（带当前 sha.video，重新生成后失效），不改整对的 qc；返回该对。
+    审查 2026-11-26：sha = 页面上显示（操作员看过）的那个视频的 meta.sha.video，必填（缺 → 400）；
+    与当前 sha.video 不一致、或该对处在 meta.replacing 状态 → 409（中文说明），什么都不写。"""
     body = body or {}
     res = _stimlib_call(stimlib_catalog.set_video_review, pair_id, str(body.get("verdict") or ""),
-                        str(body.get("note") or ""))
+                        str(body.get("note") or ""), seen_sha=str(body.get("sha") or ""))
     if res is None:
         return JSONResponse(status_code=404, content={"ok": False, "error": "不存在"})
     return res
@@ -554,6 +556,7 @@ async def stimlib_item_qc(pair_id: str, body: dict = Body(default=None)):
 
 @app.delete("/api/stimlib/items/{pair_id}")
 async def stimlib_item_delete(pair_id: str):
+    """删除一对。实验运行中、或当前流程用到这一对 → 409（library.delete_pair，审查 2026-11-26）。"""
     ok = _stimlib_call(stimlib_library.delete_pair, pair_id)
     return ok if isinstance(ok, JSONResponse) else {"ok": bool(ok)}
 
@@ -663,17 +666,31 @@ async def stimlib_playback_prefetch(body: dict = Body(default=None)):
     return _stimlib_call(stimlib_playback.set_prefetch, ids if ids == "all" else list(ids))
 
 
+def _start_sequence(body: dict):
+    """start_sequence；开始前检查不通过（PreflightFailed）时 400 另附 failed_checks = [{key, level, msg}]
+    （网页据此在强制确认里列出、并把这些 key 放进 force_keys；审查 2026-11-26）。"""
+    try:
+        return stimlib_playback.start_sequence(body)
+    except stimlib_playback.PreflightFailed as e:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e), "failed_checks": e.checks})
+
+
 @app.post("/api/stimlib/sequence/start")
 async def stimlib_sequence_start(body: dict = Body(default=None)):
-    """开始一场实验：{subject_id, kind?, seed?, consent_tier2?, resume_session?, force?, pilot?, subject_info?}。
-    开始前检查有 error 级不通过且没有 force 时返回 400。"""
+    """开始一场实验：{subject_id, kind?, seed?, consent_tier2?, resume_session?, resume_override_reason?, force?,
+    force_keys?, pilot?, subject_info?}。开始前检查有 error 级不通过、且没有被 force + force_keys 越过时返回 400
+    （附 failed_checks）。force_keys：操作员确认过的检查项 key，只越过这些（没带 = 旧调用方，越过全部）。"""
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_playback.start_sequence, body or {}))
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(_start_sequence, body or {}))
 
 
 @app.post("/api/stimlib/sequence/skip")
-async def stimlib_sequence_skip():
-    return _stimlib_call(stimlib_playback.seq_skip)
+async def stimlib_sequence_skip(body: dict = Body(default=None)):
+    """跳过：{phase?, index?, phase_started_ms?} = 网页显示并让操作员确认的阶段 / 试次号 / 阶段开始时刻；
+    与当前状态不一致 → 409，什么都不做（审查 2026-11-26）。不带 = 不校验（旧调用方）。"""
+    body = body or {}
+    return _stimlib_call(stimlib_playback.seq_skip, phase=body.get("phase"), index=body.get("index"),
+                         phase_started_ms=body.get("phase_started_ms"))
 
 
 @app.get("/api/stimlib/sequence/items")
@@ -816,7 +833,7 @@ async def stimlib_questionnaires_get(subject_id: str):
 async def stimlib_questionnaires_post(subject_id: str, body: dict = Body(default=None)):
     """录入一份问卷：{phase: pre|post|other, instrument, items: {code: 值}, source?: paper|tablet|operator,
     session_id?, administered_ms?, entered_by?}。越界 / 未知题号 → 400；同一 (phase, instrument, session_id)
-    的旧条目标 superseded。返回新条目（含 scores / missing / complete）。"""
+    的旧条目标 superseded（session_id 为空的前测只取代同一施测日的，审查 2026-11-26）。返回新条目（含 scores / missing / complete）。"""
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(
         executor, lambda: _stimlib_call(stimlib_questionnaires.submit, subject_id, body or {}))
@@ -843,7 +860,8 @@ async def stimlib_backup_start(body: dict = Body(default=None)):
                 "ok": False, "error": f"只能选 conf.ini [backup] targets 里配置的目标：{', '.join(bad)}"})
         targets = [conf[k] for k in keys]
     loop = asyncio.get_event_loop()
-    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_backup.start, targets))
+    full = bool((body or {}).get("full"))            # 完整校验：重新比对目标文件内容（审查 2026-11-26）
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_backup.start, targets, full))
 
 
 @app.get("/api/stimlib/backup/status")
@@ -855,7 +873,7 @@ async def stimlib_backup_status():
 
 @app.post("/api/stimlib/fea")
 async def stimlib_fea(body: dict = Body(default=None)):
-    """头显批量 FEA（StimulusPlayer，逐帧采样，每秒一批，附 batch_id 与时钟偏移；行格式见约定 1.4）。"""
+    """头显批量 blendshape（StimulusPlayer，逐帧采样，每秒一批，附 batch_id 与时钟偏移；行格式见约定 1.4）。"""
     stimulus_control.mark_seen()
     return _stimlib_call(stimlib_playback.record_fea_batch, body or {})
 
@@ -1044,14 +1062,14 @@ async def rtc_bye():
     return rtc_signal.bye()
 
 
-# ── Quest Pro 头显 FEA（70 维混合形状）→ 情绪 ─────────────────────
-# 机内摄像头不开放原始图像，头显侧（Unity/Meta XR Core SDK）把 70 维 FEA
+# ── Quest Pro 头显 blendshape（70 维混合形状）→ 情绪 ─────────────────────
+# 机内摄像头不开放原始图像，头显侧（Unity/Meta XR Core SDK）把 70 维 blendshape
 # 推到这里；后端分类后，前端「微情感生成」页轮询 /api/fea/latest 取用。
 _latest_fea: dict = {"data": None}
-# 「情感偏好生成」页正在采集的活动会话；非空时每帧 FEA 同时写入 PG 时间轴。
+# 「情感偏好生成」页正在采集的活动会话；非空时每帧 blendshape 同时写入 PG 时间轴。
 _affect_active: dict = {
     "session_id": None, "subject_id": None,
-    # 本次会话真正落库的 FEA 帧数与最后一帧时间，供网页实时显示采集是否在动
+    # 本次会话真正落库的 blendshape 帧数与最后一帧时间，供网页实时显示采集是否在动
     "fea_rows": 0, "last_fea_ms": None,
 }
 
@@ -1064,7 +1082,7 @@ def _emotions_en(result: dict) -> dict:
 
 @app.post("/api/fea")
 async def fea_ingest(body: dict = Body(default=None)):
-    """接收 Quest Pro 的一帧 FEA：{"blendshapes":[70], "timestamp_ms"?:int}（旧版 63 维补 0）。
+    """接收 Quest Pro 的一帧 blendshape：{"blendshapes":[70], "timestamp_ms"?:int}（旧版 63 维补 0）。
 
     若「情感偏好生成」页有活动采集会话，则该帧（70 维 blendshape + 情绪 + 时间戳）
     同时写入 Postgres 时间轴，供后续训练情绪预测模型。
@@ -1096,11 +1114,11 @@ async def fea_ingest(body: dict = Body(default=None)):
         try:
             await loop.run_in_executor(executor, lambda: csv_store.insert_fea(sid, [row]))
             # 落库计数：网页据此显示「本次采集已入库 N 帧」。没有它就会重演
-            # 「37 个会话、0 帧 FEA，一周后查库才发现」——采集期间必须当场看得见。
+            # 「37 个会话、0 帧 blendshape，一周后查库才发现」——采集期间必须当场看得见。
             _affect_active["fea_rows"] += 1
             _affect_active["last_fea_ms"] = ts
         except RuntimeError as e:
-            logger.warning("FEA 写入 CSV 失败: %s", e)
+            logger.warning("blendshape 写入 CSV 失败: %s", e)
     return result
 
 
@@ -1115,7 +1133,7 @@ def _capture_state() -> dict:
 
 @app.get("/api/fea/latest")
 async def fea_latest():
-    """前端取最近一帧 FEA 情绪；无数据时 success=False。附带本次采集的入库进度。"""
+    """前端取最近一帧 blendshape 情绪；无数据时 success=False。附带本次采集的入库进度。"""
     data = _latest_fea["data"]
     if not data:
         return {"success": False, "faces": [], "capture": _capture_state()}
@@ -1125,7 +1143,7 @@ async def fea_latest():
     ], "capture": _capture_state()}
 
 
-# ── FEA 时序闭环采集：会话记录（头显 Unity 经 LAN 推四路时序）─────────
+# ── blendshape 时序闭环采集：会话记录（头显 Unity 经 LAN 推四路时序）─────────
 # 任务书 Docs/任务书_VR微情感时序采集与情绪预测.md 的 M-B。
 @app.post("/api/session/start")
 async def session_start(body: dict = Body(default=None)):
@@ -1255,8 +1273,8 @@ async def prompt_scene(body: dict = Body(default=None)):
     return {"ok": True, **result}
 
 
-# ── 情感偏好生成闭环：采集会话 + FEA 时间轴 + 生成图偏好（Postgres/pgvector）──
-# 前端「情感偏好生成」页：点开始→建会话并开始采集 FEA 时间轴；每生成一张图，
+# ── 情感偏好生成闭环：采集会话 + blendshape 时间轴 + 生成图偏好（Postgres/pgvector）──
+# 前端「情感偏好生成」页：点开始→建会话并开始采集 blendshape 时间轴；每生成一张图，
 # 测量随后的情绪反应判定是否「喜欢」，连同生成时的情绪情境向量写入 PG；据此
 # 相似度检索用户在相似情绪下喜欢过的图，闭环推动后续生成。
 @app.get("/api/affect/status")
@@ -1323,7 +1341,7 @@ async def affect_selfreport(body: dict = Body(default=None)):
     请求体 {"session_id"?, "rows":[{ts_ms, image_id?, label7, valence?, arousal?, source?}]}
     也接受单条形式 {"label7": ..., ...}（自动包成一行），方便头显直接上报。
 
-    这是 PG 链路唯一独立于 FEA 的真值来源：没有它，采到的时间轴只能配与 X 同源的
+    这是 PG 链路唯一独立于 blendshape 的真值来源：没有它，采到的时间轴只能配与 X 同源的
     规则标签，无法用于训练情绪预测模型。
     """
     if (err := _require_pg()) is not None:

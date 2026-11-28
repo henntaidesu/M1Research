@@ -92,7 +92,7 @@ IMAGE_DIR.mkdir(parents=True, exist_ok=True)
 # ── 刺激库：图片线 / 视频线成对生成 + 头显播放 + 方案对比（use_stimlib）──────
 # 放在 IMAGE_DIR 下，复用 /api/stimulus/files 静态服务（头显下载路径已在登录放行清单里）。
 # lib/<pair_id>/{pano.png, still.jpg, video.mp4, thumb.jpg, meta.json}
-# lib/ratings.csv：每次呈现后的自评；lib/runs/<run_id>/：一次播放序列的事件与 FEA
+# lib/ratings.csv：每次呈现后的自评；lib/runs/<run_id>/：一次播放序列的事件与 blendshape
 STIMLIB_DIR = IMAGE_DIR / "lib"
 STIMLIB_DIR.mkdir(parents=True, exist_ok=True)
 # 后端直连 ComfyUI（批量生成在后端跑，不依赖浏览器开着）
@@ -165,8 +165,8 @@ TRAIN_DEFAULTS = {
     "num_workers": 8,  # 多进程并行解码喂 GPU；Windows 下如遇兼容问题可调回 0
 }
 
-# ── FEA 时序闭环采集 + 情绪预测（任务书_VR微情感时序采集与情绪预测.md）──────
-# Quest Pro 70 维 FEA blendshape 维度（Meta XR Core SDK OVRPlugin.FaceExpression2 顺序，
+# ── blendshape 时序闭环采集 + 情绪预测（任务书_VR微情感时序采集与情绪预测.md）──────
+# Quest Pro 70 维 blendshape 维度（Meta XR Core SDK OVRPlugin.FaceExpression2 顺序，
 # 真源见 use_model/fea_emotion.OVR_FACE_EXPRESSIONS；旧版 63 维数据入库前补 0 到 70）
 FEA_DIM = 70
 # 头显 Unity 经 LAN 推来的会话时序按 <subject_id>/<session_id>/ 落盘于此
@@ -182,7 +182,7 @@ PREDICT_CHECKPOINT_DIR.mkdir(parents=True, exist_ok=True)
 AFFECT_DATA_DIR = Path(os.getenv("AFFECT_DATA_DIR", str(MY_DATASET_DIR / "AffectData")))
 
 # ── 情感偏好生成闭环默认参数 ──────────────────────────────────────────
-# 生成一张图后，测量随后 reaction_window_s 秒内的 FEA 情绪反应；正向情绪
+# 生成一张图后，测量随后 reaction_window_s 秒内的 blendshape 情绪反应；正向情绪
 # （happy/surprise 减去 sad/angry/fear/disgust）均值 ≥ like_threshold 记为「喜欢」。
 AFFECT_REACTION_WINDOW_S = float(os.getenv("AFFECT_REACTION_WINDOW_S", "6"))
 AFFECT_LIKE_THRESHOLD = float(os.getenv("AFFECT_LIKE_THRESHOLD", "0.15"))

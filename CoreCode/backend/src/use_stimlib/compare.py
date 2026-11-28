@@ -11,9 +11,18 @@
   fea_expr    刺激期相对本试次注视基线的面部表情变化量（70 维去掉眼球朝向与舌头后的平均绝对偏移）
   sd_v / sd_a 同一刺激跨受试者的自评标准差（越小越一致）
 低层特征（亮度、对比度、色彩度、运动）一并列出：两条线应只在运动上不同，否则比较有混淆。
+
+纳入哪些评分（审查 2026-11-26）：ratings.csv 也收正式 / 试运行 / 常模会话的评分，而且没有 kind / attempt 列。
+正式采集用视频线后，视频那一边会被正式会话的评分主导（另一批受试者、另一种会话情境），比较就不是同类相比。
+所以默认只用 meta.kind == "compare" 的会话（按 ratings.csv 的 run_id = session_id 找到 Capture/<受试者>/<会话>），
+去掉撤回同意（Capture/_withdrawn.json 或 review.withdrawn）与复核排除（review.exclude）的受试者，
+并且每名受试者每个全景只取**第一次**呈现（「both」组或重看时的第二次呈现受前一次影响）。
+include_protocol=True 时退回旧口径（所有会话的评分），只作参考。
 """
 import csv
 import itertools
+import json
+import re
 from collections import defaultdict
 
 import numpy as np
@@ -100,14 +109,78 @@ def _mean(xs):
     return float(np.mean(xs)) if xs else None
 
 
-def compare(include_manual: bool = False) -> dict:
+def _read_json(path):
+    try:
+        with open(path, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _norm_subject(sid: str) -> str:
+    """近似受试者 ID 归一：小写 → 切成连续字母段 / 连续数字段（其它字符都是分隔符）→ 数字段去前导零（全零留 "0"）
+    → 用 "_" 连接（p7 / P07 / P-007 → "p_7"；P1-2 → "p_1_2" ≠ P12 → "p_12"，审查 2026-11-26）。
+    与 safe_io.norm_subject、playback._norm_subject、capture_io._norm_subject、withdraw_subject.norm_subject
+    同一规则，改一处同步其余。"""
+    toks = re.findall(r"[a-z]+|[0-9]+", str(sid or "").lower())
+    return "_".join(t if t[0].isalpha() else (t.lstrip("0") or "0") for t in toks)
+
+
+def _session_index() -> dict:
+    """{session_id: {kind, subject, excluded}}：扫 Capture/<受试者>/<会话>/meta.json 与 review.json。"""
+    out = {}
+    root = config.CAPTURE_DIR
+    reg = _read_json(root / "_withdrawn.json") or {}
+    items = reg.get("subjects", reg) if isinstance(reg, dict) else reg
+    withdrawn = set()
+    for e in items if isinstance(items, list) else []:
+        sid = e.get("subject_id") if isinstance(e, dict) else e
+        if sid:
+            withdrawn.add(_norm_subject(sid))
+    try:
+        subj_dirs = [d for d in root.iterdir() if d.is_dir() and not d.name.startswith("_")]
+    except OSError:
+        return out
+    for sd in subj_dirs:
+        for md in sd.glob("*/meta.json"):
+            m = _read_json(md) or {}
+            rv = _read_json(md.parent / "review.json") or {}
+            out[md.parent.name] = {
+                "kind": str(m.get("kind") or "protocol"), "subject": sd.name,
+                "excluded": bool(rv.get("exclude") is True or rv.get("withdrawn") is True
+                                 or _norm_subject(sd.name) in withdrawn)}
+    return out
+
+
+def compare(include_manual: bool = False, include_protocol: bool = False) -> dict:
     pairs = {m["pair_id"]: m for m in library.list_pairs()}
     fea = _fea_expr_by_trial()
+    sessions = _session_index()
+    skipped = defaultdict(int)
+    first_seen = set()             # (受试者归一键, pair_id)：只取每名受试者每个全景的第一次呈现
 
     pres = []        # 每次呈现一行
-    for r in library.read_ratings():
-        if r.get("run_id") == "manual" and not include_manual:
-            continue
+    for r in sorted(library.read_ratings(), key=lambda r: int(r.get("ts_ms") or 0)):
+        if r.get("run_id") == "manual":
+            if not include_manual:
+                continue
+        elif not include_protocol:
+            info = sessions.get(r.get("run_id") or "")
+            if info is None:
+                skipped["session_not_found"] += 1
+                continue
+            if info["kind"] != "compare":
+                skipped[f"kind:{info['kind']}"] += 1
+                continue
+            if info["excluded"]:
+                skipped["excluded_or_withdrawn"] += 1
+                continue
+        key = (_norm_subject(r.get("subject_id")), r.get("pair_id") or "")
+        if not include_protocol and r.get("run_id") != "manual":
+            if key in first_seen:
+                skipped["not_first_exposure"] += 1
+                continue
+            first_seen.add(key)
         cond = r.get("condition")
         if cond not in conditions.CONDITION_KEYS or r.get("line") not in library.LINES:
             continue
@@ -187,7 +260,9 @@ def compare(include_manual: bool = False) -> dict:
     }
 
     return {"lines": lines, "paired": paired, "lowlevel_diff": ll_diff, "by_scene": scene_summary,
-            "n_ratings": len(pres), "verdict": _verdict(lines, paired)}
+            "n_ratings": len(pres), "verdict": _verdict(lines, paired),
+            "inclusion": {"basis": "all_sessions" if include_protocol else "compare_sessions_first_exposure",
+                          "skipped": dict(skipped)}}
 
 
 def _verdict(lines: dict, paired: dict) -> list:

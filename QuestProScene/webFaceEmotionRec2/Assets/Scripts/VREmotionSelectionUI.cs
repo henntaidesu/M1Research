@@ -73,7 +73,7 @@ public class VREmotionSelectionUI : MonoBehaviour
     [Tooltip("轮询间隔（秒）。同一请求顺带取回「下一张」的生成进度，压小些进度条更跟手")]
     public float livePollSeconds = 0.5f;
     [Tooltip("选完情绪后把它作为「时间轴自评」POST 到 /api/affect/selfreport。"
-             + "这是 PG 链路唯一独立于 FEA 的真值来源，关掉就无法训练情绪预测模型。")]
+             + "这是 PG 链路唯一独立于 blendshape 的真值来源，关掉就无法训练情绪预测模型。")]
     public bool reportSelfToBackend = true;
 
     private static readonly string[] EmotionKeys =
@@ -733,8 +733,8 @@ public class VREmotionSelectionUI : MonoBehaviour
     }
 
     // ── PG 时间轴自评上报 ───────────────────────────────────────────
-    // 用户点选的情绪是**唯一独立于 FEA 的真值**：规则式 classify_fea 与 FEA 同源
-    // （y=f(X)），不能既当输入又当标签。不上报的话，PG 链路采到的 FEA 时间轴
+    // 用户点选的情绪是**唯一独立于 blendshape 的真值**：规则式 classify_fea 与 blendshape 同源
+    // （y=f(X)），不能既当输入又当标签。不上报的话，PG 链路采到的 blendshape 时间轴
     // 只有信号没有真值，无法用于训练情绪预测模型。
     // 与 CaptureSample（静态图数据集）并行，互不替代。
     private IEnumerator PostSelfReport(string label7)

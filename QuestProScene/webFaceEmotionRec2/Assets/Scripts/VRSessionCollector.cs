@@ -1,7 +1,7 @@
 // VRSessionCollector.cs
-// FEA 时序闭环采集的头显编排脚本（任务书 docs/任务书_VR微情感时序采集与情绪预测.md 的 M-A）。
+// blendshape 时序闭环采集的头显编排脚本（任务书 docs/任务书_VR微情感时序采集与情绪预测.md 的 M-A）。
 // 一个脚本串起 A1–A4：
-//   A1 高帧率采 70 维 FEA（OVRPlugin.FaceExpression2）+ 眼动/注视（默认 60Hz），入队 SessionUploader。
+//   A1 高帧率采 70 维 blendshape（OVRPlugin.FaceExpression2）+ 眼动/注视（默认 60Hz），入队 SessionUploader。
 //   A2 刺激「实时下发」：运行时从后端 /api/stimulus/images 拉全景贴图设为 Skybox
 //      （拉取失败回退 Resources/stimulus）。
 //   A3 每张图后自评：7 类情绪 + SAM（valence/arousal 各 1–9）+ 确定，世界空间面板手柄射线点选。
@@ -36,7 +36,7 @@ public class VRSessionCollector : MonoBehaviour
     [Header("采集参数")]
     public string subjectId = "p01";
     public UiLanguage language = UiLanguage.Japanese;
-    [Tooltip("FEA/gaze 采样帧率（微表情需高帧率，目标 60）")]
+    [Tooltip("blendshape/gaze 采样帧率（微表情需高帧率，目标 60）")]
     public float feaRateHz = 60f;
     [Tooltip("从后端拉哪个情绪的刺激（留空=全部）")]
     public string stimulusEmotionFilter = "";
@@ -107,7 +107,7 @@ public class VRSessionCollector : MonoBehaviour
         yield return LoadStimuli();                      // A2 实时下发（后端→回退 Resources）
         BuildPanel();                                    // A3 自评面板
         _running = true;
-        StartCoroutine(SampleLoop());                    // A1 高帧率 FEA+gaze
+        StartCoroutine(SampleLoop());                    // A1 高帧率 blendshape+gaze
         ShowNextStimulus();
     }
 

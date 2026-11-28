@@ -39,7 +39,7 @@ public class MimicryClipPresenter : IStimulusPresenter
             catch (System.Exception e) { Debug.LogWarning($"[StimPlayer] mimicry params_json 无法解析：{e.Message}"); }
         }
         if (!spec.HasMedia) { ctx.Fail("mimicry stimulus has no url"); yield break; }
-        yield return ctx.Cache.Ensure(spec);
+        yield return ctx.Cache.Ensure(spec, () => _ended);   // 被丢掉（End）时中止下载，不挡下一个刺激
         if (_ended) yield break;
         string path = ctx.CachePath;
         if (!File.Exists(path))

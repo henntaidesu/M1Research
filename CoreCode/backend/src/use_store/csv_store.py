@@ -4,7 +4,7 @@
 
   <AFFECT_DATA_DIR>/<测试者名>/
       sessions.csv                   该测试者的采集会话（session_id, 起止, meta）
-      <session_id>_fea.csv           FEA 时间轴：ts_ms, f0..f69, 7 类情绪概率, dominant, source
+      <session_id>_fea.csv           blendshape 时间轴：ts_ms, f0..f69, 7 类情绪概率, dominant, source
       <session_id>_selfreport.csv    受试者自评：ts_ms, image_id, label7, valence, arousal, source
       images.csv                     生成图偏好：7 维情绪情境 + 提示词 + 反应 + 是否喜欢
       seeds.csv                      种子档案：自填先验 + 闭环实测累计
@@ -165,14 +165,14 @@ def stop_session(session_id: str) -> dict:
 
 # ── 写入 ──────────────────────────────────────────────────────────────
 def insert_fea(session_id: str, rows: list) -> int:
-    """批量写 FEA 时间轴。rows: [{ts_ms, blendshapes?[70], emotions?, dominant?, source?}]。"""
+    """批量写 blendshape 时间轴。rows: [{ts_ms, blendshapes?[70], emotions?, dominant?, source?}]。"""
     now = int(time.time() * 1000)
     prepared = []
     skipped = 0
     for r in rows or []:
         bs = r.get("blendshapes")
         if bs is not None and len(bs) != FEA_DIM:
-            skipped += 1        # 错维 FEA：跳过而非写空列损坏时间轴
+            skipped += 1        # 错维 blendshape：跳过而非写空列损坏时间轴
             continue
         emo = _context_from_emotions(r.get("emotions"))
         prepared.append(
@@ -181,7 +181,7 @@ def insert_fea(session_id: str, rows: list) -> int:
             + ([round(x, 5) for x in emo] if emo is not None else [""] * len(EMOTION_ORDER))
             + [_num(r.get("dominant")), _num(r.get("source"))])
     if skipped:
-        logger.warning("insert_fea: 跳过 %d 行错误维度 FEA（期望 %d 维）", skipped, FEA_DIM)
+        logger.warning("insert_fea: 跳过 %d 行错误维度 blendshape（期望 %d 维）", skipped, FEA_DIM)
     if not prepared:
         return 0
     with _LOCK:
@@ -193,7 +193,7 @@ def insert_fea(session_id: str, rows: list) -> int:
 def insert_selfreport(session_id: str, rows: list) -> int:
     """批量写受试者自评。rows: [{ts_ms, image_id?, label7, valence?, arousal?, source?}]。
 
-    自评是**唯一独立于 FEA 的真值来源**：规则式 classify_fea 与 FEA 同源，不能既当输入
+    自评是**唯一独立于 blendshape 的真值来源**：规则式 classify_fea 与 blendshape 同源，不能既当输入
     又当标签。label7 非法的行拒绝写入，避免污染标签空间。
     """
     now = int(time.time() * 1000)

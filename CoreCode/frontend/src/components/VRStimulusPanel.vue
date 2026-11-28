@@ -236,7 +236,7 @@
           <span :class="{ 'meta-bad': loopRunning && capture.rows === 0 }">采集：{{ capture.rows }} 帧</span>
         </div>
         <p v-if="loopRunning && capture.rows === 0" class="status-msg msg-error">
-          正在生成，但**一帧 FEA 都没入库** —— 头显没在推数据。检查：头显里应用是否打开、Quest Pro 面部追踪权限是否开启。这样采下去只会得到空会话。
+          正在生成，但**一帧 blendshape 都没入库** —— 头显没在推数据。检查：头显里应用是否打开、Quest Pro 面部追踪权限是否开启。这样采下去只会得到空会话。
         </p>
         <svg class="intensity-curve" viewBox="0 0 280 60" preserveAspectRatio="none">
           <line x1="0" :y1="60 - targetIntensity * 60" x2="280" :y2="60 - targetIntensity * 60" class="target-line" />
@@ -281,15 +281,16 @@
       <div class="view-col">
         <div class="view-col-title">{{ locale.stimulus.hsViewTitle }}</div>
         <div class="hs-view-box">
-          <!-- 画面由头显 WebRTC 直推到本浏览器，不经过后端 -->
-          <video
+          <!-- 头显经 USB 推到本机网页的 JPEG 流（/m1view/stream），不经后端 -->
+          <img
+            v-if="headsetViewSrc"
             v-show="headsetViewLive"
-            ref="headsetVideo"
+            v-stop-stream
+            :src="headsetViewSrc"
             class="hs-view-img"
-            autoplay
-            muted
-            playsinline
-          ></video>
+            alt=""
+            @error="headsetLink.reconnect()"
+          />
           <span v-if="!headsetViewLive" class="hs-view-waiting">{{ headsetViewHint }}</span>
         </div>
       </div>
@@ -381,7 +382,7 @@ import {
 } from '../api/comfyuiApi.js'
 import { saveStimulusImage, reportStimulusProgress } from '../api/vrStimulus.js'
 import { getHeadsetPresence } from '../api/headset.js'
-import { createHeadsetViewLink } from '../api/headsetRtc.js'
+import { createHeadsetViewLink, vStopStream } from '../api/headsetView.js'
 import { fetchFeaLatest, startSession as startAffectSession, stopSession as stopAffectSession, recordImage, generateScenePrompt,
   listSeeds, addSeed, deleteSeed, observeSeed } from '../api/affect.js'
 // 懒加载：three.js 仅在打开 360 查看器时才按需加载，保持首屏包体积
@@ -591,7 +592,7 @@ const dbWarn = ref('')                 // 入库失败提示（闭环照跑，�
 const pushWarn = ref('')
 const loopSessionId = ref('')
 const latestIntensity = ref(0)
-// 本次采集真正入库的 FEA 帧数（后端随 /api/fea/latest 一起返回）。
+// 本次采集真正入库的 blendshape 帧数（后端随 /api/fea/latest 一起返回）。
 // 之前 37 个会话一帧没采到却毫无提示，一周后查库才发现——这个计数就是防这个的。
 const capture = reactive({ rows: 0, lastMs: null })
 const intensitySeries = reactive([])   // 目标情绪强度随时间的曲线点 [{ v }]
@@ -680,7 +681,7 @@ async function pollControl() {
   } catch { /* 忽略单次失败 */ }
 }
 
-// 从最近一帧 FEA 取「当前所选目标情绪」的分数（归一化到 0–1）
+// 从最近一帧 blendshape 取「当前所选目标情绪」的分数（归一化到 0–1）
 function targetScore(data) {
   if (!data?.success || !data.faces?.length) return null
   const em = data.faces[0].emotions || {}
@@ -866,7 +867,7 @@ async function runLoop() {
     loopStep.value++
     loopStatus.value = `已展示第 ${loopStep.value} 张（level ${level}/5）· 采集情绪反应中…`
     pushProgress(false, 'watching')       // 观看窗内头显不显示进度条
-    // 观看/测量窗：让 FEA 在当前图上累积后再生成下一张
+    // 观看/测量窗：让 blendshape 在当前图上累积后再生成下一张
     windowBuf = []
     windowLastTs = null
     await sleep(Math.max(2, Number(measureWindowSec.value) || 6) * 1000)
@@ -1002,21 +1003,19 @@ async function refreshHeadset() {
   }
 }
 
-// ── 头显用户视角预览（WebRTC 点对点，画面不经后端）─────────────────
-// 不依赖 headset.ok：那是 USB/adb 的状态，而外网场景下头显本来就不走数据线。
-const headsetVideo = ref(null)
-const headsetViewState = ref('idle')      // idle|waiting|connecting|live|failed
+// ── 头显用户视角预览（经 USB：头显 → 本机网页 /m1view → 本浏览器，画面不经后端，见 api/headsetView.js）──
+const headsetViewSrc = ref('')
+const headsetViewState = ref('idle')      // idle|waiting|live|auth|unsupported|failed
 const headsetViewLive = computed(() => headsetViewState.value === 'live')
 const headsetViewHint = computed(() =>
-  headsetViewState.value === 'connecting' ? props.locale.stimulus.hsViewConnecting
-    : headsetViewState.value === 'failed' ? props.locale.stimulus.hsViewFailed
-      : props.locale.stimulus.hsViewWaiting,
+  headsetViewState.value === 'auth' ? props.locale.stimulus.hsViewAuth
+    : headsetViewState.value === 'unsupported' ? props.locale.stimulus.hsViewUnsupported
+      : headsetViewState.value === 'failed' ? props.locale.stimulus.hsViewFailed
+        : props.locale.stimulus.hsViewWaiting,
 )
 
 const headsetLink = createHeadsetViewLink({
-  onStream(stream) {
-    if (headsetVideo.value) headsetVideo.value.srcObject = stream
-  },
+  onSrc(s) { headsetViewSrc.value = s },
   onState(s) { headsetViewState.value = s },
 })
 

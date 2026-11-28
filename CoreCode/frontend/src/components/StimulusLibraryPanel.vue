@@ -14,7 +14,7 @@
           <span class="conn-dot"></span>{{ hsOnline ? T.hsOnline : T.hsOffline }}<template v-if="hsOnline && hs.transport"> · {{ transportText }}</template>
         </span>
         <span class="conn-badge" :class="feaOk ? 'conn-ok' : 'conn-off'" :title="feaDetail">
-          <span class="conn-dot"></span>FEA {{ feaText }}
+          <span class="conn-dot"></span>blendshape {{ feaText }}
         </span>
         <span v-if="pb.auto_pause_reason && pb.mode === 'sequence'" class="conn-badge conn-off"><span class="conn-dot"></span>{{ pb.auto_pause_reason === 'subject_request' ? T.subjectPauseTitle : T.autoPauseTitle }}</span>
       </div>
@@ -227,7 +227,7 @@
               <div class="thumb-wrap">
                 <!-- 正在给这一对重新生成视频时不播旧视频：开着的连接会挡住新文件替换（Windows） -->
                 <video v-if="inlineVid === m.pair_id && hasVideo(m) && !isGenCur(m)" :src="pairUrl(m, 'video')" :poster="pairUrl(m, 'thumb')"
-                       class="thumb" autoplay loop muted playsinline @click="videoSrc = pairUrl(m, 'video')"></video>
+                       class="thumb" autoplay loop muted playsinline @click="openVideo(m)"></video>
                 <img v-else-if="m.urls.thumb" :src="pairUrl(m, 'thumb')" class="thumb" @click="panoSrc = pairUrl(m, 'still')" />
                 <button v-if="hasVideo(m) && !isGenCur(m)" class="thumb-play" :title="T.vidPreview"
                         @click="inlineVid = inlineVid === m.pair_id ? null : m.pair_id">{{ inlineVid === m.pair_id ? '■' : '▶' }}</button>
@@ -237,8 +237,10 @@
                   <button class="mini accent" :disabled="m.qc === 'reject'" @click="choose(s, m)">
                     {{ s.selected_pair === m.pair_id ? '✓ ' + T.chosen : T.choose }}</button>
                   <button class="mini" @click="panoSrc = pairUrl(m, 'still')">360°</button>
-                  <button v-if="hasVideo(m)" class="mini" :disabled="isGenCur(m)" @click="videoSrc = pairUrl(m, 'video')">{{ T.video }}</button>
-                  <button class="mini" @click="show(m.pair_id + ':image')">{{ T.toHeadset }}</button>
+                  <button v-if="hasVideo(m)" class="mini" :disabled="isGenCur(m)" @click="openVideo(m)">{{ T.video }}</button>
+                  <button class="mini" :disabled="genBlocked" :title="genBlocked ? T.manualDuringRun : ''" @click="show(m.pair_id + ':image')">{{ T.toHeadset }}</button>
+                  <button v-if="hasVideo(m)" class="mini" :disabled="genBlocked || isGenCur(m)" :title="genBlocked ? T.manualDuringRun : ''"
+                          @click="show(m.pair_id + ':video')">{{ T.toHeadsetVideo }}</button>
                 </div>
                 <div class="row tight">
                   <span v-if="isGenCur(m)" class="tag warn">{{ T.vidGenerating }} · {{ T.stepNames[gen.current.step] || gen.current.step }}</span>
@@ -263,7 +265,8 @@
                 <div class="row tight">
                   <button class="mini" :class="{ 'q-reject on': m.qc === 'reject' }"
                           @click="qc(m, m.qc === 'reject' ? 'pending' : 'reject')">{{ m.qc === 'reject' ? T.unreject : T.reject }}</button>
-                  <button class="mini danger" @click="removePair(m)">{{ T.delete }}</button>
+                  <button class="mini danger" :disabled="genBlocked || isGenCur(m)" :title="genBlocked ? T.deleteDuringRun : ''"
+                          @click="removePair(s, m)">{{ T.delete }}</button>
                   <span class="muted small">{{ T.lum }} {{ fmt(m.features?.image?.luminance, 2) }}</span>
                 </div>
               </div>
@@ -427,7 +430,9 @@
             <button class="btn-primary" @click="saveProto">{{ T.save }}</button>
             <span v-if="protoSaved" class="good">✓ {{ T.saved }}</span>
             <span v-if="protoUnsaved" class="warn small">⚠ {{ T.protoUnsaved }}</span>
+            <button v-if="protoUnsaved" class="mini" @click="discardProtoEdits">{{ T.protoDiscard }}</button>
           </div>
+          <p v-if="protoUnsaved && protoKept" class="warn small">⚠ {{ T.protoKeptNote }}</p>
           <p v-if="protoErr" class="status-msg msg-error">{{ protoErr }}</p>
         </section>
         <!-- 视频线：各场景已选那一对的视频状态（漂移质检 / 配对 / 时长 / 逐个复核），与后端 resolve 的视频门槛同一口径 -->
@@ -503,8 +508,11 @@
             </template>
             <span v-else class="muted small">{{ T.endLoading }}</span>
             <span class="spacer"></span>
-            <button v-if="endRow && canResume(endRow)" class="mini" :class="{ accent: endQc?.verdict === 'resume_recommended' }"
-                    :disabled="busy || pb.mode === 'sequence'" @click="prepareResume(endRow)">{{ T.resumeRun }}</button>
+            <template v-if="endRow && resumeState(endRow)">
+              <button class="mini" :class="resumeBtnClass(endRow)" :disabled="busy || pb.mode === 'sequence' || resumeState(endRow) === 'blocked'"
+                      :title="resumeWhyNot(endRow)" @click="askResume(endRow)">{{ resumeBtnText(endRow) }}</button>
+              <span v-if="resumeState(endRow) !== 'ok'" class="muted small">{{ resumeWhyNot(endRow) }}</span>
+            </template>
             <button v-if="endRow" class="mini" @click="openSession(endRow, true)">{{ T.openReview }}</button>
             <button class="mini" @click="openQuestionnaire(endTarget, 'post')">{{ T.enterQn }}</button>
             <button class="icon-btn" :title="T.dismiss" @click="dismissEnd">✕</button>
@@ -539,7 +547,7 @@
             <span><b>{{ T.hsFtSrc }}</b> <span :class="hs.ft_src && hs.ft_src !== 'visual' ? 'bad' : ''">{{ hs.ft_src ? (T.ftSrc[hs.ft_src] || hs.ft_src) : '–' }}</span></span>
             <span><b>{{ T.hsPerm }}</b> {{ T.permFace }} {{ boolMark(hs.ft_perm) }} · {{ T.permEye }} {{ boolMark(hs.et_perm) }}</span>
             <span><b>{{ T.hsDisplay }}</b> {{ hs.display_hz ? `${hs.display_hz} Hz` : '–' }}</span>
-            <span><b>FEA</b> <span :class="feaOk ? 'good' : 'bad'">{{ feaText }}</span><span v-if="feaDetail" class="muted small">（{{ feaDetail }}）</span></span>
+            <span><b>blendshape</b> <span :class="feaOk ? 'good' : 'bad'">{{ feaText }}</span><span v-if="feaDetail" class="muted small">（{{ feaDetail }}）</span></span>
             <span><b>{{ T.hsState }}</b> {{ hs.state || '–' }}<span v-if="hs.stimulus_id" class="mono"> · {{ hs.stimulus_id }}</span></span>
             <span><b>{{ T.hsAge }}</b> <span :class="hsOnline ? '' : 'bad'">{{ hs.age_s != null ? `${hs.age_s} s` : '–' }}</span></span>
           </div>
@@ -575,7 +583,8 @@
           <p v-if="hs.prefetch_error" class="bad small">{{ T.prefetchErr }}{{ hs.prefetch_error }}</p>
           <p v-if="pb.mode !== 'sequence' && gen.running" class="warn small">⚠ {{ T.genRunningPrefetch }}</p>
           <div v-if="hsViewOn" class="hs-view">
-            <video ref="hsVideo" autoplay muted playsinline class="video"></video>
+            <!-- 头显经 USB 推到本机网页的 JPEG 流（/m1view/stream），不经后端 -->
+            <img v-if="hsViewSrc" v-stop-stream :src="hsViewSrc" class="video" alt="" @error="hsLink.reconnect()" />
             <span v-if="hsViewState !== 'live'" class="muted small">{{ T.hsViewStates[hsViewState] || hsViewState }}</span>
           </div>
         </section>
@@ -585,14 +594,19 @@
           <div v-if="resumeTarget" class="banner info">
             <span>{{ T.resumeBanner }} <b class="mono">{{ resumeTarget.subject_id }} / {{ resumeTarget.session_id }}</b></span>
             <span v-if="resumeTarget.line" class="tag" :class="resumeTarget.line === 'video' ? 'line-video' : ''">{{ lineLabel(resumeTarget.line) }}</span>
-            <button class="mini" :disabled="busy" @click="resumeTarget = null">{{ T.cancel }}</button>
+            <span v-if="resumeTarget.override_reason" class="tag warn" :title="resumeTarget.override_why || ''">{{ T.resumeOverrideTag }}「{{ resumeTarget.override_reason }}」</span>
+            <button class="mini" :disabled="busy" @click="cancelResume">{{ T.cancel }}</button>
           </div>
           <template v-if="pb.mode !== 'sequence'">
+          <div v-if="subjNote" class="banner warnb">⚠ {{ subjNote }}</div>
           <div class="grid4">
             <label class="field"><span class="field-label">{{ T.subject }}</span>
-              <input v-model="subjectId" class="ctrl-num wide" placeholder="p01" :disabled="!!resumeTarget" /></label>
+              <input v-model="subjectId" class="ctrl-num wide" placeholder="p01" :disabled="!!resumeTarget"
+                     @change="onSubjectCommit" /></label>
             <div v-if="suggestedId && !resumeTarget" class="field"><span class="field-label">{{ T.suggestId }}</span>
-              <button class="mini" @click="subjectId = suggestedId">{{ suggestedId }}</button></div>
+              <button class="mini" @click="subjectId = suggestedId; onSubjectCommit()">{{ suggestedId }}</button></div>
+            <div v-if="!resumeTarget" class="field"><span class="field-label">&nbsp;</span>
+              <button class="mini" :title="T.newSubjectHint" @click="newSubject">{{ T.newSubject }}</button></div>
             <label class="field"><span class="field-label">{{ T.seed }}</span>
               <input v-model.number="runSeed" type="number" min="-1" class="ctrl-num" :disabled="!!resumeTarget" /></label>
             <label v-if="!resumeTarget" class="field"><span class="field-label" :title="T.cbHint">cb_index</span>
@@ -674,6 +688,21 @@
               <textarea v-model="subjInfo.notes" rows="2" maxlength="500" class="ctrl-area"></textarea></label>
           </details>
 
+          <!-- 同意 / 筛查 / 开始前清单：整块可折叠（开合记在 localStorage）。标题行显示完成情况和「一键同意」，
+               折叠时也能一键勾完、看到缺什么（按钮 @click.prevent：点它不开合折叠） -->
+          <details class="fold consent-fold" :open="consentFoldOpen" @toggle="consentFoldOpen = $event.target.open">
+            <summary>
+              <span class="fold-title">{{ T.consentFoldTitle }}</span>
+              <span class="tag" :class="sumTone(consentSum.consentOk)" :title="consentSum.consentMsg">
+                {{ T.consentTitle }} {{ consentSum.consentOk ? '✓' : consentSum.consentMsg }}</span>
+              <span class="tag" :class="sumTone(consentSum.screenN === SCREEN_KEYS.length)">
+                {{ T.screenTitle }} {{ consentSum.screenN }}/{{ SCREEN_KEYS.length }}</span>
+              <span class="tag" :class="sumTone(consentSum.ckN === CK_REQUIRED.length)">
+                {{ T.ckTitle }} {{ consentSum.ckN }}/{{ CK_REQUIRED.length }}</span>
+              <button class="mini agree-all" :disabled="consentSum.allDone" :title="T.agreeAllHint" @click.prevent="agreeAll">
+                {{ T.agreeAll }}</button>
+            </summary>
+          <div class="fold-body">
           <!-- 知情同意（规格 v3 E consent；formal 时 general + version 必填） -->
           <div class="subblock">
             <div class="row"><div class="sec-title small-title">{{ T.consentTitle }}</div>
@@ -718,6 +747,8 @@
                 {{ T.ckItems[k] }}<span v-if="ckDone(k)" class="muted small">{{ fmtHms(subjInfo.checklist[k].ts_ms) }}</span></label>
             </div>
           </div>
+          </div>
+          </details>
           <p v-for="(m, i) in siProblems" :key="'si' + i" class="bad small">✗ {{ m }}</p>
           </template>
           <p v-if="startMode === 'protocol' && protoChange && pb.mode !== 'sequence'" class="warn small">
@@ -734,8 +765,8 @@
               {{ resumeTarget ? T.resumeStart : T.startRun }}</button>
             <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="pb.paused ? doResume() : cmd('pause')">
               {{ pb.paused ? T.resume : T.pause }}</button>
-            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence'" @click="run(api.seqSkip)">
-              {{ pb.phase === 'instructions' ? T.skipInstructions : T.skip }}</button>
+            <button class="btn-ghost" :disabled="busy || pb.mode !== 'sequence' || pb.phase === 'done'" @click="doSkip">
+              {{ skipLabel }}</button>
             <button class="btn-ghost danger" :disabled="busy || pb.mode === 'idle'" @click="stopRun">{{ T.stopRun }}</button>
             <span v-if="pb.mode !== 'sequence' && purposeEff === 'formal' && formalUnmet.length" class="bad small unmet">
               {{ T.unmetTitle }}{{ formalUnmet.join('、') }}</span>
@@ -773,7 +804,7 @@
           </div>
           <div class="kv-row">
             <span :title="runEstTitle"><b>{{ T.elapsed }}</b> {{ fmtClock(runElapsed) }} / {{ fmtClock(runEst) }}</span>
-            <span><b>FEA</b> <span :class="feaOk ? 'good' : 'bad'">{{ feaText }}</span><span v-if="feaDetail" class="muted small">（{{ feaDetail }}）</span></span>
+            <span><b>blendshape</b> <span :class="feaOk ? 'good' : 'bad'">{{ feaText }}</span><span v-if="feaDetail" class="muted small">（{{ feaDetail }}）</span></span>
             <span><b>{{ T.hsWorn }}</b> <span :class="wornClass">{{ wornText }}</span></span>
             <span><b>{{ T.hsFocus }}</b> <span :class="focusClass" :title="T.hsFocusHint">{{ focusText }}</span></span>
             <span><b>{{ T.hsTransport }}</b> {{ transportText }}</span>
@@ -815,25 +846,31 @@
               <p class="hint">{{ T.opRateHint }}</p>
               <div class="row">
                 <label class="field"><span class="field-label">{{ T.valence }}</span>
-                  <select v-model.number="opRate.valence" class="ctrl-select">
+                  <select v-model="opRate.valence" class="ctrl-select">
+                    <option :value="null">–</option>
                     <option v-for="n in 9" :key="n" :value="n">{{ n }}</option></select></label>
                 <label class="field"><span class="field-label">{{ T.arousal }}</span>
-                  <select v-model.number="opRate.arousal" class="ctrl-select">
+                  <select v-model="opRate.arousal" class="ctrl-select">
+                    <option :value="null">–</option>
                     <option v-for="n in 9" :key="n" :value="n">{{ n }}</option></select></label>
                 <label class="field"><span class="field-label">{{ T.emotion }}</span>
                   <select v-model="opRate.label7" class="ctrl-select">
                     <option value="">–</option>
                     <option v-for="k in EMO7" :key="k" :value="k">{{ T.emo7[k] }}</option></select></label>
-                <button class="btn-primary" :disabled="busy || !pb.stimulus || (pb.rating_opts?.require_label7 && !opRate.label7)"
+                <button class="btn-primary" :disabled="busy || !pb.stimulus || !opRateReady"
                         @click="submitOpRating">{{ T.opRateSubmit }}</button>
+                <span v-if="!opRateReady" class="muted small">{{ T.opRatePick }}</span>
               </div>
+              <p v-if="opRateMsg" :class="opRateMsg.ok ? 'good small' : 'bad small'">{{ opRateMsg.ok ? '✓' : '✗' }} {{ opRateMsg.text }}</p>
             </details>
           </template>
+          <p v-else-if="opRateMsg && pb.mode === 'sequence'" :class="opRateMsg.ok ? 'good small' : 'bad small'">
+            {{ opRateMsg.ok ? '✓' : '✗' }} {{ opRateMsg.text }}</p>
           <p v-if="pb.cue" class="muted">{{ T.phases.posed }}：{{ T.emo7[pb.cue.emotion] || pb.cue.emotion }}（{{ pb.cue.i }}/{{ pb.cue.n }}）</p>
           <p v-if="pb.phase === 'break'" class="muted">{{ T.breakHint }}</p>
           <table v-if="seqList.length" class="tbl">
             <thead><tr><th>{{ T.trial }}</th><th>{{ T.scene }}</th><th>{{ T.condition }}</th><th>{{ T.status }}</th>
-              <th>{{ T.valence }}</th><th>{{ T.arousal }}</th><th>{{ T.emotion }}</th><th>FEA</th></tr></thead>
+              <th>{{ T.valence }}</th><th>{{ T.arousal }}</th><th>{{ T.emotion }}</th><th>blendshape</th></tr></thead>
             <tbody>
               <tr v-for="it in seqList" :key="it.trial" :class="{ cur: it.trial === pb.run.index && pb.mode === 'sequence' }">
                 <td>{{ it.trial }}</td><td>{{ it.scene_no ? `${T.scenePrefix}${it.scene_no} ` : '' }}{{ it.scene_name || it.stimulus_id }}
@@ -881,7 +918,7 @@
           <p v-if="!sessions.length" class="muted">{{ T.noSessions }}</p>
           <table v-else class="tbl">
             <thead><tr><th>{{ T.subject }}</th><th>{{ T.session }}</th><th>{{ T.status }}</th><th>{{ T.usable }}</th>
-              <th>{{ T.qualityDist }}</th><th>FEA</th><th :title="T.protoFpHint">{{ T.protoFp }}</th><th>{{ T.time }}</th><th></th></tr></thead>
+              <th>{{ T.qualityDist }}</th><th>blendshape</th><th :title="T.protoFpHint">{{ T.protoFp }}</th><th>{{ T.time }}</th><th></th></tr></thead>
             <tbody>
               <tr v-for="s in sessions" :key="s.subject_id + '/' + s.session_id"
                   :class="{ cur: sessKey(sessRow) === sessKey(s), excluded: excludedFromTraining(s) }">
@@ -916,8 +953,9 @@
                 <td class="nowrap"><button class="mini" @click="openSession(s)">{{ T.detail }}</button>
                   <button class="mini" :class="s.review?.exclude ? '' : 'danger'" @click="toggleExclude(s)">
                     {{ s.review?.exclude ? T.unexclude : T.exclude }}</button>
-                  <button v-if="canResume(s)" class="mini" :class="{ accent: s.qc?.verdict === 'resume_recommended' }"
-                          :disabled="busy || pb.mode === 'sequence'" @click="prepareResume(s)">{{ T.resumeRun }}</button>
+                  <button v-if="resumeState(s)" class="mini" :class="resumeBtnClass(s)"
+                          :disabled="busy || pb.mode === 'sequence' || resumeState(s) === 'blocked'"
+                          :title="resumeWhyNot(s)" @click="askResume(s)">{{ resumeBtnText(s) }}</button>
                   <button class="mini" @click="openQuestionnaire(s, 'post')">{{ T.qnShort }}</button></td>
               </tr>
             </tbody>
@@ -1011,7 +1049,8 @@
 
         <div ref="qnAnchor"></div>
         <QuestionnairePanel :T="T" :lang="lang" :subjects="qnSubjects" :sessions="sessions" :required="qnRequiredList"
-                            :target="qnTarget" :operator="subjInfo.operator" @saved="onQnSaved" />
+                            :target="qnTarget" :default-subject="qnDefaultSubject" :operator="subjInfo.operator"
+                            @saved="onQnSaved" @target-applied="qnTarget = null" />
 
         <section v-if="subjectSummary.length" class="sec">
           <div class="row"><div class="sec-title">{{ T.bySubject }}</div><button class="icon-btn" @click="loadQnSummaries">↻</button></div>
@@ -1172,7 +1211,7 @@
 <script setup>
 import { computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, reactive, ref, watch } from 'vue'
 import * as api from '../api/stimlib.js'
-import { createHeadsetViewLink } from '../api/headsetRtc.js'
+import { createHeadsetViewLink, vStopStream } from '../api/headsetView.js'
 import QuestionnairePanel from './QuestionnairePanel.vue'
 
 const PanoramaViewer = defineAsyncComponent(() => import('./PanoramaViewer.vue'))
@@ -1346,13 +1385,28 @@ async function qc(m, q) {
     items.value = items.value.map((x) => (x.pair_id === upd.pair_id ? upd : x))
   } catch (e) { alert(e.message) }
 }
-async function removePair(m) {
-  if (!window.confirm(T.value.deleteConfirm)) return
-  await api.deletePair(m.pair_id)
+// 删除一对（审查 2026-11-26）：实验运行中禁用（后端也拒绝）；确认框写明后果（不可撤销、用过它的会话无法续跑 / 复查）；
+// 当前流程用到它（场景已选图 / 附加 / 练习 / 结束刺激）时后端拒绝（409），错误弹出来（以前没接住）
+async function removePair(s, m) {
+  if (genBlocked.value) { alert(T.value.deleteDuringRun); return }
+  const t = T.value
+  let msg = t.deleteConfirm.replace('{id}', m.pair_id).replace('{scene}', `${t.scenePrefix}${s.no}「${s.name}」`)
+  if (s.selected_pair === m.pair_id) msg += '\n\n' + t.deleteSelectedWarn
+  if (!window.confirm(msg)) return
+  try {
+    await api.deletePair(m.pair_id)
+  } catch (e) { alert(e.message) }
   await refreshAll()
 }
 const panoSrc = ref(null)
 const videoSrc = ref(null)
+// 操作员在大图播放器里看过的视频版本（pair → sha）：复核时发这个 sha，而不是列表里当前的 sha——
+// 播放器开着时这一对被重新生成，列表会刷新成新 sha，但播放的还是旧文件（审查 2026-11-26 收尾）
+const watchedSha = reactive({})
+function openVideo(m) {
+  videoSrc.value = pairUrl(m, 'video')
+  if (m?.pair_id && m?.sha?.video) watchedSha[m.pair_id] = m.sha.video
+}
 
 // ── ③ 为已有图片对生成视频（POST /generate {mode: 'video'}，同一个生成线程，进度看 gen）──
 // 重新生成后 still/thumb/video 文件名不变、内容变了：URL 带上内容哈希，避免浏览器拿旧缓存
@@ -1451,12 +1505,26 @@ async function videoReview(m, verdict) {
   }
   vrBusy.value = m.pair_id
   try {
-    const upd = await api.setVideoReview(m.pair_id, verdict, note)
-    if (upd && upd.pair_id === m.pair_id) items.value = items.value.map((x) => (x.pair_id === upd.pair_id ? { ...x, ...upd } : x))
+    // 审查 2026-11-26：带上页面显示（操作员看过）的那个视频的 sha；页面打开后视频被重新生成过 / 正在替换文件 → 409
+    const upd = await api.setVideoReview(m.pair_id, verdict, note, watchedSha[m.pair_id] || m?.sha?.video || '')
+    // 撤销复核时后端回的条目没有 video_review：本地也去掉，否则显示成「已过期」而不是「未复核」
+    if (upd && upd.pair_id === m.pair_id) {
+      items.value = items.value.map((x) => {
+        if (x.pair_id !== upd.pair_id) return x
+        const y = { ...x, ...upd }
+        if (!('video_review' in upd)) delete y.video_review
+        return y
+      })
+    }
     else await loadItems()
     if (tab.value === 'proto') loadProto()
   } catch (e) {
-    alert(e.status === 404 || e.status === 405 ? t.vrNeedBackend : e.message)
+    if (e.status === 409 || e.status === 400) {
+      // 复核没记下：显示后端的中文说明，重新载入这一对（新 sha / 新视频），让操作员看过新视频再点
+      alert(t.vrConflict + e.message)
+      await loadItems()
+      if (tab.value === 'proto') loadProto()
+    } else alert(e.status === 404 || e.status === 405 ? t.vrNeedBackend : e.message)
   } finally { vrBusy.value = '' }
 }
 
@@ -1699,15 +1767,33 @@ const estPartsTitle = computed(() => {
   return Object.entries(parts).filter(([, v]) => Number(v) > 0)
     .map(([k, v]) => `${names[k] || k}: ${fmtSec(Number(v))}`).join('\n')
 })
-async function loadProto() {
+// 审查 2026-11-26：切 tab / 改 catalog / 视频复核都会调 loadProto，以前每次都把后端保存的流程整份盖到表单上，
+// ④ 没保存的改动悄悄丢了。现在表单有未保存的改动时只更新 protoRaw / 检查结果，不动表单（protoKept 提示）；
+// discard = true（「放弃改动并重新载入」）才覆盖
+const protoKept = ref(false)
+async function loadProto(opts = {}) {
+  const discard = opts === true || opts?.discard === true
   try {
     const r = await api.getProtocol()
+    const dirty = !discard && protoUnsaved.value          // 和上一次载入的保存版比（先比，再换 protoRaw）
     if (r.protocol && typeof r.protocol === 'object') protoRaw.value = r.protocol
-    Object.assign(pf, r.protocol)
-    for (const k of PF_LIST_KEYS) if (!Array.isArray(pf[k])) pf[k] = k === 'questionnaires_required' ? [...QN_REQ_DEFAULT] : []
-    if (!pf.scene_ids.length) pf.scene_ids = scenes.value.map((s) => s.id)
+    if (dirty) {
+      protoKept.value = true
+    } else {
+      applyProtoToForm(r.protocol)
+      protoKept.value = false
+    }
     Object.assign(proto, protoInfo(r))
   } catch { /* 忽略 */ }
+}
+function applyProtoToForm(p) {
+  Object.assign(pf, JSON.parse(JSON.stringify(p || {})))   // 深拷贝：表单里的数组不能和 protoRaw 共用（否则改表单 = 改「已保存」）
+  for (const k of PF_LIST_KEYS) if (!Array.isArray(pf[k])) pf[k] = k === 'questionnaires_required' ? [...QN_REQ_DEFAULT] : []
+  if (!pf.scene_ids.length) pf.scene_ids = scenes.value.map((s) => s.id)
+}
+function discardProtoEdits() {
+  if (!window.confirm(T.value.protoDiscardConfirm)) return
+  loadProto({ discard: true })
 }
 async function saveProto() {
   protoErr.value = ''
@@ -1715,8 +1801,12 @@ async function saveProto() {
     const body = JSON.parse(JSON.stringify(pf))
     delete body.stimulus_release        // 只读：由 freeze_stimuli.py --set-protocol 设置，页面不回写（免得把刚冻结的版本盖掉）
     const r = await api.saveProtocol(body)
-    if (r.protocol && typeof r.protocol === 'object') protoRaw.value = r.protocol
+    if (r.protocol && typeof r.protocol === 'object') {
+      protoRaw.value = r.protocol
+      applyProtoToForm(r.protocol)      // 后端可能规整过取值（夹到范围内等）：表单显示实际保存的，免得一直显示「未保存」
+    }
     Object.assign(proto, protoInfo(r))
+    protoKept.value = false
     protoSaved.value = true
     setTimeout(() => { protoSaved.value = false }, 2000)
   } catch (e) { protoErr.value = e.message }
@@ -1755,6 +1845,30 @@ function todayStr() {
   return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 function onConsentGeneral() { if (subjInfo.consent.general && !subjInfo.consent.date) subjInfo.consent.date = todayStr() }
+// 同意 / 筛查 / 清单折叠块：开合记在 localStorage（默认折叠），标题行的完成情况
+const CONSENT_FOLD_KEY = 'stimlib.consentFoldOpen'
+const consentFoldOpen = ref(lsGet(CONSENT_FOLD_KEY) === true)
+watch(consentFoldOpen, (v) => lsSet(CONSENT_FOLD_KEY, !!v))
+const consentSum = computed(() => {
+  const t = T.value
+  const c = subjInfo.consent || {}
+  const needVer = purposeEff.value === 'formal' && !String(c.version || '').trim()
+  const consentOk = !!c.general && !needVer
+  const screenN = SCREEN_KEYS.filter((k) => subjInfo.screening?.[k] === true).length
+  const ckN = CK_REQUIRED.filter((k) => ckDone(k)).length
+  return { consentOk, consentMsg: !c.general ? '✗' : needVer ? t.consentNeedVersion : '', screenN, ckN,
+    allDone: !!c.general && screenN === SCREEN_KEYS.length && ckN === CK_REQUIRED.length }
+})
+// 缺项在正式采集里是 error（红），其他用途只是提醒（黄）
+const sumTone = (ok) => (ok ? 'good-tag' : purposeEff.value === 'formal' ? 'bad-tag' : 'warn')
+/** 一键同意：勾一般知情同意（签署日期空时填今天）、筛查 7 项、开始前清单 5 个必做项（各记现在的时刻，已勾的保留原时刻）。
+ *  不动受试者自己选的公开 / 二次利用 / 再联系、等级 2 单独同意和清单可选项；同意书版本仍要手填。 */
+function agreeAll() {
+  subjInfo.consent.general = true
+  onConsentGeneral()
+  for (const k of SCREEN_KEYS) subjInfo.screening[k] = true
+  for (const k of CK_REQUIRED) if (!ckDone(k)) setCk(k, true)
+}
 const seqList = ref([])
 const phasePct = computed(() => (pb.phase_duration_s ? Math.min(100, Math.round((pb.phase_elapsed_s / pb.phase_duration_s) * 100)) : 0))
 const curScene = computed(() => {
@@ -1824,25 +1938,60 @@ function fillSubjInfo(si) {
     if (e && typeof e === 'object' && e.done) subjInfo.checklist[k] = { done: true, ts_ms: Number(e.ts_ms) || 0 }
   }
 }
-// 一场结束后清空受试者 ID / tier-2 同意 / 表单（O9）；操作员和同意书版本（所有受试者同一版）不是受试者信息，保留
-function resetSubjectForm() {
+// 受试者专属的表单内容：同意 / 筛查 / 检查单 / 人口学 / tier-2 同意 / 种子 / cb_index / 强制开始。
+// 操作员和同意书版本（所有受试者同一版）不是受试者信息，保留。
+function clearSubjectSpecific() {
   const op = subjInfo.operator
   const ver = subjInfo.consent?.version || ''
-  subjectId.value = ''
   consentTier2.value = false
-  purpose.value = 'formal'
+  runSeed.value = -1
   cbIndexOverride.value = ''
   forceStart.value = false
-  resumeTarget.value = null
   srvPf.value = null
   Object.assign(subjInfo, blankInfo(), { operator: op })
   subjInfo.consent.version = ver
+}
+// 一场结束后清空受试者 ID 与表单（O9）
+function resetSubjectForm() {
+  clearSubjectSpecific()
+  subjectId.value = ''
+  purpose.value = 'formal'
+  resumeTarget.value = null
+  committedSid = ''
+  subjNote.value = ''
+}
+// 换了受试者 ID（输入框失焦 / 回车时与上一次确认的 ID 不同）：清掉上一位受试者的同意、筛查、信息
+//（审查 2026-11-26：上一位被送回家、没开始实验时 mode 不会经过 sequence → idle，表单不会被清，
+// 下一位受试者会带着别人的同意勾选通过正式会话的开始前检查——后端只看请求体）
+let committedSid = ''
+const subjNote = ref('')
+const normSid = (v) => String(v || '').trim().toLowerCase()
+function onSubjectCommit() {
+  if (resumeTarget.value) return
+  const n = normSid(subjectId.value)
+  if (!n) return
+  if (committedSid && n !== committedSid) {
+    clearSubjectSpecific()
+    subjNote.value = T.value.subjCleared
+  } else if (n === committedSid) {
+    return
+  }
+  committedSid = n
+}
+// 取消续跑：表单里是被续跑那一场的受试者信息，一并清掉
+function cancelResume() {
+  resetSubjectForm()
+}
+// 「新受试者」：显式清空整张表（上一位没开始就离开、下一位碰巧用同一个建议 ID 时，ID 没变不会自动清）
+function newSubject() {
+  resetSubjectForm()
+  subjNote.value = T.value.subjCleared
 }
 
 // ── 头显状态（/playback/headset；新字段在旧后端上缺失时显示「–」）──
 // 在线 = StimulusPlayer 自己的回报 < 3 s（不用通用 presence：旧版控制面板的心跳也会刷新它）
 const hsOnline = computed(() => (typeof hs.headset_online === 'boolean' ? hs.headset_online : hs.age_s != null && hs.age_s < 3))
-// FEA 速率：新后端的 fea_hz 是头显端采样率（头显停报后仍保留最后一次的值），fea_hz_recv 是后端最近 5 秒实收。
+// blendshape 速率：新后端的 fea_hz 是头显端采样率（头显停报后仍保留最后一次的值），fea_hz_recv 是后端最近 5 秒实收。
 // 与 preflight 的 fea_hz 检查同一规则取两者较小值，这样时钟未知不上传 / 上传失败 / 掉线时都会显示为不正常；
 // 旧后端没有 fea_hz_recv 时 fea_hz 本身就是实收速率。头显离线时一律不算正常。
 const numOrNaN = (v) => (v === '' || v == null ? NaN : Number(v))
@@ -2100,7 +2249,11 @@ const startCtx = computed(() => {
 const srvBlock = computed(() => (srvPf.value && srvPf.value.ctx === startCtx.value ? srvPf.value : null))
 function noteStartError(e) {
   if (e?.status === 400 && String(e.message || '').startsWith(SRV_PF_PREFIX)) {
-    srvPf.value = { ctx: startCtx.value, msg: String(e.message).slice(SRV_PF_PREFIX.length).replace(/^[：:]\s*/, '') }
+    // failed_checks：后端这次全部 error 级不通过项（新后端才有）；强制确认框逐项列出，确认后作为 force_keys 发回
+    const fc = (Array.isArray(e.data?.failed_checks) ? e.data.failed_checks : [])
+      .filter((c) => c && c.key).map((c) => ({ key: String(c.key), msg: String(c.msg || '') }))
+    srvPf.value = { ctx: startCtx.value, msg: String(e.message).slice(SRV_PF_PREFIX.length).replace(/^[：:]\s*/, ''),
+      checks: fc }
     runErr.value = ''
   } else {
     runErr.value = e?.message || String(e)
@@ -2123,7 +2276,9 @@ const cbAuto = computed(() => {
 watch(purposeEff, () => { if (tab.value === 'run' || tab.value === 'cmp') freshPreflight() })
 
 /** 开始前按最新检查结果确认：error 未过 → 需勾选强制并二次确认；后端上次按实际列表拒绝过且勾了强制 → 二次确认；
- *  受试者 ID 已有会话 → 确认。返回 {force} 或 null（取消）。 */
+ *  受试者 ID 已有会话 → 确认。返回 {force, forceKeys} 或 null（取消）。
+ *  forceKeys = 确认框里列出的检查项 key（页面的 error 项 + 后端上次拒绝时返回的 failed_checks）：后端只越过这些，
+ *  页面没给操作员看过的不通过项（续跑 / 对比评定的 PLAYLIST_KEYS、开始时才算出的问题）照样拒绝（审查 2026-11-26）。 */
 async function confirmPreflight({ resume = false } = {}) {
   await freshPreflight()
   const t = T.value
@@ -2134,10 +2289,18 @@ async function confirmPreflight({ resume = false } = {}) {
     return null
   }
   const forcing = errs.length > 0 || (!!srv && forceStart.value)
+  let forceKeys = []
   if (forcing) {
     const lines = errs.map((c) => `✗ ${pfLabel(c)}${c.msg ? '：' + c.msg : ''}`)
-    if (srv) lines.push(`✗ ${t.srvPfTitle} ${srv.msg}`)
+    const srvChecks = (srv?.checks || []).filter((c) => !errs.some((x) => x.key === c.key))
+    if (srvChecks.length) {
+      lines.push(t.srvPfTitle)
+      for (const c of srvChecks) lines.push(`✗ ${pfLabel(c)}${c.msg ? '：' + c.msg : ''}`)
+    } else if (srv && !srv.checks?.length) {
+      lines.push(`✗ ${t.srvPfTitle} ${srv.msg}`)
+    }
     if (!window.confirm(t.forceConfirm.replace('{list}', lines.join('\n')))) return null
+    forceKeys = [...new Set([...errs.map((c) => c.key), ...(srv?.checks || []).map((c) => c.key)].filter(Boolean))]
   }
   if (!resume) {
     const reuse = pfChecks.value.find((c) => c.key === 'subject_reuse' && !c.ok)
@@ -2146,7 +2309,7 @@ async function confirmPreflight({ resume = false } = {}) {
       if (!window.confirm(t.reuseConfirm.replace('{s}', pfSubject.value).replace('{list}', list))) return null
     }
   }
-  return { force: forcing }
+  return { force: forcing, forceKeys }
 }
 
 async function pollPlayback() {
@@ -2193,6 +2356,25 @@ async function forceResume() {
   resumeRefused.value = null
   await cmd('resume', { force: true })
 }
+// 「跳过」（审查 2026-11-26）：按钮文字跟着阶段走（静息 / 表演时不说「本试次」）；会丢数据的阶段先确认；
+// 请求带上确认时看到的 phase / run.index / phase_started_ms，后端发现状态已变（确认框弹着时阶段走了）→ 409，不跳过
+const SKIP_CONFIRM_PHASES = ['fixation', 'stimulus', 'rating', 'rest', 'rest_end', 'posed_intro', 'posed_ready', 'posed', 'posed_relax']
+const skipLabel = computed(() => T.value.skipLabels?.[pb.phase] || T.value.skip)
+async function doSkip() {
+  if (busy.value || pb.mode !== 'sequence') return
+  const t = T.value
+  const seen = { phase: pb.phase, index: pb.run?.index ?? null, phase_started_ms: pb.phase_started_ms ?? null }
+  if (SKIP_CONFIRM_PHASES.includes(seen.phase)) {
+    const emo = pb.cue?.emotion ? (t.emo7[pb.cue.emotion] || pb.cue.emotion) : ''
+    // 刺激阶段还在等头显确认：跳过记「未呈现」、会重排（确认一到，后端按 phase_started_ms 变了拒绝这次跳过）
+    const key = seen.phase === 'stimulus' && pb.waiting_headset ? 'stimulus_waiting' : seen.phase
+    const msg = (t.skipConfirms?.[key] || t.skipConfirmGeneric)
+      .replace('{trial}', seen.index ?? '–').replace('{emo}', emo).replace('{phase}', t.phases[seen.phase] || seen.phase)
+    if (!window.confirm(msg)) return
+  }
+  await run(() => api.seqSkip(seen))
+  pollPlayback()
+}
 async function startRun() {
   if (busy.value) return
   runErr.value = ''
@@ -2203,9 +2385,14 @@ async function startRun() {
   if (siProblems.value.length) { runErr.value = siProblems.value.join('；'); return }
   const pur = purposeEff.value
   const rtLine = rt?.line ? '\n' + t.resumeLineNote.replace('{line}', lineLabel(rt.line)) : ''
-  if (rt && !window.confirm(t.resumeConfirm.replace('{s}', `${rt.subject_id}/${rt.session_id}`) + rtLine)) return
+  const rtOverride = rt?.override_reason ? '\n\n' + t.resumeOverrideNote.replace('{why}', rt.override_why || '–')
+    .replace('{r}', rt.override_reason) : ''
+  if (rt && !window.confirm(t.resumeConfirm.replace('{s}', `${rt.subject_id}/${rt.session_id}`) + rtLine + rtOverride)) return
   busy.value = true
   try {
+    // 确认框要按后端现在保存的流程写（审查 2026-11-26：以前用的是切到 ⑤ 时载入的，期间别人改过流程也看不出来）；
+    // ④ 有未保存的改动时 loadProto 不覆盖表单，只更新 protoRaw
+    if (!rt) await loadProto()
     const ok = await confirmPreflight({ resume: !!rt })
     if (!ok) return
     // 正式会话的同意由 consent 检查（error）拦；试运行 / 常模评定只确认一次
@@ -2223,8 +2410,9 @@ async function startRun() {
     }
     const seed = rt ? (rt.seed ?? -1) : (numOrNull(runSeed.value) ?? -1)
     const body = { kind: 'protocol', subject_id: sid, seed, consent_tier2: consentTier2.value,
-      force: ok.force, purpose: pur, pilot: pur !== 'formal', subject_info: subjectInfoBody() }
+      force: ok.force, force_keys: ok.forceKeys, purpose: pur, pilot: pur !== 'formal', subject_info: subjectInfoBody() }
     if (rt) body.resume_session = rt.session_id
+    if (rt?.override_reason) body.resume_override_reason = rt.override_reason
     const cb = numOrNull(cbIndexOverride.value)
     if (!rt && cb != null && cb >= 0) body.cb_index = Math.floor(cb)      // 留空 = 后端自动取；续跑沿用原会话的
     const s = await api.seqStart(body)
@@ -2239,11 +2427,16 @@ async function prefetchForStart() {
   const ids = mode === 'compare' ? cmpIds.value : mode === 'resume' ? (resumeTarget.value?.stim_ids || []) : []
   await run(() => api.prefetch(ids.length ? ids : 'all'))
 }
-/** ⑥ 点「续跑」：切到 ⑤，带着这场的受试者信息，经过开始前检查后再续跑。 */
-async function prepareResume(s) {
+/** ⑥ 点「续跑」：切到 ⑤，带着这场的受试者信息，经过开始前检查后再续跑。
+ *  override = {reason, why}：结论不建议续跑时操作员填的理由（开始时发 resume_override_reason；审查 2026-11-26）。 */
+async function prepareResume(s, override = null) {
   const pur = PURPOSES.includes(s.purpose) ? s.purpose : (isPilot(s) ? 'pilot' : 'formal')
-  resumeTarget.value = { subject_id: s.subject_id, session_id: s.session_id, seed: s.seed, stim_ids: [], purpose: pur }
+  resumeTarget.value = { subject_id: s.subject_id, session_id: s.session_id, seed: s.seed, stim_ids: [], purpose: pur,
+    override_reason: override?.reason || '', override_why: override?.why || '' }
   subjectId.value = s.subject_id
+  committedSid = normSid(s.subject_id)
+  subjNote.value = ''
+  clearSubjectSpecific()               // 先清掉表单里别人的内容，再填这一场记录的受试者信息
   fillSubjInfo(s.subject_info)
   purpose.value = pur
   cbIndexOverride.value = ''
@@ -2317,30 +2510,48 @@ async function show(stimId) {
 }
 
 // 操作员代评（手柄失灵时）：POST /api/stimlib/rating，src=operator
-const opRate = reactive({ valence: 5, arousal: 5, label7: '' })
-watch(() => pb.stimulus?.id, () => Object.assign(opRate, { valence: 5, arousal: 5, label7: '' }))
+// 审查 2026-11-26：不给缺省值（以前默认 5/5，操作员没问也能一键交上「中性」评分）；结果 / 错误显示在表单旁边
+// （以前错误进 runErr，离表单很远，409 看起来像成功）；带上确认时的试次号，后端发现已换试次 → 409
+const blankOpRate = () => ({ valence: null, arousal: null, label7: '' })
+const opRate = reactive(blankOpRate())
+const opRateMsg = ref(null)         // {ok, text}
+// 多源 watch（逐项比较）：getter 返回新数组时每次轮询（1 s）都会触发，代评表单每秒被清空（审查 2026-11-26 复审）
+watch([() => pb.stimulus?.id, () => pb.run?.index], () => Object.assign(opRate, blankOpRate()))
+watch([() => pb.run?.session_id, () => pb.run?.index], () => { opRateMsg.value = null })     // 结果留到下一个试次
+const opRateReady = computed(() => opRate.valence != null && opRate.arousal != null
+  && !(pb.rating_opts?.require_label7 && !opRate.label7))
 async function submitOpRating() {
   const stim = pb.stimulus
-  if (!stim?.id) return
+  if (!stim?.id || !opRateReady.value || busy.value) return
   const t = T.value
-  const lab = opRate.label7 ? (t.emo7[opRate.label7] || opRate.label7) : '–'
-  if (!window.confirm(t.opRateConfirm.replace('{v}', opRate.valence).replace('{a}', opRate.arousal).replace('{e}', lab))) return
-  await run(() => api.submitRating({ stimulus_id: stim.id, valence: opRate.valence, arousal: opRate.arousal,
-    label7: opRate.label7, mode: 'full', src: 'operator', rating_ms: Math.round((Number(pb.phase_elapsed_s) || 0) * 1000) }))
+  const trial = pb.run?.index ?? null
+  const v = opRate.valence
+  const a = opRate.arousal
+  const lab7 = opRate.label7
+  const lab = lab7 ? (t.emo7[lab7] || lab7) : '–'
+  if (!window.confirm(t.opRateConfirm.replace('{v}', v).replace('{a}', a).replace('{e}', lab)
+    + (trial != null ? `\n${t.trial} ${trial}` : ''))) return
+  busy.value = true
+  opRateMsg.value = null
+  try {
+    await api.submitRating({ stimulus_id: stim.id, valence: v, arousal: a, label7: lab7, mode: 'full', src: 'operator',
+      trial, rating_ms: Math.round((Number(pb.phase_elapsed_s) || 0) * 1000) })
+    opRateMsg.value = { ok: true, text: t.opRateDone.replace('{trial}', trial ?? '–') }
+  } catch (e) {
+    opRateMsg.value = { ok: false, text: e.message || String(e) }
+  } finally { busy.value = false }
   pollPlayback()
 }
 
-// 头显视角（可选；打开后头显才开始编码视频，离开 ⑤ 自动关闭）
+// 头显视角（可选；打开后头显才开始渲染编码，离开 ⑤ 自动关闭）。经 USB → 本机网页 → 本浏览器，见 api/headsetView.js
 const hsViewOn = ref(false)
 const hsViewState = ref('idle')
-const hsVideo = ref(null)
-let hsStream = null
+const hsViewSrc = ref('')
 const hsLink = createHeadsetViewLink({
-  onStream(s) { hsStream = s; if (hsVideo.value) hsVideo.value.srcObject = s },
+  onSrc(s) { hsViewSrc.value = s },
   onState(s) { hsViewState.value = s },
 })
 watch(hsViewOn, (on) => (on ? hsLink.start() : hsLink.stop()))
-watch(hsVideo, (el) => { if (el) el.srcObject = hsStream })
 
 // 一场结束：⑤ 顶部的结论横幅（规格 v3 H2）。最近一场 = pb.run（后端在本场结束后仍保留）或 localStorage 记的那一场，
 // 刷新页面 / 重启后端都不丢；结论取会话列表里该场的 qc（verdict / verdict_reasons…）。点 ✕ 收起（记住收起的是哪一场）
@@ -2388,10 +2599,55 @@ const endBannerClass = computed(() => {
   return (v && v !== 'ok') || k === 'stopped' ? 'warnb' : 'info'
 })
 const verdictClass = (v) => (v === 'ok' ? 'good-tag' : v === 'resume_recommended' || v === 'check_data' ? 'warn' : 'bad-tag')
-// 结论 resume_recommended（含正式试次都已完成、只差结尾部分的 end_only）一定给续跑按钮；其余没正常结束的正式实验会话也给
-// （操作员可以决定续跑，后端开始前检查把关）
-const canResume = (s) => s.qc?.verdict === 'resume_recommended'
-  || (s.status !== 'done' && (s.kind || 'protocol') === 'protocol')
+// 续跑资格（审查 2026-11-26；后端 _resume_gate 同一口径）：
+//   'ok'       结论 resume_recommended（含正式试次都已完成、只差结尾部分的 end_only）→ 正常的续跑按钮
+//   'override' 其余没正常结束的正式实验会话（因不适 / 痛苦 / 受试者要求停止、超过 2 小时、已续跑过…）→ 灰色按钮，
+//              点了要填操作员理由（后端没有理由就拒绝，有理由记 resume_override 事件）
+//   'blocked'  受试者已撤回同意 → 按钮禁用（后端也拒绝）
+//   ''         不显示（正常结束 / 对比评定 / 正在运行）
+const RESUMABLE_STOP = ['technical', 'operator']
+const RESUME_WINDOW_MS = 2 * 3600 * 1000
+function subjectWithdrawn(sid) {
+  const k = String(sid || '').toLowerCase()
+  return sessions.value.some((x) => String(x.subject_id || '').toLowerCase() === k
+    && (x.review?.withdrawn === true || (x.qc?.verdict_reasons || []).some((r) => String(r).includes('withdrawn'))))
+}
+function resumeState(s) {
+  if (!s || (s.kind || 'protocol') !== 'protocol') return ''
+  if (subjectWithdrawn(s.subject_id)) return 'blocked'
+  if (s.qc?.verdict === 'resume_recommended') return 'ok'
+  const k = sessStatusKey(s)
+  if (k === 'done' || k === 'running') return ''
+  return 'override'
+}
+function resumeWhyNot(s) {
+  const t = T.value
+  const st = resumeState(s)
+  if (st === 'ok' || !st) return ''
+  if (st === 'blocked') return t.resumeBlockedWithdrawn
+  const why = s.stop_reason || 'operator'
+  if (s.status === 'stopped' && !RESUMABLE_STOP.includes(why)) return t.resumeWhyStop.replace('{r}', t.stopReasons[why] || why)
+  const key = sessKey(s).toLowerCase()
+  if (sessions.value.some((x) => x.resumed_from && `${x.subject_id}/${x.resumed_from}`.toLowerCase() === key)) return t.resumeWhyResumed
+  const ended = Number(s.ended_ms || s.updated_ms || 0)
+  if (ended && Date.now() - ended > RESUME_WINDOW_MS) return t.resumeWhyOld
+  return t.resumeWhyOther
+}
+const resumeBtnClass = (s) => ({ accent: resumeState(s) === 'ok', 'override-btn': resumeState(s) !== 'ok' })
+const resumeBtnText = (s) => (resumeState(s) === 'ok' ? T.value.resumeRun : T.value.resumeOverrideBtn)
+/** 点续跑：结论建议的直接准备；不建议的先要操作员写理由（空 = 取消）。 */
+function askResume(s) {
+  const st = resumeState(s)
+  if (st === 'blocked' || !st) return
+  if (st === 'ok') { prepareResume(s); return }
+  const t = T.value
+  const why = resumeWhyNot(s)
+  const r = window.prompt(t.resumeOverridePrompt.replace('{s}', sessKey(s)).replace('{why}', why), '')
+  if (r === null) return
+  const reason = r.split(/\s+/).join(' ').trim().slice(0, 300)
+  if (!reason) { alert(t.resumeOverrideNeed); return }
+  prepareResume(s, { reason, why })
+}
 
 // ── ⑥ 数据 / ⑦ 对比 ──
 const sessions = ref([])
@@ -2435,7 +2691,8 @@ async function startCompare() {
     const p = pf
     const s = await api.seqStart({ kind: 'compare', subject_id: sid, cb_group: cmpGroup.value,
       fixation_s: p.fixation_s, stimulus_s: p.stimulus_s, rating_timeout_s: p.rating_timeout_s,
-      recovery_s: p.recovery_s, rest_s: p.rest_s, force: ok.force, purpose: purpose.value, pilot: purpose.value !== 'formal',
+      recovery_s: p.recovery_s, rest_s: p.rest_s, force: ok.force, force_keys: ok.forceKeys,
+      purpose: purpose.value, pilot: purpose.value !== 'formal',
       subject_info: subjectInfoBody() })
     srvPf.value = null
     if (s && 'phase' in s) Object.assign(pb, s)
@@ -2695,6 +2952,13 @@ const rv = reactive({ exclude: false, exclude_reason: '', pilot: false, notes: '
 const rvBusy = ref(false)
 const rvErr = ref('')
 const rvSaved = ref(false)
+// 表单载入时的值（审查 2026-11-26）：保存时只发操作员改过的字段。以前整张表都发、后端逐键覆盖，
+// 开着的旧表单一保存就能把别人刚设的 withdrawn / exclude 改回去
+let rvBase = null
+const rvSnap = () => ({ exclude: !!rv.exclude, exclude_reason: String(rv.exclude_reason || '').trim(), pilot: !!rv.pilot,
+  notes: String(rv.notes || '').trim(), withdrawn: !!rv.withdrawn,
+  withdrawn_reason: String(rv.withdrawn_reason || '').trim().slice(0, 500),
+  q: Object.fromEntries(QN_KEYS.map((k) => [k, numOrNull(rv.q[k])])) })
 function fillReview(row, meta) {
   const r = row?.review || {}
   const q = r.questionnaires || {}
@@ -2702,6 +2966,7 @@ function fillReview(row, meta) {
     pilot: !!(r.pilot ?? meta?.pilot ?? row?.pilot), notes: r.notes || '',
     withdrawn: !!r.withdrawn, withdrawn_reason: r.withdrawn_reason || '' })
   for (const k of QN_KEYS) rv.q[k] = q[k] ?? null
+  rvBase = rvSnap()
   rvErr.value = ''
   rvSaved.value = false
 }
@@ -2709,25 +2974,49 @@ async function postReview(s, body) {
   const res = await api.saveReview(s.subject_id, s.session_id, body)
   const merged = { ...(res?.review ?? res ?? {}) }
   delete merged.ok
+  // 复核已保存但 review_log.jsonl 没写进（后端 log_ok=false）：明确告诉操作员，修改记录缺了一条（审查 2026-11-26）
+  if (merged.log_ok === false || res?.log_ok === false) rvErr.value = T.value.reviewLogFail
+  delete merged.log_ok
+  delete merged.log_warning
   const out = Object.keys(merged).length ? merged : { ...(s.review || {}), ...body }   // 后端没回内容时用本地合并
   for (const x of sessions.value) if (sessKey(x) === sessKey(s)) x.review = out
   if (sessRow.value && sessKey(sessRow.value) === sessKey(s)) sessRow.value.review = out
   return out
 }
 async function saveReviewForm() {
-  if (!sessRow.value) return
-  rvBusy.value = true
+  if (!sessRow.value || rvBusy.value) return
+  const t = T.value
+  const cur = rvSnap()
+  const base = rvBase || rvSnap()
+  const body = {}
+  if (cur.exclude !== base.exclude) {
+    body.exclude = cur.exclude
+    body.exclude_reason = cur.exclude ? cur.exclude_reason : ''
+  } else if (cur.exclude && cur.exclude_reason !== base.exclude_reason) {
+    body.exclude_reason = cur.exclude_reason
+  }
+  if (cur.pilot !== base.pilot) body.pilot = cur.pilot
+  if (cur.notes !== base.notes) body.notes = cur.notes
+  if (cur.withdrawn !== base.withdrawn) {
+    body.withdrawn = cur.withdrawn
+    body.withdrawn_reason = cur.withdrawn ? cur.withdrawn_reason : ''
+  } else if (cur.withdrawn && cur.withdrawn_reason !== base.withdrawn_reason) {
+    body.withdrawn_reason = cur.withdrawn_reason
+  }
+  const qChanged = QN_KEYS.filter((k) => cur.q[k] !== base.q[k])
+  if (qChanged.length) body.questionnaires = Object.fromEntries(qChanged.map((k) => [k, cur.q[k]]))
   rvErr.value = ''
+  if (!Object.keys(body).length) { rvErr.value = t.reviewNoChange; return }
+  // pilot → 正式：这场会进训练数据，但它从没按正式会话的开始前检查（同意 / 筛查 / 清单…）跑过
+  if (base.pilot && body.pilot === false && !window.confirm(t.pilotOffConfirm)) return
+  if (base.withdrawn && body.withdrawn === false && !window.confirm(t.unwithdrawConfirm)) return
+  rvBusy.value = true
   try {
-    const questionnaires = Object.fromEntries(QN_KEYS.map((k) => [k, numOrNull(rv.q[k])]))
-    const wantWithdrawn = !!rv.withdrawn
-    const merged = await postReview(sessRow.value, { exclude: rv.exclude,
-      exclude_reason: rv.exclude ? String(rv.exclude_reason || '').trim() : '', pilot: rv.pilot,
-      notes: String(rv.notes || '').trim(), questionnaires,
-      withdrawn: wantWithdrawn, withdrawn_reason: wantWithdrawn ? String(rv.withdrawn_reason || '').trim().slice(0, 500) : '' })
+    const merged = await postReview(sessRow.value, body)
     fillReview({ review: merged }, sessDetail.value?.meta)
     // 旧后端不认识 withdrawn（合并结果里没有这个键）：明确提示没存上
-    if (wantWithdrawn && !('withdrawn' in merged)) { rvErr.value = T.value.withdrawnNoBackend; return }
+    if (body.withdrawn && !('withdrawn' in merged)) { rvErr.value = t.withdrawnNoBackend; return }
+    if (rvErr.value === t.reviewLogFail) return
     rvSaved.value = true
     setTimeout(() => { rvSaved.value = false }, 2000)
   } catch (e) { rvErr.value = e.message } finally { rvBusy.value = false }
@@ -2747,13 +3036,18 @@ async function toggleExclude(s) {
     if (sessRow.value && sessKey(sessRow.value) === sessKey(s)) {
       rv.exclude = !!merged.exclude
       rv.exclude_reason = merged.exclude_reason || ''
+      if (rvBase) Object.assign(rvBase, { exclude: rv.exclude, exclude_reason: String(rv.exclude_reason).trim() })
     }
   } catch (e) { alert(e.message) }
 }
 
 // ── 生命周期 ──
 // ── ⑥ 问卷（规格 v3 F）：逐题录入在 QuestionnairePanel；这里管各受试者的完整性标签 ──
-const qnTarget = ref(null)          // {subject_id, phase, session_id, n}：跳到录入并预选
+// {subject_id, phase, session_id, n}：跳到录入并预选。面板用过就清掉（@target-applied；审查 2026-11-26：
+// 以前一直留着，之后每次回到 ⑥ 面板都重新预选成上一位受试者的后测）
+const qnTarget = ref(null)
+// 没有跳转目标时面板缺省的受试者：⑤ 正在填 / 续跑的那位（阶段缺省前测）
+const qnDefaultSubject = computed(() => resumeTarget.value?.subject_id || startSubject.value || '')
 const qnAnchor = ref(null)
 const qnSum = reactive({})          // 受试者（小写）→ summary {"pre:ssq": {complete, scores, ts_ms}, ...}
 const qnSupported = ref(null)       // null 未知 / true / false（旧后端没有 /instruments）
@@ -3027,6 +3321,7 @@ onUnmounted(() => {
   color: var(--color-text-muted); font-size: 0.72rem; cursor: pointer;
 }
 .mini.accent { border-color: #2563eb; color: #8fb0ff; }
+.mini.override-btn { border-style: dashed; opacity: 0.75; }   /* 不建议的续跑：要填理由（审查 2026-11-26） */
 .mini.on.q-reject { background: rgba(255, 107, 107, 0.18); color: #ff6b6b; border-color: #ff6b6b; }
 .mini.on.q-ok { background: rgba(46, 204, 113, 0.16); color: #2ecc71; border-color: #2ecc71; }
 .tag.good-tag { background: rgba(46, 204, 113, 0.16); color: #2ecc71; }
@@ -3074,6 +3369,13 @@ onUnmounted(() => {
 .field.inline { flex-direction: row; align-items: center; gap: 6px; }
 .field.inline .ctrl-num { width: auto; min-width: 150px; }
 .req-mark { color: #ff6b6b; font-weight: 700; margin-left: 2px; }
+.consent-fold { border: 1px solid var(--color-border); border-radius: 8px; padding: 8px 10px; }
+.consent-fold > summary { font-size: 0.85rem; color: var(--color-text); line-height: 1.9; }
+.consent-fold > summary > .tag, .consent-fold > summary > .mini { margin-left: 8px; vertical-align: middle; }
+.consent-fold .fold-title { font-weight: 700; }
+.consent-fold .agree-all { border-color: rgba(46, 204, 113, 0.6); color: #2ecc71; }
+.consent-fold .agree-all:disabled { border-color: var(--color-border); color: var(--color-text-muted); }
+.fold-body { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .unmet { max-width: 520px; }
 .end-sec { gap: 6px; }
 .reasons { margin: 0; padding-left: 22px; font-size: 0.78rem; color: var(--color-text); line-height: 1.6; }

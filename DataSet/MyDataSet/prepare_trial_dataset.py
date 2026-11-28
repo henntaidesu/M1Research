@@ -8,7 +8,7 @@
       <root>/<subject>/questionnaires.json（问卷，spec §F）；刺激特征读 --stimulus-dir（release manifest 或 lib/<pair>/meta.json）
 输出 <out>/：
   trials.npz   每行一个试次
-      X (N, T, 70) f32  刺激呈现期 [onset, onset+T) 的 FEA，按 --rate-hz 重采样；T = --max-s × --rate-hz
+      X (N, T, 70) f32  刺激呈现期 [onset, onset+T) 的 blendshape，按 --rate-hz 重采样；T = --max-s × --rate-hz
                         （默认 45 s × 30 Hz = 1350，15 s 的试次只有前 450 帧有效）；超出试次长度或采集空洞处为 0
       mask (N, T) bool  该帧是否有真实观测（空洞 > --max-gap-s 不插值）
       fix_mean (N, 70)  该试次注视期的均值（试次内基线校准）：取该试次自己的 [fixation 开始, 进入 stimulus 阶段) 的
@@ -21,6 +21,8 @@
                         onset 来源 / 评分来源 headset|operator（旧会话没有这些列时为空串）
       line, purpose (N,) str  刺激线 image / video / catalog；会话用途 formal / pilot / norming
       position (N,) i64  该试次在本场正式试次里的呈现序号（按 onset 排，只数真的呈现过的正式试次，从 1 起）
+      notes, presentation (N,) str  刺激期的 artifact 标注种类（逗号分隔；默认有标注的试次已丢弃）/ 头显呈现事件计数
+                        （evt:video_stall=2;headset_error=1 这类；video_error / onset_fallback 的试次默认已丢弃）
       eyes_closed_frac, look_away_frac (N,) f32  刺激期闭眼帧比例（Eyes_Closed_L/R 均值 > 0.5）/ 视线离开全景
                         正前方的帧比例（head_yaw + 双眼 gaze yaw 均值，折到 ±180° 后 |yaw| > 90°；没有头部列为 NaN）
       prior_exposures (N,) i64  该受试者在更早的会话里（含被跳过的会话；有 ack 无行的曝光也算）已看过该刺激几次。
@@ -51,7 +53,7 @@
                  posed_long         长于 posed_hold_s × 1.5 + 500 ms
                有效帧比例 < --min-valid 或类别名不认识的计入 posed_invalid
   events.npz   事件锁定窗口（头显打点的 evt:<key>，如巨响时刻；NON_STIM_EVENTS 里的诊断 / 控制打点不算刺激事件）：
-      X (M, E, 70) f32  [事件 − --evt-pre-s, 事件 + --evt-post-s) 的 FEA；mask (M, E) bool
+      X (M, E, 70) f32  [事件 − --evt-pre-s, 事件 + --evt-post-s) 的 blendshape；mask (M, E) bool
       subj, session, stimulus_id, key (M,) str；trial (M,) i64
   subjects.json 每名受试者静息期的 70 维均值 / 标准差（个人 z 分数用；静息段去掉暂停与 App 失焦区间）
   meta.json    含 build_id（本次运行的标识，三个 npz 里各存一份 0 维 build_id）与 files（本次实际写出的 npz）
@@ -62,6 +64,11 @@
 读取规则（约定 §4.2 + v3 规格 §M，见 capture_io.py）：
   - 默认跳过：withdrawn（撤回同意）/ meta_unreadable / review.json exclude=true / meta.kind=compare / pilot / norming /
     no_consent（2026-11-25 起的正式会话没有一般同意）的会话（--include-pilot / --include-norming 保留）。
+  - 2026-11-26 审查新增：自评的刺激 ID 与试次不符 → rating_mismatch；头显报 video_error / onset_fallback →
+    presentation_fail（--keep-presentation-issues 保留）；刺激期与操作员 artifact 标注（talk / cough / adjust /
+    noise，标注时刻前 8 s 到后 2 s）重叠 → noted（--keep-noted 保留）；注视基线去掉暂停 / 失焦 / 标注区间，剩下
+    不足 --min-fix-s 秒时 fix_ok=False（train_trial 退回静息均值）；受试者 ID 疑似同一人时拒绝运行
+    （--allow-id-collisions）；以前的曝光按全景（pair）计，看过图片线再看视频线也算看过。
   - 可用试次：quality == "ok" 且 attempt == 1 且已评分，trial_class 不是 practice / closing，且该受试者更早的会话里
     没看过该刺激；旧数据（stimulus.csv 无 quality 或 exposed 列）沿用旧规则：quality != "bad" 且 attempt == 1 且已评分。
     --keep-repeats 放行 attempt > 1，--allow-prior-exposure 放行以前看过的。
@@ -96,12 +103,13 @@ FEA_DIM = cio.FEA_DIM
 # 与 v3 控制打点（指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause）；
 # 与 analyze_yield.py 同一集合（接口约定：头显诊断事件）
 NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
-                   "instructions_done", "subject_pause"}
+                   "instructions_done", "subject_pause", "door_closed", "phase_applied"}   # door_closed：与 bang 是同一物理事件
 OUT_NPZ = ("trials.npz", "posed.npz", "events.npz")   # 每次运行先删再写，本次为空的那项就不存在
 OUT_CSV = ("trials.csv",)                             # 同上（participants.csv 每次都写）
 TRIALS_CSV_COLS = ["subject", "session", "trial", "stimulus_id", "scene_id", "condition", "line", "lang", "position",
                    "rating_ms", "onset_src", "sha", "release", "purpose", "valence", "arousal", "label7", "intensity",
-                   "eyes_closed_frac", "look_away_frac", "stim_luminance", "stim_colorfulness", "stim_motion"]
+                   "eyes_closed_frac", "look_away_frac", "stim_luminance", "stim_colorfulness", "stim_motion",
+                   "notes", "presentation", "fix_clean_s"]
 SUBJECT_INFO_COLS = ["age", "gender", "handedness", "glasses", "headset_fit", "ipd_mm", "native_lang", "ja_proficiency",
                      "vr_experience", "eye_makeup", "facial_hair"]
 CONSENT_COLS = ["general", "version", "date", "share_dataset", "secondary_use", "recontact"]
@@ -267,6 +275,14 @@ def main():
                     help="post SSQ 总分超过此值的受试者整人剔除（默认不剔除，只报告）")
     ap.add_argument("--min-conf", type=float, default=0.0,
                     help="丢弃 min(conf_lower, conf_upper) 低于该值的帧（默认 0 = 不过滤）")
+    ap.add_argument("--keep-noted", action="store_true",
+                    help="保留刺激期有操作员 artifact 标注（说话 / 咳嗽 / 调整头显 / 噪声）的试次（默认丢弃：noted）")
+    ap.add_argument("--keep-presentation-issues", action="store_true",
+                    help="保留头显报 video_error / onset_fallback 的试次（默认丢弃：呈现失败或 onset 是猜的）")
+    ap.add_argument("--allow-id-collisions", action="store_true",
+                    help="受试者 ID 疑似同一人（p1 / P01）时照样生成（默认拒绝：LOSO 会让同一人跨折泄漏）")
+    ap.add_argument("--min-fix-s", type=float, default=1.0,
+                    help="注视基线去掉暂停 / 失焦 / 标注区间后至少剩多少秒，否则视为没算出（fix_ok=False）")
     ap.add_argument("--evt-pre-s", type=float, default=1.0, help="事件锁定窗口：事件前多少秒")
     ap.add_argument("--evt-post-s", type=float, default=4.0, help="事件锁定窗口：事件后多少秒")
     args = ap.parse_args()
@@ -277,10 +293,10 @@ def main():
                               "session", "stimulus_id", "condition", "trial", "attempt", "fea_cov",
                               "kind", "trial_class", "rating_mode", "onset_src", "rating_src", "prior_exposures",
                               "stim_sha", "rest_mean", "rest_src", "line", "purpose", "position",
-                              "eyes_closed_frac", "look_away_frac", "gaze", "head")}
+                              "eyes_closed_frac", "look_away_frac", "notes", "presentation", "gaze", "head")}
     trial_rows = []                                   # trials.csv（与 trials 同序）
     posed = {k: [] for k in ("X", "mask", "emotion", "rep", "subj", "session")}
-    evts = {k: [] for k in ("X", "mask", "subj", "session", "stimulus_id", "key", "trial")}
+    evts = {k: [] for k in ("X", "mask", "subj", "session", "stimulus_id", "key", "trial", "usable", "trial_class")}
     E = int(round((args.evt_pre_s + args.evt_post_s) * args.rate_hz))
     subj_stats = {}
     dropped = Counter()
@@ -295,8 +311,14 @@ def main():
         raise SystemExit(2)
     sessions = cio.list_sessions(args.root, include_pilot=args.include_pilot, include_norming=args.include_norming)
     skipped = cio.report_skipped(sessions)
-    for w in cio.subject_id_warnings(sessions):
+    id_warns = cio.subject_id_warnings(sessions)
+    for w in id_warns:
         print(f"[警告] {w}")
+    collisions = [w for w in id_warns if w.startswith("受试者 ID 疑似同一人")]
+    if collisions and not args.allow_id_collisions:
+        print("[错误] 有疑似同一人的受试者 ID（见上）：LOSO 会把同一个人分到不同折，且以前看过的刺激不会被识别。"
+              "\n       改目录名合并、在 review.json 排除，或核对后加 --allow-id-collisions。", file=sys.stderr)
+        raise SystemExit(2)
     prior = cio.prior_exposure_index(sessions)        # 含被跳过的会话（人确实看过了）
 
     for s in sessions:
@@ -310,7 +332,7 @@ def main():
         if fd is None:
             print(f"[跳过] {subject}/{session}：没有可用的 fea.csv")
             continue
-        for k in ("n_raw", "n_audio", "n_api_dup", "n_low_conf", "n_bad_row", "n_bad_len"):
+        for k in ("n_raw", "n_audio", "n_api_dup", "n_low_conf", "n_bad_row", "n_bad_len", "n_sdk_dup"):
             fea_stats[k] += fd.stats.get(k, 0)
         ts, feats = fd.ts, fd.feats
         has_gaze, has_head = fd.has(*cio.GAZE_COLS), fd.has(*cio.HEAD_COLS)
@@ -318,6 +340,10 @@ def main():
         any_head |= has_head
         events = cio.read_csv(os.path.join(sdir, "events.csv"))
         prows = cio.phase_rows(events)
+        flags = cio.trial_flags(events)
+        note_ev = cio.note_events(events)
+        base_excl = cio.baseline_excluded_intervals(events)
+        usable_trials, class_of_trial = set(), {}
         per_subj[subject]["sessions"] += 1
 
         # 静息段：每个有 fea.csv 的会话都读（没有 stimulus.csv 的也读，D6）；去掉暂停与 App 失焦区间
@@ -348,6 +374,7 @@ def main():
                 trial_key = str(r.get("trial") or "")
                 sid = r.get("image_id") or ""
                 rep = reports.get(trial_key)
+                class_of_trial[trial_key] = cio.trial_class_of(r)   # events.npz 的 trial_class（所有试次都记）
                 if not cio.is_main_trial(r):              # practice / closing：不进数据集，只计数
                     per_subj[subject]["nonmain"] += 1
                     dropped[cio.trial_class_of(r)] += 1
@@ -362,10 +389,23 @@ def main():
                     if why == "prior_exposure":
                         per_subj[subject]["prior"] += 1
                     continue
+                if not cio.report_matches(rep, r):            # 自评的刺激 ID 与该试次不符（后端 QC 按 (trial, id) 配对）
+                    dropped["rating_mismatch"] += 1
+                    continue
+                fl = flags.get(trial_key, Counter())
+                pres = ";".join(f"{k}={v}" for k, v in sorted(fl.items()) if not k.startswith("note:"))
+                if not args.keep_presentation_issues and any(fl.get(k) for k in cio.PRESENTATION_FAIL_EVENTS):
+                    dropped["presentation_fail"] += 1
+                    continue
                 per_subj[subject]["usable"] += 1
                 on, off = cio.to_int(r.get("onset_ms")), cio.to_int(r.get("offset_ms"))
                 if on is None or off is None:
                     dropped["no_onset"] += 1
+                    continue
+                # 标注区间 [t − NOTE_PRE_MS, t + NOTE_POST_MS] 与刺激期 [on, off) 重叠的 artifact 标注
+                noted = sorted({k for t, k in note_ev if t - cio.NOTE_PRE_MS < off and t + cio.NOTE_POST_MS > on})
+                if noted and not args.keep_noted:
+                    dropped["noted"] += 1
                     continue
                 n = max(0, min(T, int((off - on) / 1000 * args.rate_hz)))
                 x, mk = cio.grid_window(ts, feats, on, T, args.rate_hz, gap_ms)
@@ -375,9 +415,17 @@ def main():
                     dropped["invalid"] += 1
                     continue
                 per_subj[subject]["kept"] += 1
+                usable_trials.add(trial_key)
                 a, b, src = cio.baseline_window(prows, trial_key, on, args.fix_s, tail_s=args.fix_tail_s)
-                fix_src[src] += 1
-                fm = cio.mean_between(ts, feats, a, b)
+                # 注视基线去掉暂停 / 失焦 / artifact 标注区间（2026-11-26：以前只有静息段去掉了）
+                spans = cio.clean_spans([(a, b)], base_excl, min_ms=100)
+                fix_clean_s = sum(y - x for x, y in spans) / 1000.0
+                fm = None
+                if fix_clean_s >= args.min_fix_s:
+                    parts = [feats[np.searchsorted(ts, x):np.searchsorted(ts, y)] for x, y in spans]
+                    parts = [q for q in parts if len(q)]
+                    fm = np.concatenate(parts).mean(0).astype("float32") if parts else None
+                fix_src[src if fm is not None else src + "_unclean"] += 1
                 gz = cio.grid_extra(fd, cio.GAZE_COLS, on, T, args.rate_hz, gap_ms, mk) if has_gaze else None
                 hd = (cio.grid_extra(fd, cio.HEAD_COLS, on, T, args.rate_hz, gap_ms, mk, angular=True)
                       if has_head else None)
@@ -412,6 +460,8 @@ def main():
                 trials["position"].append(int(pos.get((trial_key, sid), 0)))
                 trials["eyes_closed_frac"].append(ecf)
                 trials["look_away_frac"].append(laf)
+                trials["notes"].append(",".join(noted))
+                trials["presentation"].append(pres)
                 sha_rows.append((sid, sha, f"{subject}/{session}"))
                 k = int(np.searchsorted(rest_starts, on, side="right")) - 1
                 trials["rest_mean"].append(rest_phases[k][1].astype("float32") if k >= 0 else None)
@@ -429,7 +479,8 @@ def main():
                     "label7": label7, "intensity": _fmt(cio.to_int(rep.get("intensity"))),
                     "eyes_closed_frac": _fmt(ecf), "look_away_frac": _fmt(laf),
                     "stim_luminance": _fmt(sf["luminance"]), "stim_colorfulness": _fmt(sf["colorfulness"]),
-                    "stim_motion": _fmt(sf["motion"], 6)})
+                    "stim_motion": _fmt(sf["motion"], 6), "notes": ",".join(noted), "presentation": pres,
+                    "fix_clean_s": round(fix_clean_s, 3)})
 
         # 事件锁定窗口
         for e in events:
@@ -450,6 +501,9 @@ def main():
             evts["stimulus_id"].append(e.get("stimulus_id") or "")
             evts["key"].append(ev[4:])
             evts["trial"].append(cio.to_int(e.get("trial"), 0) or 0)
+            tk = str(e.get("trial") or "")
+            evts["usable"].append(tk in usable_trials)          # 该试次进了 trials.npz（可用、有效帧够、没被标注）
+            evts["trial_class"].append(class_of_trial.get(tk, ""))
 
         # 表演段：没有 stimulus.csv 的会话也读（D6）；按 capture_io.posed_usable 丢弃被截断（posed_short）、
         # 被暂停打断（posed_interrupted）、异常长（posed_long）的段
@@ -552,8 +606,8 @@ def main():
     if evts["X"]:
         np.savez_compressed(os.path.join(args.out, "events.npz"), build_id=np.asarray(build_id),
                             X=np.stack(evts["X"]), mask=np.stack(evts["mask"]),
-                            trial=np.asarray(evts["trial"], dtype="int64"),
-                            **{k: np.asarray(evts[k]) for k in ("subj", "session", "stimulus_id", "key")})
+                            trial=np.asarray(evts["trial"], dtype="int64"), usable=np.asarray(evts["usable"], dtype=bool),
+                            **{k: np.asarray(evts[k]) for k in ("subj", "session", "stimulus_id", "key", "trial_class")})
     stats = {sj: {"mean": np.concatenate(v).mean(0).round(5).tolist(),
                   "std": np.concatenate(v).std(0).round(5).tolist(),
                   "n_frames": int(sum(len(x) for x in v))} for sj, v in subj_stats.items()}
@@ -582,12 +636,19 @@ def main():
 
     n_prior = int(sum(1 for i in sel if trials["prior_exposures"][i] > 0))
     files = [fn for fn, have in zip(OUT_NPZ, (sel, posed["X"], evts["X"])) if have]
-    meta = {"build_id": build_id, "files": files, "csv_files": (["trials.csv"] if sel else []) + ["participants.csv"],
+    # simulate_sessions.py 写的会话 meta 带 simulated: true；记下来，下游（train_trial --save-model）据此给模型打标
+    sim_subj = sorted({s["subject"] for s in sessions if not s["skip"] and (s.get("meta") or {}).get("simulated")}
+                      & keep_subj & set(trials["subj"]))
+    meta = {"build_id": build_id, "root": args.root, "simulated_subjects": sim_subj,
+            "files": files, "csv_files": (["trials.csv"] if sel else []) + ["participants.csv"],
             "classes": CLASS_NAMES, "rate_hz": args.rate_hz, "max_s": args.max_s, "seq_len": T,
             "fix_s": args.fix_s, "fix_tail_s": args.fix_tail_s,
             "fix_window": "该试次 [fixation 开始, 进入 stimulus 阶段) 的最后 fix_tail_s 秒（0 = 整段）；"
                           "找不到退回 [onset − fix_s, onset)",
             "fix_window_src": dict(fix_src), "max_gap_s": args.max_gap_s, "min_valid": args.min_valid,
+            "min_fix_s": args.min_fix_s, "keep_noted": args.keep_noted,
+            "keep_presentation_issues": args.keep_presentation_issues,
+            "note_window_ms": [-cio.NOTE_PRE_MS, cio.NOTE_POST_MS], "note_kinds": list(cio.NOTE_ARTIFACT_KINDS),
             "min_trials": args.min_trials, "keep_repeats": args.keep_repeats, "include_pilot": args.include_pilot,
             "include_norming": args.include_norming, "allow_prior_exposure": args.allow_prior_exposure,
             "ssq_max": args.ssq_max, "ssq_excluded": ssq_excluded,
@@ -618,6 +679,7 @@ def main():
         print("  表演段丢弃（capture_io.posed_usable）：" + "，".join(f"{k}={v}" for k, v in sorted(posed_drop.items())))
     print(f"  fea 行：原始 {fea_stats['n_raw']}，ft_src=2 丢弃 {fea_stats['n_audio']}，"
           f"api_fea 重叠丢弃 {fea_stats['n_api_dup']}，低置信丢弃 {fea_stats['n_low_conf']}，"
+          f"sdk_ms 未推进的重复帧丢弃 {fea_stats['n_sdk_dup']}，"
           f"列数不符丢弃 {fea_stats['n_bad_len']}")
     print(f"  试次基线窗：{dict(fix_src)}（phase = 该试次注视阶段的最后 {args.fix_tail_s:g} s，"
           f"fixed = 退回 onset 前 {args.fix_s:g} s）")
@@ -638,7 +700,7 @@ def main():
         if any_gaze or any_head:
             print(f"  另存 gaze {cio.GAZE_COLS if any_gaze else '—'} / head {cio.HEAD_COLS if any_head else '—'}")
         print(f"  另存 trials.csv（{len(sel)} 行）与 participants.csv（{len(prow)} 名受试者）")
-        print(f"下一步：python CoreCode/backend/train_trial.py {args.out} --task label7 --loso")
+        print(f"下一步：python CoreCode/backend/train_trial.py {args.out} --task valence2 --perm 1000（主任务；label7 为次要）")
     else:
         # 没有受试者通过试次过滤：trials.npz 不生成（旧的已删），正式链路到此为止——即使写出了表演段 / 事件窗口也返回非 0
         print(f"\n[错误] 没有受试者达到 {args.min_trials} 个有效试次，未生成 trials.npz（{args.out} 里旧的已删除）。"

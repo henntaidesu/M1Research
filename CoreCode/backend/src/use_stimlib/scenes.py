@@ -1,7 +1,7 @@
 """场景预设：场景1、场景2、场景3……由实验者事先定好，取代原来「刺激种子 + DeepSeek 动态提示词」。
 
 每个场景是实验里的一个固定刺激位置：
-    id            稳定 id（S01、S02…），生成的图、评分、FEA 都靠它关联，改名、改序不影响
+    id            稳定 id（S01、S02…），生成的图、评分、blendshape 都靠它关联，改名、改序不影响
     name          场景名（给人看，如「黄昏海滩」）
     condition     目标条件（HVHA / HVLA / LVHA / LVLA / NEU），用于操纵检验
     prompt        画面描述（中英文均可；生成时自动补 360 全景前缀）
@@ -13,6 +13,7 @@
 """
 import json
 import threading
+import time
 
 from .. import config
 from . import conditions, library
@@ -64,8 +65,28 @@ def _adopt_legacy_pairs(scenes: list) -> None:
             library.write_meta(m["pair_id"], meta)
 
 
+def _used_ids() -> set:
+    """刺激库与评分表里出现过的场景 id（meta.scene_id、pair_id 的 "Sxx_" 前缀、ratings.csv 的 scene_id）。"""
+    out = set()
+    try:
+        for m in library.list_pairs():
+            out.add(str(m.get("scene_id") or ""))
+            out.add(str(m.get("pair_id") or "").partition("_")[0])
+    except OSError:
+        pass
+    try:
+        out |= {str(r.get("scene_id") or "") for r in library.read_ratings()}
+    except (OSError, ValueError):
+        pass
+    return {x for x in out if x}
+
+
 def _next_id(scenes: list) -> str:
-    nums = [int(s["id"][1:]) for s in scenes if s["id"][1:].isdigit()]
+    """审查 2026-11-26：以前只看现有场景取 max+1，删掉最后一个场景再新建就复用了它的 id——旧场景生成的候选
+    （meta.scene_id 相同）自动变成新场景的候选、还能被选用，按 scene_id 关联的评分 / 会话数据把两个场景混在一起。
+    现在已被刺激库 / 评分表用过的 id 也不再分配。"""
+    ids = [s["id"] for s in scenes] + sorted(_used_ids())
+    nums = [int(i[1:]) for i in ids if len(i) > 1 and i[0] == "S" and i[1:].isdigit()]
     return f"S{(max(nums) + 1) if nums else 1:02d}"
 
 
@@ -130,12 +151,46 @@ def update(scene_id: str, body: dict) -> list:
         scenes = _load()
         for i, s in enumerate(scenes):
             if s["id"] == scene_id:
+                old = s
                 scenes[i] = _clean(body, s)
+                new = scenes[i]
                 break
         else:
             raise ValueError("场景不存在")
         _save(scenes)
+    if old.get("condition") != new.get("condition") or old.get("name") != new.get("name"):
+        _sync_pairs(scene_id, new, old)
     return list_scenes()
+
+
+def _sync_pairs(scene_id: str, new: dict, old: dict) -> list:
+    """场景的条件 / 名称改了 → 同步到该场景全部候选对的 meta.condition / meta.scene（审查 2026-11-26）。
+
+    以前 meta 只在生成时抄一次：正式试次（protocol.resolve）按 scenes.json 的条件，而 library.stimuli_of /
+    catalog（练习 / 结束 / 附加刺激、ratings.csv、对比评定、按条件筛选）按 meta 的旧条件，同一张图两个标签。
+    条件改动记进 meta.condition_history（以前的会话按当时的值记录，不改）。返回改过的 pair_id。"""
+    changed = []
+    for m in library.list_pairs():
+        if m.get("scene_id") != scene_id:
+            continue
+        pid = m["pair_id"]
+        with library._LOCK:
+            meta = library.read_meta(pid)
+            if not meta or meta.get("scene_id") != scene_id:
+                continue
+            dirty = False
+            if new.get("condition") and meta.get("condition") != new["condition"]:
+                meta.setdefault("condition_history", []).append(
+                    {"from": meta.get("condition"), "to": new["condition"], "ts_ms": int(time.time() * 1000)})
+                meta["condition"] = new["condition"]
+                dirty = True
+            if new.get("name") and meta.get("scene") != new["name"]:
+                meta["scene"] = new["name"]
+                dirty = True
+            if dirty:
+                library.write_meta(pid, meta)
+                changed.append(pid)
+    return changed
 
 
 def delete(scene_id: str) -> list:

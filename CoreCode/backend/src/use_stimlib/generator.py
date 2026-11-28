@@ -20,10 +20,24 @@ mode=pair 只出新的对（新 pair_id），不受影响。
   wrap_pad → Wan2.2 I2V（同一张上传图，最多 1+qc_retries 次，严格一个接一个）→ unwrap →
   结构漂移质检（不过就换种子 seed + a*100003 重生成，留最好的一次）→ 静态区锁定 →
   最佳切点 + 光流对齐过渡循环 → 编码整数个周期。
+
+审查 2026-11-26（mode=video 替换已有对的文件）：
+  - 提示词：画面描述用生成这张全景时记下的，动态描述用场景**现在**的 motion（_video_prompt）。以前整句沿用 meta 里
+    的旧视频提示词，场景里改了 motion 再「重新生成视频」不起作用（S03 2026-11-25 那次重生成仍是「风扇转动」）。
+  - 存档：替换前把旧的 video / still / thumb / pano + meta.json 存到 lib/<pair>/superseded/<时间>_<旧sha>/
+    （同盘硬链接，不行就复制），meta.history 记一条；以前的会话按 stimulus.csv 的 sha 还能找回当时的文件。
+  - 预写日志：换文件之前先在 meta 写 replacing（新 sha + 要写的字段）并置 matched=false，全部换完再一次写回；
+    进程在中途退出时下次 status() / start() 按磁盘文件的实际 md5 收尾（recover_interrupted）。以前视频换了、
+    meta 没写就退出 → meta.sha.video 仍是旧值，旧的人工复核（sha 相同）对一个没人看过的新视频「有效」。
+  - 实验运行中（含收尾）不替换：等这一场结束再换（停止按钮可中断）。开始前检查的 generator 项可以被强制越过。
+  - 停止打断了重试、手里最好的一次又没过门槛时，不再拿它替换现有文件。
 """
+import json
 import logging
+import os
 import random
 import re
+import shutil
 import threading
 import time
 
@@ -52,7 +66,15 @@ MODES = ("pair", "video")
 QC_SEED_STRIDE = 100003         # 第 a 次重试的种子 = seed + a*100003（可复现，不撞下一个候选的 seed+1）
 REPLACE_WAIT_VIDEO_S = 180.0    # 旧 video.mp4 被占用（头显 WAN 预取 35 MB / 网页播放器）时最多等多久再替换
 REPLACE_WAIT_IMAGE_S = 60.0
-_AUTO_NOTE = re.compile(r"^auto: structure drift [^|]*(?:\|\s*)?")
+# 审查 2026-11-26：可测（可信像素够多）的采样帧比例低于此值时漂移量不出来，不算通过（要人看）
+QC_MIN_MEASURED = 0.5
+SUPERSEDED_DIR = "superseded"   # 替换前的旧版本：lib/<pair>/superseded/<时间>_<旧sha前8位>/
+JOURNAL_KEY = "replacing"       # meta 里的预写日志（替换进行中 / 中途退出）
+SESSION_WAIT_POLL_S = 2.0
+# 自动前缀（每次重新生成时先全部去掉再按本次结果加）："auto: structure drift …"、"auto: loop ghost …"
+_AUTO_NOTE = re.compile(r"^auto: (?:structure drift|loop ghost|replace interrupted)[^|]*(?:\|\s*)?")
+_RECOVER_LOCK = threading.Lock()
+_recovered = False
 
 _LOCK = threading.Lock()
 _stop = threading.Event()
@@ -75,6 +97,8 @@ def _set(**kw) -> None:
 
 
 def status() -> dict:
+    if not _recovered:              # 审查 2026-11-26：本进程第一次被问状态时（流程检查 / 开始前检查都会问）收尾上次中断的替换
+        recover_interrupted()
     with _LOCK:
         s = dict(_state)
         s["log"] = list(_state["log"])
@@ -260,6 +284,7 @@ def start(params: dict) -> dict:
     mode = str(params.get("mode") or "pair")
     if mode not in MODES:
         raise ValueError(f"mode 只能是 {' / '.join(MODES)}")
+    recover_interrupted()           # 审查 2026-11-26：先收尾上次进程中断的替换（只在本进程第一次时真正扫描）
     skipped = []
     if mode == "video":
         p, skipped = _merge_video(params)
@@ -419,13 +444,32 @@ def _gpu_seconds(prompt_id: str):
         return None
 
 
-def _qc_note(note: str, vqc: dict) -> str:
-    """质检备注：去掉上一次自动加的前缀；本次没过门槛就加 "auto: structure drift X px > 阈值"。"""
-    rest = _AUTO_NOTE.sub("", note or "", count=1).strip()
-    if vqc["pass"]:
-        return rest[:200]
-    auto = f"auto: structure drift {vqc['qc_mean']:.1f} px > {vqc['threshold']:g}"
-    return (auto + (" | " + rest if rest else ""))[:200]
+def _strip_auto(note: str) -> str:
+    """去掉开头所有自动前缀段（以前只去掉第一段 structure drift）。"""
+    rest = note or ""
+    while True:
+        new = _AUTO_NOTE.sub("", rest, count=1)
+        if new == rest:
+            return rest.strip()
+        rest = new
+
+
+def _qc_note(note: str, vqc: dict, vloop: dict | None = None) -> str:
+    """质检备注：去掉上一次自动加的前缀；本次没过门槛就加 "auto: structure drift X px > 阈值"。
+
+    审查 2026-11-26：可测采样帧太少（量不出）写 "auto: structure drift unmeasurable …"；循环过渡有可见双影
+    （video_loop.ghost_flag）另加 "auto: loop ghost X px"——以前这个标记只躺在 meta 里，网页卡片上看不到。"""
+    rest = _strip_auto(note)
+    auto = []
+    if not vqc["pass"]:
+        mf, mmin = vqc.get("measured_frac"), vqc.get("min_measured")
+        if mf is not None and mmin is not None and mf < mmin:
+            auto.append(f"auto: structure drift unmeasurable (measured {mf:.0%} of samples < {mmin:.0%})")
+        else:
+            auto.append(f"auto: structure drift {vqc['qc_mean']:.1f} px > {vqc['threshold']:g}")
+    if vloop and vloop.get("ghost_flag"):
+        auto.append(f"auto: loop ghost {float(vloop.get('ghost_px_mid') or 0):.1f} px")
+    return " | ".join(auto + ([rest] if rest else []))[:200]
 
 
 def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op: dict) -> dict:
@@ -438,7 +482,8 @@ def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op
     n_att = int(vp["qc_retries"]) + 1
     name = comfy.upload_image(postprocess.encode_png(postprocess.wrap_pad(pano, W, H, pad)),
                               f"stimlib_{pair_id}.png")
-    attempts, best, best_frames, best_q = [], None, None, float("inf")
+    # 审查 2026-11-26：最好的一次按 (量不出, qc_mean) 排：可测的优先，其次漂移小的
+    attempts, best, best_frames, best_key = [], None, None, (2, float("inf"))
     for a in range(n_att):
         if a and _stop.is_set():
             _log(f"{pair_id}：收到停止，不再重试，用已有最好的一次")
@@ -454,7 +499,7 @@ def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op
             if len(outs) < 8:
                 raise comfy.ComfyError(f"视频帧数异常：{len(outs)}")
             frames = [postprocess.unwrap(postprocess.decode_png(comfy.fetch(*o)), W, pad) for o in outs]
-            qmax, qmean = videoproc.qc(frames)
+            qmax, qmean, qinfo = videoproc.qc(frames, return_info=True)
         except Exception as e:      # noqa: BLE001 —— 重试失败（坏帧 / 网络断 / cv2.error …）不能丢掉已有的好结果
             if best is None:
                 raise
@@ -464,14 +509,19 @@ def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op
             why = "已取消" if _stop.is_set() else f"失败（{type(e).__name__}: {e}）"
             _log(f"{pair_id} 视频第 {a + 1} 次生成{why}，用已有最好的一次")
             break
+        mfrac = float(qinfo.get("measured_frac", 1.0))
         rec = {"seed": vseed, "qc_max": round(qmax, 3), "qc_mean": round(qmean, 3),
+               "measured_frac": round(mfrac, 3),
                "gpu_s": _gpu_seconds(pid), "wall_s": round(time.time() - t0, 1), "frames": len(frames)}
         attempts.append(rec)
-        ok = qmean <= thr
+        measurable = mfrac >= QC_MIN_MEASURED
+        ok = measurable and qmean <= thr
         _log(f"{pair_id} 视频第 {a + 1}/{n_att} 次（seed {vseed}）：结构漂移 {qmean:.2f} px"
-             f"（峰值 {qmax:.2f}，门槛 {thr:g}）{'通过' if ok else '未通过'}")
-        if qmean < best_q:                  # 平手留先出的那次
-            best, best_frames, best_q = rec, frames, qmean
+             f"（峰值 {qmax:.2f}，门槛 {thr:g}，可测采样帧 {mfrac:.0%}）"
+             f"{'通过' if ok else ('未通过' if measurable else '量不出（可测帧太少），不算通过')}")
+        key = (0 if measurable else 1, qmean)
+        if key < best_key:                  # 平手留先出的那次
+            best, best_frames, best_key = rec, frames, key
         frames = None
         if ok:
             break
@@ -494,10 +544,11 @@ def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op
         tmp.unlink(missing_ok=True)
         raise
     period = len(loop)
-    passed = best_q <= thr
+    passed = best_key[0] == 0 and best_key[1] <= thr
     info["video_loop"]["repeats"] = total // period if total % period == 0 else round(total / period, 3)
     info["video_qc"] = {"attempts": attempts, "accepted_seed": best["seed"], "qc_mean": best["qc_mean"],
-                        "qc_max": best["qc_max"], "pass": passed, "threshold": thr, "max_attempts": n_att}
+                        "qc_max": best["qc_max"], "pass": passed, "threshold": thr, "max_attempts": n_att,
+                        "measured_frac": best["measured_frac"], "min_measured": QC_MIN_MEASURED}
     info["video_info"] = {"gen_frames": n_gen, "loop_frames": period, "period_frames": period,
                           "total_frames": total, "fps": vp["fps"], "duration_s": round(total / vp["fps"], 3),
                           "width": out_w, "height": out_h, "whole_periods": vp["whole_periods"]}
@@ -512,32 +563,64 @@ def _render_video(pair_id: str, d, pano, video_pos: str, seed: int, vp: dict, op
     return {"tmp": tmp, "still": still, "sha_video": sha, "features": features, "info": info}
 
 
-def _apply_video_meta(meta: dict, res: dict, video_pos: str) -> None:
-    """把视频线结果写进 meta（不含 still / thumb）。meta.qc 不动：那是实验员逐对的判定，剔除会连图片线一起隐藏。"""
+_VIDEO_META_KEYS = ("video_info", "video_qc", "video_loop", "video_stab", "video_params")
+
+
+def _video_fields(res: dict, video_pos: str) -> dict:
+    """视频线结果里要写进 meta 的字段（可 JSON 序列化：也存进预写日志 meta.replacing.video）。"""
     info = res["info"]
+    return {"sha": res["sha_video"], "features": res["features"], "seed": info["video_qc"]["accepted_seed"],
+            "prompt": video_pos, **{k: info[k] for k in _VIDEO_META_KEYS}}
+
+
+def _apply_video_fields(meta: dict, vf: dict) -> None:
+    """把视频线字段写进 meta（不含 still / thumb）。meta.qc 不动：那是实验员逐对的判定，剔除会连图片线一起隐藏。"""
     meta.setdefault("files", {})["video"] = "video.mp4"
-    meta.setdefault("sha", {})["video"] = res["sha_video"]
-    meta.setdefault("features", {})["video"] = res["features"]
-    meta.setdefault("seeds", {})["video"] = info["video_qc"]["accepted_seed"]
-    meta.setdefault("prompts", {}).update(video=video_pos, video_negative=conditions.VIDEO_NEGATIVE)
+    meta.setdefault("sha", {})["video"] = vf["sha"]
+    meta.setdefault("features", {})["video"] = vf["features"]
+    meta.setdefault("seeds", {})["video"] = vf["seed"]
+    meta.setdefault("prompts", {}).update(video=vf["prompt"], video_negative=conditions.VIDEO_NEGATIVE)
     meta.setdefault("models", {})["video"] = dict(workflows.VIDEO_MODELS)
-    for k in ("video_info", "video_qc", "video_loop", "video_stab", "video_params"):
-        meta[k] = info[k]
-    meta["qc_note"] = _qc_note(meta.get("qc_note", ""), info["video_qc"])
+    for k in _VIDEO_META_KEYS:
+        meta[k] = vf[k]
+    meta["qc_note"] = _qc_note(meta.get("qc_note", ""), vf["video_qc"], vf.get("video_loop"))
     meta["matched"] = True
 
 
-def _video_prompt(meta: dict) -> str:
-    """已有对的视频提示词：优先用生成这张全景时记下的（场景提示词之后可能改过，全景内容却没变）。"""
+def _apply_video_meta(meta: dict, res: dict, video_pos: str) -> None:
+    _apply_video_fields(meta, _video_fields(res, video_pos))
+
+
+def _pano_desc(meta: dict) -> str:
+    """生成这张全景时的画面描述（scenes.prompts 的逆：meta.prompts.pano 去掉 PANO_PREFIX）；没有为空串。"""
+    pano = ((meta.get("prompts") or {}).get("pano") or "").strip()
+    if pano.startswith(conditions.PANO_PREFIX):
+        pano = pano[len(conditions.PANO_PREFIX):].strip()
+    return pano
+
+
+def _video_prompt_src(meta: dict) -> tuple:
+    """已有对的视频提示词 → (提示词, 动态描述的来源 "scene" / "meta")。
+
+    画面描述用生成这张全景时记下的（场景提示词之后可能改过，全景内容却没变）；动态描述（motion）用场景**现在**的：
+    审查 2026-11-26——以前整句沿用 meta.prompts.video，场景里改了 motion（如 S03 改成「风扇关着不动」防闪烁）
+    再「重新生成视频」仍按旧 motion 生成，2026-11-25 那次 S03 重生成用的就是「fan blades spinning」。
+    场景已删除时退回 meta 里记下的整句。"""
     pr = meta.get("prompts") or {}
-    if (pr.get("video") or "").strip():
-        return pr["video"].strip()
     scene = scenes.get(meta["scene_id"]) if meta.get("scene_id") else None
+    desc = _pano_desc(meta)
     if scene:
-        return scenes.prompts(scene)[1]
-    if (pr.get("pano") or "").strip():
-        return scenes.prompts({"prompt": pr["pano"], "motion": ""})[1]
+        base = {"prompt": desc, "motion": scene.get("motion") or ""} if desc else scene
+        return scenes.prompts(base)[1], "scene"
+    if (pr.get("video") or "").strip():
+        return pr["video"].strip(), "meta"
+    if desc:
+        return scenes.prompts({"prompt": desc, "motion": ""})[1], "meta"
     raise ValueError("该对没有提示词，无法生成视频")
+
+
+def _video_prompt(meta: dict) -> str:
+    return _video_prompt_src(meta)[0]
 
 
 def _make_pair(pair_id: str, scene: dict, seed: int, p: dict) -> None:
@@ -575,6 +658,7 @@ def _make_pair(pair_id: str, scene: dict, seed: int, p: dict) -> None:
         # ② 视频：补边 → I2V（质检重试）→ 去补边 → 静态区锁定 → 最佳切点光流循环 → 放大编码
         _step("video")
         res = _render_video(pair_id, d, pano, video_pos, seed, vp, op)
+        res["info"]["video_params"]["motion_source"] = "scene"
         postprocess.replace_file(res["tmp"], d / "video.mp4")
         _apply_video_meta(meta, res, video_pos)
         # 图片线 = 同一处理链的第 0 帧（与视频同分辨率、同放大、同接缝处理）
@@ -590,61 +674,238 @@ def _make_pair(pair_id: str, scene: dict, seed: int, p: dict) -> None:
     meta["sha"]["still"] = postprocess.file_md5(d / "still.jpg")
     meta["features"]["image"] = postprocess.still_stats(still)
     meta["status"] = "ok" if meta["files"].get("video") else "image_only"
-    library.write_meta(pair_id, meta)
+    # 审查 2026-11-26：重读再写（与 _make_video 同一把锁）。生成的几分钟里这个新候选已出现在 ③ 里，实验员可能
+    # 已改过 qc / 备注；以前直接写内存里的 meta 会覆盖掉，被删除了还会由 write_meta 重建出一个僵尸对。
+    with library._LOCK:
+        cur = library.read_meta(pair_id)
+        if cur is None:
+            raise ValueError("生成期间该对已被删除，结果丢弃")
+        meta["qc"] = cur.get("qc", meta["qc"])
+        # 审查 2026-11-26：生成期间场景改了条件 / 名称，scenes._sync_pairs 已同步进磁盘上的 meta（condition /
+        # scene / condition_history）；以前这里只抄回 qc，内存里生成开始时的旧值会把同步结果覆盖回去。
+        for k in ("condition", "scene", "scene_id", "condition_history"):
+            if k in cur:
+                meta[k] = cur[k]
+        note = str(cur.get("qc_note") or "")
+        meta["qc_note"] = (_qc_note(note, meta["video_qc"], meta.get("video_loop"))
+                           if isinstance(meta.get("video_qc"), dict) else note[:200])
+        library.write_meta(pair_id, meta)
+
+
+# ── mode=video：替换已有对的文件（预写日志 + 存档旧版本）────────────────────
+def _wait_no_session(pair_id: str) -> None:
+    """实验运行中（含收尾）不替换刺激文件：等这一场结束（审查 2026-11-26）。停止按钮可中断（→ ComfyError 已取消）。
+    开始前检查的 generator 项是 error 级但可以强制越过，所以生成线程自己也要守住。"""
+    from . import playback              # 懒加载（playback 懒加载本模块）
+    told = False
+    while playback.sequence_running():
+        if _stop.is_set():
+            raise comfy.ComfyError("已取消")
+        if not told:
+            told = True
+            _cur(step="wait_session")
+            _log(f"{pair_id}：实验正在运行，新视频已生成好，等本场结束后再替换文件（点停止则放弃这一对）")
+        time.sleep(SESSION_WAIT_POLL_S)
+
+
+def _link_or_copy(src, dst) -> None:
+    """同盘硬链接（瞬间、不占空间；之后 os.replace 只换掉原名字，存档的那份数据还在），不行就复制。"""
+    try:
+        os.link(src, dst)
+    except OSError:
+        shutil.copy2(src, dst)
+
+
+def _archive_current(pair_id: str, d, meta: dict) -> dict | None:
+    """替换前把这一对当前的刺激文件 + meta.json 存到 lib/<pair>/superseded/<时间>_<旧sha前8位>/，返回 meta.history 的一条。
+    没有可存的文件（还没有 still / video）返回 None。审查 2026-11-26：以前直接覆盖，用过这一对的会话按 stimulus.csv
+    的 sha 再也找不到当时看的文件（S03 那次是手工备份到 Stimulus/_superseded 的）。"""
+    files = meta.get("files") or {}
+    sha = dict(meta.get("sha") or {})
+    names = []
+    for key, default in (("video", ""), ("still", "still.jpg"), ("thumb", "thumb.jpg"), ("pano", "pano.png")):
+        name = files.get(key) or default
+        if name and (d / name).is_file():
+            names.append(name)
+    if not any(n for n in names if n not in ("thumb.jpg", "pano.png")):
+        return None
+    tag = time.strftime("%Y%m%d_%H%M%S") + "_" + ((sha.get("video") or sha.get("still") or "nosha")[:8])
+    dst = d / SUPERSEDED_DIR / tag
+    n = 2
+    while dst.exists():
+        dst = d / SUPERSEDED_DIR / f"{tag}_{n}"
+        n += 1
+    dst.mkdir(parents=True)
+    for name in names:
+        _link_or_copy(d / name, dst / name)
+    (dst / "meta.json").write_text(json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8")
+    return {"ts_ms": int(time.time() * 1000), "reason": "regenerate_video",
+            "dir": f"{SUPERSEDED_DIR}/{dst.name}", "sha": sha, "files": names,
+            "video_created_ms": (meta.get("video_params") or {}).get("created_ms")}
+
+
+def _begin_replace(pair_id: str, d, vf: dict, image: dict) -> None:
+    """换文件之前（library._LOCK 下重读）：存档旧版本、写预写日志 meta.replacing、matched=false。"""
+    with library._LOCK:
+        meta = library.read_meta(pair_id)
+        if meta is None:
+            raise ValueError("生成期间该对已被删除，结果丢弃")
+        if meta.get(JOURNAL_KEY):           # 上次中断的日志还在（理论上 recover_interrupted 已处理）：先按磁盘收尾
+            _recover_meta(pair_id, d, meta, clean_tmp=False)    # *.new.* 此刻是本次的新文件，不能删
+        hist = _archive_current(pair_id, d, meta)
+        if hist:
+            meta.setdefault("history", []).append(hist)
+        meta[JOURNAL_KEY] = {"ts_ms": int(time.time() * 1000), "pid": os.getpid(),
+                             "sha": {"video": vf["sha"], "still": image["sha"]},
+                             "prev": {"matched": meta.get("matched"), "status": meta.get("status")},
+                             "video": vf, "image": image}
+        meta["matched"] = False
+        library.write_meta(pair_id, meta)
+
+
+def _settle(meta: dict, video_new: bool, still_new: bool) -> None:
+    """按实际换上的文件收尾预写日志：换上的那条线写新字段，没换上的保持原样；两条都换上才 matched=true。"""
+    j = meta.pop(JOURNAL_KEY, None) or {}
+    prev = j.get("prev") or {}
+    if video_new and j.get("video"):
+        _apply_video_fields(meta, j["video"])
+        meta["status"] = "ok"
+    if still_new and j.get("image"):
+        meta.setdefault("files", {}).update(still="still.jpg", thumb="thumb.jpg")
+        meta.setdefault("sha", {})["still"] = j["image"]["sha"]
+        meta.setdefault("features", {})["image"] = j["image"]["features"]
+    if video_new and still_new:
+        meta["matched"] = True
+    elif video_new or still_new:            # 视频与静帧不再是同一次处理的结果：protocol / 冻结都会挡住视频线
+        meta["matched"] = False
+    else:                                   # 一个文件都没换：回到替换前
+        meta["matched"] = prev.get("matched", meta.get("matched", False))
+        if prev.get("status"):
+            meta["status"] = prev["status"]
+
+
+def _finish_replace(pair_id: str, video_new: bool, still_new: bool) -> dict:
+    with library._LOCK:                     # 重读：生成的几分钟里实验员可能改过 qc / 备注 / 复核
+        meta = library.read_meta(pair_id)
+        if meta is None:        # 换文件之后被删了：不能用内存里的旧 meta 写回去（write_meta 会重建目录 → 僵尸对）
+            raise ValueError("生成期间该对已被删除，结果丢弃")
+        _settle(meta, video_new, still_new)
+        library.write_meta(pair_id, meta)
+    return meta
+
+
+def _md5_or_empty(path) -> str:
+    try:
+        return postprocess.file_md5(path)
+    except OSError:
+        return ""
+
+
+def _recover_meta(pair_id: str, d, meta: dict, clean_tmp: bool = True) -> str:
+    """meta 里有上次中断留下的预写日志：按磁盘上 video.mp4 / still.jpg 的实际 md5 判定换没换上，收尾（不写盘）。
+    clean_tmp：顺手删掉上次留下的 *.new.* 临时文件。"""
+    j = meta.get(JOURNAL_KEY) or {}
+    sha = j.get("sha") or {}
+    v_new = bool(sha.get("video")) and _md5_or_empty(d / "video.mp4") == sha["video"]
+    s_new = bool(sha.get("still")) and _md5_or_empty(d / "still.jpg") == sha["still"]
+    _settle(meta, v_new, s_new)
+    if v_new != s_new:
+        note = str(meta.get("qc_note") or "")
+        meta["qc_note"] = ("auto: replace interrupted" + (" | " + note if note else ""))[:200]
+    if clean_tmp:
+        for t in ("video.new.mp4", "still.new.jpg", "thumb.new.jpg"):
+            (d / t).unlink(missing_ok=True)
+    return f"{pair_id}：上次替换中断（视频{'已' if v_new else '未'}换上、静帧{'已' if s_new else '未'}换上），已按磁盘文件收尾"
+
+
+def recover_interrupted() -> list:
+    """收尾上次进程在替换文件途中退出（崩溃 / 关掉后端窗口）留下的 meta.replacing（审查 2026-11-26）。
+    每个进程只扫描一次（status() / start() 第一次调用时），本进程自己的替换不会被当成中断。返回收尾说明列表。"""
+    global _recovered
+    with _RECOVER_LOCK:
+        if _recovered:
+            return []
+        _recovered = True
+        out = []
+        try:
+            pairs = [m["pair_id"] for m in library.list_pairs() if m.get(JOURNAL_KEY)]
+        except Exception:                   # noqa: BLE001 —— 收尾失败不能挡住生成状态查询
+            logger.exception("扫描中断的替换失败")
+            return out
+        for pid in pairs:
+            try:
+                d = library.pair_dir(pid)
+                with library._LOCK:
+                    meta = library.read_meta(pid)
+                    if not meta or not meta.get(JOURNAL_KEY):
+                        continue
+                    msg = _recover_meta(pid, d, meta)
+                    library.write_meta(pid, meta)
+                _log(msg)
+                out.append(msg)
+            except Exception:               # noqa: BLE001
+                logger.exception("收尾中断的替换失败：%s", pid)
+        return out
 
 
 def _make_video(pair_id: str, seed: int, p: dict) -> dict:
-    """mode="video"：已有对 → (重新)生成视频线，并把 still/thumb 换成匹配的第 0 帧。返回 meta.video_qc。"""
+    """mode="video"：已有对 → (重新)生成视频线，并把 still/thumb 换成匹配的第 0 帧。返回 meta.video_qc。
+
+    替换顺序（审查 2026-11-26）：新文件写好 → 等实验结束 → 查删除 / 冻结 → 存档旧版本 + 预写日志（matched=false）→
+    换 video.mp4 → 换 still.jpg → 一次写回 meta（matched=true）→ 最后换缩略图（只给网页看，换不上只记日志）。"""
     vp, op = p["video"], p["output"]
     meta = library.read_meta(pair_id)
     if not meta:
         raise ValueError("该对不存在（可能已被删除）")
     d = library.pair_dir(pair_id)
     pano = postprocess.decode_png((d / ((meta.get("files") or {}).get("pano") or "pano.png")).read_bytes())
-    video_pos = _video_prompt(meta)
+    video_pos, motion_src = _video_prompt_src(meta)
 
     _step("video")
     res = _render_video(pair_id, d, pano, video_pos, seed, vp, op)
+    res["info"]["video_params"]["motion_source"] = motion_src
+    vqc = res["info"]["video_qc"]
     _step("finalize")
     still = res["still"]
     tmp_still, tmp_thumb = d / "still.new.jpg", d / "thumb.new.jpg"
-    replaced = False
+    done = {"journal": False, "video": False, "still": False}
     try:
+        if _stop.is_set() and not vqc["pass"]:
+            # 停止打断了重试，手里只有没过门槛的那次：不拿它替换现有（可能已复核可用的）文件
+            raise comfy.ComfyError("已取消")
         postprocess.save_jpg(still, tmp_still)
         postprocess.save_jpg(postprocess.resize(still, 512, 256), tmp_thumb, quality=85)
-        sha_still = postprocess.file_md5(tmp_still)
+        image = {"sha": postprocess.file_md5(tmp_still), "features": postprocess.still_stats(still)}
+        _wait_no_session(pair_id)
         if library.read_meta(pair_id) is None:
             raise ValueError("生成期间该对已被删除，结果丢弃")
         _check_frozen(pair_id)          # 生成期间被冻结：不能替换冻结刺激集里的文件，结果丢弃
-        # 新文件全部写好之后才替换旧的；视频先换（最可能被占用：头显预取 / 网页播放器正在读旧文件，
-        # Windows 下文件开着就换不掉）。新视频花了几分钟 GPU，多等一会儿，别因为一次慢下载就整个丢掉。
+        _begin_replace(pair_id, d, _video_fields(res, video_pos), image)
+        done["journal"] = True
+        # 视频先换（最可能被占用：头显预取 / 网页播放器正在读旧文件，Windows 下文件开着就换不掉）。
+        # 新视频花了几分钟 GPU，多等一会儿，别因为一次慢下载就整个丢掉。
         postprocess.replace_file(res["tmp"], d / "video.mp4", timeout_s=REPLACE_WAIT_VIDEO_S,
                                  on_wait=lambda: _log(f"{pair_id}：旧 video.mp4 正被读取（头显 / 网页），"
                                                       f"最多等 {REPLACE_WAIT_VIDEO_S:.0f}s 再替换"))
-        replaced = True
+        done["video"] = True
         postprocess.replace_file(tmp_still, d / "still.jpg", timeout_s=REPLACE_WAIT_IMAGE_S)
-        postprocess.replace_file(tmp_thumb, d / "thumb.jpg", timeout_s=REPLACE_WAIT_IMAGE_S)
+        done["still"] = True
+        _finish_replace(pair_id, True, True)
     except BaseException:
-        if replaced:            # 视频已换、图没换上：meta 记新视频，但标成不匹配
-            with library._LOCK:
-                m = library.read_meta(pair_id)
-                if m:
-                    _apply_video_meta(m, res, video_pos)
-                    m["matched"] = False
-                    library.write_meta(pair_id, m)
+        if done["journal"]:     # 换到一半失败：按实际换上的文件收尾（视频换了、图没换上 → 记新视频，matched=false）
+            try:
+                _finish_replace(pair_id, done["video"], done["still"])
+            except Exception:   # noqa: BLE001 —— 日志留在 meta 里，下次进程启动时 recover_interrupted 收尾
+                logger.exception("stimlib 替换收尾失败")
+        tmp_thumb.unlink(missing_ok=True)
         raise
     finally:
-        for t in (res["tmp"], tmp_still, tmp_thumb):
+        for t in (res["tmp"], tmp_still):
             t.unlink(missing_ok=True)
-
-    with library._LOCK:         # 重读：生成的几分钟里实验员可能改过 qc / 备注
-        meta = library.read_meta(pair_id)
-        if meta is None:        # 换文件之后被删了：不能用内存里的旧 meta 写回去（write_meta 会重建目录 → 僵尸对）
-            raise ValueError("生成期间该对已被删除，结果丢弃")
-        _apply_video_meta(meta, res, video_pos)
-        meta.setdefault("files", {}).update(still="still.jpg", thumb="thumb.jpg")
-        meta.setdefault("sha", {})["still"] = sha_still
-        meta.setdefault("features", {})["image"] = postprocess.still_stats(still)
-        meta["status"] = "ok"
-        library.write_meta(pair_id, meta)
-    return res["info"]["video_qc"]
+    try:
+        postprocess.replace_file(tmp_thumb, d / "thumb.jpg", timeout_s=REPLACE_WAIT_IMAGE_S)
+    except OSError as e:
+        _log(f"{pair_id}：缩略图没换上（{type(e).__name__}），刺激文件与 meta 已更新")
+    finally:
+        tmp_thumb.unlink(missing_ok=True)
+    return vqc

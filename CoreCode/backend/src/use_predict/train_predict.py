@@ -48,7 +48,7 @@ _DEGENERATE_NOTE = ("persistence 基线退化：窗口与试次绑定，y ≡ y_
 
 
 def _macro_f1(cm):
-    """cm[t][p] 混淆矩阵 → macro-F1，只对真值里出现过的类别取平均（D11；纯 Python，避免引 sklearn）。"""
+    """cm[t][p] 混淆矩阵 → 标准 macro-F1（真值 ∪ 预测类别，见 metrics 模块说明；纯 Python，避免引 sklearn）。"""
     return metrics.macro_f1(cm)
 
 
@@ -144,6 +144,9 @@ def _fit(tr, va, params, dmeta, device_str=None, select="best"):
 
     from .seq_model import build_gru
 
+    seed = int(params.get("seed", 0))                 # 固定种子：GRU 初始化与 DataLoader 打乱可复现
+    torch.manual_seed(seed)
+    np.random.seed(seed)
     epochs = max(1, int(params.get("epochs", 15)))   # 防 epochs<1 使 best_state 为 None
     batch = int(params.get("batch_size", 64))
     lr = float(params.get("lr", 1e-3))
@@ -155,7 +158,8 @@ def _fit(tr, va, params, dmeta, device_str=None, select="best"):
 
     def loader(d, shuffle):
         ds = TensorDataset(torch.from_numpy(d["X"]), torch.from_numpy(d["y"]))
-        return DataLoader(ds, batch_size=batch, shuffle=shuffle)
+        return DataLoader(ds, batch_size=batch, shuffle=shuffle,
+                          generator=torch.Generator().manual_seed(seed) if shuffle else None)
 
     tl, vl = loader(tr, True), loader(va, False)
 
@@ -190,6 +194,25 @@ def _fit(tr, va, params, dmeta, device_str=None, select="best"):
     acc, f1 = _score(va["y"], best_pred)
     return best_state, {"acc": round(acc, 4), "macro_f1": round(f1, 4),
                         "block": _block_score(va["y"], best_pred, va.get("block"))}, best_pred
+
+
+def _predict_state(state, X, params, device_str=None):
+    """用 _fit 返回的权重对 X 预测（holdout 的测试集评测用）。"""
+    import numpy as np
+    import torch
+
+    from .seq_model import build_gru
+
+    device = torch.device(device_str or ("cuda" if torch.cuda.is_available() else "cpu"))
+    model = build_gru(X.shape[2], len(EN), hidden=int(params.get("hidden", 128)),
+                      layers=int(params.get("layers", 1))).to(device)
+    model.load_state_dict(state)
+    model.eval()
+    out = []
+    with torch.no_grad():
+        for s in range(0, len(X), 256):
+            out.append(model(torch.from_numpy(X[s:s + 256]).to(device)).argmax(1).cpu().numpy())
+    return np.concatenate(out) if out else np.zeros(0, dtype="int64")
 
 
 def _verdict(model_m, base):
@@ -234,7 +257,21 @@ def train_predict(dataset_dir: str, params: dict = None) -> dict:
                        "训出的指标不能作为研究结论，仅供调试。")
 
     best_state, model_m, _pred = _fit(tr, va, params, dmeta)
-    base = _baselines(tr["y"], va["y"], va.get("y_now"), va.get("block"))
+    # epoch 是在 val 上挑的，val 分数偏乐观、只作选择记录；有 test.npz 时以测试集为结论（2026-11-26 修正：
+    # 旧版把挑 epoch 用的 val 分数直接当结果报告，test.npz 从未评测）
+    te = _load_npz(ddir / "test.npz")
+    if te is not None and len(te["y"]):
+        val_sel = dict(model_m)
+        pred_te = _predict_state(best_state, te["X"], params)
+        acc, f1 = _score(te["y"], pred_te)
+        model_m = {"acc": round(acc, 4), "macro_f1": round(f1, 4),
+                   "block": _block_score(te["y"], pred_te, te.get("block")), "eval_split": "test",
+                   "val_selection": val_sel}
+        base = _baselines(tr["y"], te["y"], te.get("y_now"), te.get("block"))
+    else:
+        model_m = dict(model_m, eval_split="val（也用于挑 epoch，偏乐观；没有 test.npz）")
+        logger.warning("[predict-train] 没有 test.npz：报告的是挑 epoch 用的验证集分数，偏乐观")
+        base = _baselines(tr["y"], va["y"], va.get("y_now"), va.get("block"))
     verdict = _verdict(model_m, base)
     logger.info("[predict-train] %s", verdict)
 
@@ -261,6 +298,9 @@ def train_predict_loso(dataset_dir: str, params: dict = None) -> dict:
     if "subj" not in alld:
         raise ValueError("all.npz 缺 subj 字段，无法按受试者分折（请用新版 prepare_timeline_dataset.py 重新切窗）")
 
+    if dmeta.get("label_source") == "fea":
+        logger.warning("[predict-loso] 数据集标签源为 fea（与 X 同源的规则标签），"
+                       "LOSO 指标不能作为研究结论，仅供调试。")
     subjects = sorted(set(alld["subj"].tolist()))
     if len(subjects) < 2:
         raise ValueError(f"LOSO 至少需要 2 名受试者，当前 {len(subjects)} 名")
@@ -352,8 +392,11 @@ def _save(best_state, input_dim, params, dmeta, ddir, model_m, base, verdict, pr
         "seq_len": dmeta.get("seq_len"),
         "input_dim": input_dim,
         "label_source": dmeta.get("label_source"),
-        "val_acc": model_m["acc"],
+        "val_acc": model_m["acc"],            # 历史键名：现为 eval_split 上的 acc（有 test.npz 时是测试集）
         "macro_f1": model_m["macro_f1"],
+        "eval_split": model_m.get("eval_split", "val"),
+        "val_selection": model_m.get("val_selection"),
+        "seed": int(params.get("seed", 0)),
         "block_level": model_m.get("block"),
         "baselines": base,
         "verdict": verdict,

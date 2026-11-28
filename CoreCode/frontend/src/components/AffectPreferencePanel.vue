@@ -27,7 +27,7 @@
         </div>
         <p v-if="!caps.pg" class="warn">{{ locale.affect.pgMissing }}</p>
 
-        <!-- 受试者（情绪来源固定为 Quest Pro 头显 FEA）-->
+        <!-- 受试者（情绪来源固定为 Quest Pro 头显 blendshape）-->
         <div class="field">
           <label class="field-label">{{ locale.affect.subject }}</label>
           <input v-model.trim="subjectId" class="ctrl-input" :disabled="running" placeholder="subject-01" />
@@ -230,7 +230,7 @@ async function loadStatus() {
   } catch { /* 后端未在线 */ }
 }
 
-// ── 采集（情绪来源：Quest Pro 头显 FEA）──
+// ── 采集（情绪来源：Quest Pro 头显 blendshape）──
 const subjectId = ref('subject-01')
 const running = ref(false)
 const sessionId = ref('')
@@ -267,7 +267,7 @@ function applyFace(f) {
   maybeAutoGenerate(prevDom)
 }
 
-// —— Quest Pro FEA 轮询 ——
+// —— Quest Pro blendshape 轮询 ——
 async function pollFea() {
   try {
     const data = await fetchFeaLatest()
@@ -315,7 +315,7 @@ async function stopRun() {
   const sid = sessionId.value
   sessionId.value = ''
   try {
-    if (sid) { const r = await stopSession(sid); setStatus(`${props.locale.affect.stopped}（FEA ${r.fea_count} · IMG ${r.image_count}）`, 'msg-ok') }
+    if (sid) { const r = await stopSession(sid); setStatus(`${props.locale.affect.stopped}（blendshape ${r.fea_count} · IMG ${r.image_count}）`, 'msg-ok') }
   } catch (e) { setStatus(`${props.locale.affect.error}: ${e.message}`, 'msg-error') }
 }
 

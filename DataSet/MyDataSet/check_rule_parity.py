@@ -30,7 +30,7 @@ from backend.src.use_model.fea_emotion import (                             # no
 
 
 def main():
-    ap = argparse.ArgumentParser(description="离线/线上 FEA 规则对拍")
+    ap = argparse.ArgumentParser(description="离线/线上 blendshape 规则对拍")
     ap.add_argument("--n", type=int, default=5000, help="随机对拍帧数")
     ap.add_argument("--seed", type=int, default=0)
     args = ap.parse_args()

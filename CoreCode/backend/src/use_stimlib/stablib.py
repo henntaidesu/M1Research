@@ -312,40 +312,56 @@ def static_lock(frames, ref="first", lo=0.006, hi=0.014, dilate=4, feather=4.0, 
 
 # ----------------------------------------------------------------------------- QC
 
-def _warp_residual(g_ref, g_t, flow, M=32):
-    """|g_t(x + flow) - g_ref(x)| at the flow's resolution (g_* are wrap-padded uint8)."""
+def _warp_gray(g_t, flow, M=32):
+    """g_t(x + flow)（float32，0..255），g_t 是水平环绕补边 M 列的 uint8，结果为 flow 的分辨率。"""
     h, w = flow.shape[:2]
     xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
     mx = xs + flow[..., 0] + M
     my = ys + flow[..., 1]
-    wt = cv2.remap(g_t, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
-    return np.abs(wt - g_ref[:, M:M + w].astype(np.float32)) / 255.0
+    return cv2.remap(g_t, mx, my, cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE).astype(np.float32)
 
 
-def structure_drift_qc(frames, width=512, step=8, res_thr=0.03, fb_thr=1.0, q=0.75, M=32):
+def _warp_residual(g_ref, g_t, flow, M=32, offset=0.0):
+    """|g_t(x + flow) - offset - g_ref(x)| at the flow's resolution (g_* are wrap-padded uint8; offset 0..255)."""
+    w = flow.shape[1]
+    return np.abs(_warp_gray(g_t, flow, M) - offset - g_ref[:, M:M + w].astype(np.float32)) / 255.0
+
+
+def structure_drift_qc(frames, width=512, step=8, res_thr=0.03, fb_thr=1.0, q=0.75, M=32, min_px=50,
+                       return_info=False):
     """Automatic structural-drift score of RAW frames, for a regenerate-with-next-seed gate.
 
     DIS flow frame0 -> frame t (every `step` frames, 512 wide, wrap-padded).  Only TRUSTED pixels count:
     textured in frame 0 (Sobel top 30%), |lat| < 75 deg, forward-backward consistent (< fb_thr px) and
     warp residual < res_thr -- content that is a displaced copy of frame 0 (structures), not water /
     fire / fireworks and not flat sky.  Returns (max_t, mean_t) of the q-quantile displacement in px at
-    512 wide (1 px = 0.7 deg).
+    512 wide (1 px = 0.7 deg); return_info=True adds {samples, measured, measured_frac, offset_absmax}.
     Calibration (2026-11-23, mean/max): boat deck, every free-I2V variant 6.4-11.8 / 11.8-18.7; beach
-    1.35/2.15; fireworks 0.46/0.60.  Gate: mean <= 3 accept (the lock handles 1.5-3), > 3 regenerate."""
+    1.35/2.15; fireworks 0.46/0.60.  Gate: mean <= 3 accept (the lock handles 1.5-3), > 3 regenerate.
+
+    审查 2026-11-26（两处会让漂移的视频过门槛）：
+      1. warp 残差以前是绝对灰度差：整体曝光漂移 / 烟花、闪电把全画面照亮 > 0.03（约 8/255）时，所有像素都被
+         当成「不是 frame0 的位移拷贝」剔掉。现在先扣掉该帧整体亮度偏移（可信流向像素上 warp 后差值的中位数）
+         再比残差；没有整体亮度变化的片段偏移≈0，结果与原来相同（scratch 复现：8 px 漂移 + 结尾 +15/255 曝光
+         以前 mean 1.29 → 过门槛，现在 4.28）。
+      2. 可信像素 <= min_px 的采样帧以前记 0.0 px（「完全没漂」）并计入均值，把均值往下拉；现在不计入，
+         另报 measured_frac（可测采样帧比例），由调用方决定可测比例太低时不放行（generator.QC_MIN_MEASURED）。"""
     H0, W0 = frames[0].shape[:2]
     w, h = width, width * H0 // W0
     pad = lambda x: np.concatenate([x[:, -M:], x, x[:, :M]], 1)  # noqa: E731
     g = [pad((_gray(f, w) * 255).astype(np.uint8)) for f in frames]
     g0 = g[0]
-    g0f = g0[:, M:M + w].astype(np.float32) / 255
+    g0c = g0[:, M:M + w].astype(np.float32)
+    g0f = g0c / 255
     tex = np.hypot(cv2.Sobel(g0f, cv2.CV_32F, 1, 0), cv2.Sobel(g0f, cv2.CV_32F, 0, 1))
     texm = tex > np.quantile(tex, 0.7)
     lat = 90 - (np.arange(h) + 0.5) / h * 180
     texm &= (np.abs(lat) < 75)[:, None]
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_MEDIUM)
     xs, ys = np.meshgrid(np.arange(w, dtype=np.float32), np.arange(h, dtype=np.float32))
-    vals = []
+    vals, n_samples, off_max = [], 0, 0.0
     for t in range(step, len(g), step):
+        n_samples += 1
         f01 = dis.calc(g0, g[t], None)[:, M:M + w]
         f10 = dis.calc(g[t], g0, None)
         bx = cv2.remap(f10[..., 0], xs + f01[..., 0] + M, ys + f01[..., 1], cv2.INTER_LINEAR,
@@ -353,12 +369,19 @@ def structure_drift_qc(frames, width=512, step=8, res_thr=0.03, fb_thr=1.0, q=0.
         by = cv2.remap(f10[..., 1], xs + f01[..., 0] + M, ys + f01[..., 1], cv2.INTER_LINEAR,
                        borderMode=cv2.BORDER_REPLICATE)
         fb = np.hypot(f01[..., 0] + bx, f01[..., 1] + by)
-        res = _wrap_blur(_warp_residual(g0, g[t], f01, M), 1.5)
-        v = np.linalg.norm(f01, axis=2)[texm & (fb < fb_thr) & (res < res_thr)]
-        vals.append(float(np.quantile(v, q)) if v.size > 50 else 0.0)
-    if not vals:
-        return 0.0, 0.0
-    return max(vals), float(np.mean(vals))
+        cand = texm & (fb < fb_thr)
+        wt = _warp_gray(g[t], f01, M)
+        # 审查 2026-11-26：整体亮度偏移（0..255）= 流向一致的纹理像素上 warp 后差值的中位数
+        off = float(np.median(wt[cand] - g0c[cand])) if int(cand.sum()) > min_px else 0.0
+        off_max = max(off_max, abs(off))
+        res = _wrap_blur(np.abs(wt - off - g0c) / 255.0, 1.5)
+        v = np.linalg.norm(f01, axis=2)[cand & (res < res_thr)]
+        if v.size > min_px:
+            vals.append(float(np.quantile(v, q)))
+    info = {"samples": n_samples, "measured": len(vals),
+            "measured_frac": (len(vals) / n_samples) if n_samples else 0.0, "offset_absmax": off_max / 255.0}
+    qmax, qmean = (max(vals), float(np.mean(vals))) if vals else (0.0, 0.0)
+    return (qmax, qmean, info) if return_info else (qmax, qmean)
 
 
 # ----------------------------------------------------------------------------- combined

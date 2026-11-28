@@ -28,7 +28,7 @@ v3 之前的流程快照（续跑旧会话）缺这些键时按 PRE_V3_FLOW 补�
 expected / upper 两档（见该函数），整场预计超过 20 分钟又没有中途休息时给 warnings。
 
 数据质量（每试次，见 playback.py 与接口约定 2.2 / 2.5）：
-    fea_cov = 刺激期间按 100 ms 分箱、至少有一帧视觉 FEA 的箱数 / 总箱数（不依赖声明的采样率）。
+    fea_cov = 刺激期间按 100 ms 分箱、至少有一帧视觉 blendshape 的箱数 / 总箱数（不依赖声明的采样率）。
     quality：ok / bad（已呈现但覆盖率 < min_fea_coverage）/ not_shown（确认超时或确认前被跳过）/
              skipped（呈现后被操作员跳过，或刺激阶段内被「停止」截断）/ interrupted（刺激阶段内暂停过）。
     requeue_bad 时：not_shown 原样补到队尾（attempt 不变）；bad / interrupted 在 attempt < max_attempts
@@ -285,6 +285,15 @@ def _side_item(cid: str, role: str, p: dict, seed: int, gen_pid: str, problems: 
     return {**s, "trial_class": role, "role": role, "rating": "full" if role == "practice" else "none"}
 
 
+def _pair_of(stimulus_id: str) -> str:
+    """<pair>:image / <pair>:video → <pair>（两条线是同一张全景）；其他 id 原样。"""
+    sid = str(stimulus_id or "")
+    for suf in (":image", ":video"):
+        if sid.endswith(suf):
+            return sid[:-len(suf)]
+    return sid
+
+
 def resolve(p: dict | None = None, seed: int = 0) -> dict:
     """把流程展开成可执行的试次列表，并检查每个场景 / catalog 刺激能否播放。
 
@@ -338,12 +347,19 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
         items.append({**catalog.to_headset(it, seed), "role": "extra"})
     if not items and not problems:
         problems.append("流程里没有场景")
-    main_ids = {s["id"] for s in items}
+    # 同一刺激 / 同一张全景（图片线与视频线）在正式 + 附加刺激里出现不止一次：开始时 attempt 只按以前的会话算，
+    # 第二次呈现也会记成 attempt=1 的「新」试次进数据集（审查 2026-11-26）
+    cnt = collections.Counter(_pair_of(s["id"]) for s in items)
+    dup_main = sorted(k for k, n in cnt.items() if n > 1)
+    if dup_main:
+        problems.append("同一刺激（或同一张全景的图片线 / 视频线）在正式 / 附加刺激里出现了不止一次（"
+                        + "、".join(dup_main[:5]) + "）：第二次呈现会被当成新的试次，请去掉重复")
+    main_ids = {_pair_of(s["id"]) for s in items}
     practice = [s for cid in p.get("practice_ids") or []
                 if (s := _side_item(str(cid), "practice", p, seed, gen_pid, problems, warnings))]
     closing = [s for cid in p.get("closing_ids") or []
                if (s := _side_item(str(cid), "closing", p, seed, gen_pid, problems, warnings))]
-    dup = sorted({s["id"] for s in practice + closing if s["id"] in main_ids})
+    dup = sorted({s["id"] for s in practice + closing if _pair_of(s["id"]) in main_ids})
     if dup:
         problems.append("练习 / 结束刺激与正式刺激重复（" + "、".join(dup[:5])
                         + "）：练习的曝光会让正式试次的 attempt 变成 2（不可用），请换别的刺激")
@@ -441,6 +457,17 @@ def pair_gate(pid: str, line: str, label: str, stim: dict | None, stimulus_s: fl
     if meta.get("qc") == "reject":
         out["problems"].append(f"{label} 选定的那一对已被质检剔除（qc=reject）：在 ③ 换选一张")
         return out
+    if meta.get("replacing"):
+        # 生成器替换文件途中中断（meta.replacing 还在，generator.recover_interrupted 会在下次查询 / 生成时收尾）：
+        # 文件与 meta 的 sha 可能对不上，两条线都不能用（审查 2026-11-26）
+        out["problems"].append(f"{label} 选定的那一对正处在「替换文件」的中断状态：先在 ③ 打开生成状态让它收尾，再复核")
+        return out
+    vqc0 = meta.get("video_qc") if isinstance(meta.get("video_qc"), dict) else {}
+    if line == "video" and vqc0.get("measured_frac") is not None and vqc0.get("min_measured") is not None             and float(vqc0["measured_frac"]) < float(vqc0["min_measured"]):
+        out["warnings"].append(f"{label} 视频的漂移质检只测到 {float(vqc0['measured_frac']):.0%} 的帧（亮度变化太大），"
+                               "漂移值不可靠：人工复核时重点看结构是否漂移")
+    if line == "video" and ((meta.get("video_loop") or {}).get("ghost_flag")):
+        out["warnings"].append(f"{label} 视频的循环接缝有重影（video_loop.ghost_flag）：复核时看接缝处")
     has_video = bool((meta.get("files") or {}).get("video"))
     if line != "video":
         if not stim:
@@ -688,7 +715,7 @@ LONG_P = {"expected": {"HVHA": 0.5, "LVHA": 0.5}, "upper": {"HVHA": 1.0, "LVHA":
 LONG_P_OTHER = {"expected": 0.1, "upper": 0.3}
 REQUEUE_P = {"expected": 0.10, "upper": 0.25}        # requeue_bad 时，每个试次被重排再看一遍的概率
 POSED_RETRY_P = {"expected": 0.1, "upper": 1.0}      # 每段表演被补做的概率（每轮每类最多一次）
-FLUSH_S = 2.0                                        # 收尾：最后一批 FEA 到齐再算覆盖率
+FLUSH_S = 2.0                                        # 收尾：最后一批 blendshape 到齐再算覆盖率
 FATIGUE_S = 1200.0                                   # 预计超过 20 分钟且没有中途休息 → warnings
 
 

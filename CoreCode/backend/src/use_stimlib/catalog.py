@@ -20,7 +20,8 @@ trial_class 决定试次模板（trialtypes.py）：immersive / event / mimicry�
 
 视频线的人工复核：图片库刺激 "<pair_id>:video" 的 qc 不再改整对的 qc（那会连图片线一起隐藏），
 而是写 meta.video_review = {verdict, note, ts_ms, sha}（set_video_review；sha = 复核时的 meta.sha.video，
-重新生成视频后自动失效，见 protocol.review_valid）。
+重新生成视频后自动失效，见 protocol.review_valid）。审查 2026-11-26：请求必须带操作员看过的那个视频的 sha，
+与当前 sha.video 不一致（或该对处在 meta.replacing 状态）→ 409，不写。
 
 events 里可带抖动：{key, t_s, jitter_s: [lo, hi]}；to_headset 按种子确定性地算出实际时刻
 （同一受试者同一种子重放得到同样的时刻，不同受试者不同，避免可预期）。
@@ -135,23 +136,38 @@ def save(item: dict) -> dict:
     return it
 
 
-def set_video_review(pair_id: str, verdict: str, note: str = "") -> dict | None:
+def set_video_review(pair_id: str, verdict: str, note: str = "", seen_sha: str = "") -> dict | None:
     """视频线人工复核：verdict = ok（视频可用）/ reject（视频剔除）/ ""（撤销复核）。
 
     写 meta.video_review = {verdict, note, ts_ms, sha = 当前 meta.sha.video}；在 library._LOCK 下
     重读 → 改 → 写回（生成线程替换视频时也在这把锁下重读 meta，不会互相覆盖）。不改整对的 qc。
     该对不存在返回 None；还没有视频时 ValueError。返回该对（同 GET /api/stimlib/items 的一项）。
+
+    审查 2026-11-26：seen_sha = 操作员页面上显示（实际看过）的那个视频的 meta.sha.video，必填。
+    以前请求不带它，开着的旧页面会把复核记到页面打开之后重新生成的新视频上（没人看过的文件被标成「视频可用」）。
+      - 缺 seen_sha → ValueError（400）
+      - meta.replacing 还在（生成器正在换文件，或上次替换中断没收尾：文件与 meta.sha 可能对不上）→ RuntimeError（409）
+      - seen_sha ≠ 当前 meta.sha.video（页面打开后视频被重新生成过）→ RuntimeError（409），什么都不写
     """
     verdict = str(verdict or "")
     if verdict not in REVIEW_VERDICTS:
         raise ValueError("verdict 只能是 ok / reject / 空串（撤销）")
+    seen_sha = str(seen_sha or "").strip()
     with library._LOCK:
         meta = library.read_meta(pair_id)
         if not meta:
             return None
+        if meta.get("replacing"):           # = generator.JOURNAL_KEY（不在这里 import generator：避免循环依赖）
+            raise RuntimeError("该对的视频正在替换（生成器在写文件，或上次替换中断还没收尾），现在的文件与记录可能对不上："
+                               "等生成状态显示完成后，重新看一遍视频再复核")
         sha = (meta.get("sha") or {}).get("video") or ""
         if not (meta.get("files") or {}).get("video") or not sha:
             raise ValueError("该对还没有视频，不能复核")
+        if not seen_sha:
+            raise ValueError("缺少 sha（页面上显示的那个视频的 meta.sha.video）：请刷新页面后再复核")
+        if seen_sha != sha:
+            raise RuntimeError(f"你看的视频（sha {seen_sha[:8]}）已不是当前文件（现在是 {sha[:8]}）："
+                               "页面打开后这一对的视频被重新生成过。请看过新视频再复核")
         if verdict:
             meta["video_review"] = {"verdict": verdict, "note": str(note or "")[:200],
                                     "ts_ms": int(time.time() * 1000), "sha": sha}
@@ -181,7 +197,8 @@ def _lib_qc(meta: dict, line: str) -> str:
 def patch(item_id: str, body: dict) -> dict | None:
     """网页质检：改 qc / enabled / note。图片库的刺激（"<pair_id>:<line>"）只能改 qc：
     "<pair_id>:image" 转给 library.set_qc（整对）；"<pair_id>:video" 转成视频复核 set_video_review
-    （qc ok → 视频可用，reject → 视频剔除，pending → 撤销复核），不再改整对的 qc。"""
+    （qc ok → 视频可用，reject → 视频剔除，pending → 撤销复核），不再改整对的 qc。
+    审查 2026-11-26：":video" 同 POST .../video_review，body 必须带 sha（看过的那个视频的 sha.video），不一致 409。"""
     if ":" in item_id:
         if "qc" not in body:
             raise ValueError("图片库刺激只能改 qc（启用 / 停用请在场景里换选图）")
@@ -190,7 +207,8 @@ def patch(item_id: str, body: dict) -> dict | None:
         if line == "video":
             if qc not in QCS:
                 raise ValueError("qc 只能是 pending / ok / reject")
-            m = set_video_review(pid, "" if qc == "pending" else qc, str(body.get("note") or ""))
+            m = set_video_review(pid, "" if qc == "pending" else qc, str(body.get("note") or ""),
+                                 seen_sha=str(body.get("sha") or ""))
         else:
             m = library.set_qc(pid, qc, str(body.get("note") or ""))
         return get(item_id) if m else None

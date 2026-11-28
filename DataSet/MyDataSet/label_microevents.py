@@ -1,6 +1,6 @@
-"""从 FEA 时序自动标注微表情事件（onset / apex / offset），写 microevents.csv。
+"""从 blendshape 时序自动标注微表情事件（onset / apex / offset），写 microevents.csv。
 
-取消外接相机后，微表情只能靠 Quest Pro 高帧率 FEA 捕捉（见任务书 §2、M-D）。
+取消外接相机后，微表情只能靠 Quest Pro 高帧率 blendshape 捕捉（见任务书 §2、M-D）。
 本脚本对每个会话的 fea.csv：
   1. 逐帧算「表情强度」= 各情绪 FACS 组激活的最大值（排除 neutral）。
   2. 用带迟滞的阈值检测强度「爆发段」：升过 onset 阈 → 峰值(apex) → 跌破 offset 阈。
@@ -145,7 +145,7 @@ def process_session(sess_dir, args):
 
 
 def main():
-    ap = argparse.ArgumentParser(description="FEA 时序 → 微表情 onset/apex/offset 标注")
+    ap = argparse.ArgumentParser(description="blendshape 时序 → 微表情 onset/apex/offset 标注")
     ap.add_argument("--root", default=None, help="采集根目录（处理全部 <subject>/<session>）")
     ap.add_argument("--session", default=None, help="单个会话目录")
     ap.add_argument("--onset-thr", type=float, default=0.15, help="爆发起始强度阈（升过判为表情起）")
