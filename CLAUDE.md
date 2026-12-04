@@ -22,6 +22,7 @@ All Python runs in the conda env `webFaceEmotionRec` (torch + CUDA). Use the env
 ```powershell
 .\start.bat                                   # server: backend + frontend + ComfyUI (skipped if 8188 is up) + "M1 HEADSET" guard (tools/headset_loop.ps1 → quest.ps1 up -WaitDevice)
 .\start_relay.bat [target]                   # laptop at a venue: web only, /api relayed to the server web (default nas…:9500), LAN beacon on
+bash start_relay.sh [target]; node tools/quest_mac.mjs up   # same relay on a Mac (2026-12-04; quest_mac.mjs = USB subset of quest.ps1 + DNS / direct-server checks; tools/README.md "Mac 中继")
 cd CoreCode/backend; python main.py           # backend only (CUDA required unless REQUIRE_CUDA=0)
 cd CoreCode/frontend; npm run dev             # frontend only; npm run build to check it compiles
 

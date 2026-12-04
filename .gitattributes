@@ -1,0 +1,2 @@
+# Shell scripts run on macOS / Linux (start_relay.sh): keep LF even on a Windows checkout with core.autocrlf=true
+*.sh text eol=lf

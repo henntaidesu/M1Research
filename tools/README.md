@@ -45,6 +45,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> 
 |---|---|---|
 | 服务器本机 | `start.bat`（自动打开 M1 HEADSET 窗口运行 `quest.ps1 up`，整场开着） | 头显 → USB → 服务器网页 → 本机后端 9501 |
 | 外出场地的笔记本（中继） | `start_relay.bat`，然后 `quest.ps1 up`（整场开着） | 头显 → USB → 笔记本网页（中继）→ 外网 → 服务器网页 → 后端 |
+| Mac（中继，2026-12-04） | `bash start_relay.sh`，另一个终端 `node tools/quest_mac.mjs up`（整场开着），见下「Mac 中继」 | 同上 |
 
 两种都用 `quest.ps1 up` 进入（doctor → grant → tunnel → launch -Usb → watch -AutoRelaunch，见上「典型流程」）。中继方式下数据经互联网、以明文 http 送到服务器，笔记本只是中继，并不因此不经外网（见 SOP §1.2）。两种都不需要为 node.exe 放行入站端口：头显经 adb 隧道连本机网页。
 
@@ -89,6 +90,22 @@ target = http://nas.makurochan.com:9500
 quest.ps1 在中继模式下：后端检查和只读请求都经 `http://127.0.0.1:9500`（证明 本机网页 → 服务器网页 → 后端 整条链），本机没有 9501 不算错误；本机没有后端令牌（令牌只在服务器上，也绝不经网页发出去），所以 watch 事件只记在屏幕和本地 watch 日志、不写进会话 events.csv，`backup` 跳过。
 
 已知限制：刺激视频经中继时要走笔记本到服务器的外网链路，场次开始前让头显预取好缓存。
+
+### Mac 中继（start_relay.sh + quest_mac.mjs，2026-12-04）
+
+`quest.ps1` / `start_relay.bat` 只能在 Windows 上跑。Mac 做中继笔记本时用这两个脚本，链路和 Windows 中继完全一样（头显 → USB → Mac 网页 9500 → 外网 → 服务器网页 → 后端）。
+
+准备（一次）：Node.js 18+（`brew install node`）、adb（`brew install --cask android-platform-tools`）；把仓库**最新的工作副本**放到 Mac 上（至少 `start_relay.sh`、`tools/`、`CoreCode/frontend/`、`QuestProScene/webFaceEmotionRec2/Assets/Scripts/BackendConfig.cs`；未提交的改动不在 git 里，要直接拷）。不用管 `node_modules`：从 Windows 拷来的只有 win32 版 esbuild，`start_relay.sh` 会发现并用 `npm ci` 重装。
+
+```bash
+bash start_relay.sh                      # 终端 1：网页中继（目标同 start_relay.bat：参数 > conf.ini [relay] target > BackendConfig.ServerUrl）
+node tools/quest_mac.mjs up              # 终端 2：整场开着（等网页和头显 → grant → 隧道 → 启动 App → watch 自动重启）
+node tools/quest_mac.mjs doctor          # 连不上时先跑这个
+```
+
+- `start_relay.sh`：同 `start_relay.bat`（只用 ASCII、LF 换行，`.gitattributes` 保证 Windows 检出时也是 LF），另外检查 **DNS**：Mac 解析出的服务器 IP 和公共 DNS（1.1.1.1 / 8.8.8.8）不一致时警告。服务器换了公网 IP、Mac 或场地路由器还缓存着旧的，就会像「服务器挂了」（2026-12-04 实际发生过）。修复：`sudo dscacheutil -flushcache; sudo killall -HUP mDNSResponder` 后重启 `start_relay.sh`。用 `caffeinate` 阻止空闲睡眠；**合盖照样睡眠**。
+- `tools/quest_mac.mjs`（Node，不依赖 PowerShell / python）：`up` `doctor` `status` `tunnel` `launch` `watch` `grant` `stop` `prox off|on`，选项 `--serial` `--force` `--no-relaunch` `--seconds n` `--log f`，环境变量 `ADB_PATH`。行为同 quest.ps1：只走 USB（`--es backend_url http://127.0.0.1:9500 --es failover off`）；实验运行中、App 还活着时 launch 拒绝（`--force`）；watch 自动重启规则相同（只在 `mode=sequence` 时，10 分钟最多 3 次、间隔 ≥ 30 秒，先存 `QuestProScene/Logs/crash_*.txt`，尊重 `stop` 留下的 `app_stop.json`）；删除头显上的旧本机令牌；`prox` 写 `prox_state.json`；日志 `QuestProScene/Logs/watch_mac_yyyyMMdd.log`。`doctor` 比 Windows 版多两项：DNS 新旧对比、**绕过本机网页直连服务器** `/health`（区分「Mac 到服务器不通」和「中继进程有问题」）。
+- 和 Windows 版的差别：没有 `build` / `install` / `logs` / `backup`（在 Windows 上做；装 APK 也可以 `adb install -r m1collect.apk`）；Mac 上连没人监听的本机端口会立刻被拒，所以网页停了也保留隧道（Windows 版要撤掉，否则 adb 服务被堵住）；watch 事件不写进会话（中继模式本来就不写）。
 
 ## 自动重启（watch -AutoRelaunch，up 默认开启）
 
