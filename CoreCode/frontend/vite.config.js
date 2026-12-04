@@ -50,13 +50,30 @@ function keepHeadsetToken(req) {
   return !h['x-forwarded-for'] && !h['forwarded'] && !h['x-real-ip']
 }
 
-function withoutLocalToken(opts, { allowHeadset = false } = {}) {
+/**
+ * 中继令牌（头显内开始走中继，2026-12-04，约定 §2.17；后端 auth.py「中继令牌」）。
+ * - 中继网页（反代目标不是本机）：头显照旧把 m1_local_token.txt 的内容放进 X-Local-Token（这里是 quest_mac.mjs 推的中继令牌）。
+ *   满足 keepHeadsetToken 的条件（/api/stimlib/headset/ 下、本机回环、没有转发头）时改放进 X-Relay-Token 转给服务器网页；
+ *   X-Local-Token 一律去掉。
+ * - 服务器网页（反代目标是本机后端）：X-Relay-Token 只在 /api/stimlib/headset/ 下转发（来源不限：中继网页从公网来），
+ *   别的路径去掉。后端只在 headset/start_options、headset/start 上认它。
+ */
+function withoutLocalToken(opts, { allowHeadset = false, relay = false } = {}) {
   const prev = opts.configure
   return {
     ...opts,
     configure: (proxy, options) => {
       if (prev) prev(proxy, options)
       proxy.on('proxyReq', (proxyReq, req) => {
+        const url = String((req && (req.originalUrl || req.url)) || '')
+        if (relay) {
+          const tok = keepHeadsetToken(req) ? String((req.headers || {})['x-local-token'] || '').trim() : ''
+          proxyReq.removeHeader('x-local-token')
+          if (tok) proxyReq.setHeader('x-relay-token', tok)
+          else proxyReq.removeHeader('x-relay-token')
+          return
+        }
+        if (!url.startsWith(HEADSET_TOKEN_PREFIX)) proxyReq.removeHeader('x-relay-token')
         if (allowHeadset && keepHeadsetToken(req)) return
         proxyReq.removeHeader('x-local-token')
       })
@@ -103,7 +120,7 @@ export default defineConfig(({ mode }) => {
       allowedHosts,
       proxy: {
         '/health': withoutLocalToken(apiProxyOptions(apiTarget)),
-        '/api': withoutLocalToken(apiProxyOptions(apiTarget), { allowHeadset: isLocalTarget(apiTarget) }),
+        '/api': withoutLocalToken(apiProxyOptions(apiTarget), { allowHeadset: isLocalTarget(apiTarget), relay: !isLocalTarget(apiTarget) }),
         '/comfyui': {
           target: comfyTarget,
           changeOrigin: true,

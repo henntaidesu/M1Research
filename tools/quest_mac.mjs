@@ -16,14 +16,16 @@
 //   node tools/quest_mac.mjs stop      force-stop App（watch 不会再把它拉起来）
 //   node tools/quest_mac.mjs prox off|on   停用 / 恢复距离传感器（桌面调试用）
 // 选项：--serial <s>  --force  --no-relaunch  --seconds <n>  --log <file>
-// 环境变量：ADB_PATH
+// 环境变量：ADB_PATH；M1_USER / M1_PASSWORD（服务器网页开了登录时用来取中继令牌，用户名缺省 admin）
 //
 // 和 quest.ps1 保持一致的约定（接口约定 §1.2 / §1.9，tools/README.md）：
 //   * 只走 USB：launch 一律 --es backend_url http://127.0.0.1:9500 --es failover off；
 //   * 后端正在跑实验、App 还活着时 launch 拒绝（am start -S 会中断试次），--force 强制；
 //   * watch 自动重启：只在 mode=sequence 时；10 分钟内最多 3 次、间隔 ≥ 30 秒；先存 logcat 到 QuestProScene/Logs/crash_*.txt；
 //     操作员 stop 留下的 Logs/app_stop.json 比 watch 开始 / 最后看到 App 活着 / 本场开始都新时不重启；
-//   * 中继模式下 Mac 没有后端令牌：删掉头显上的旧令牌（头显不显示「実験を開始」），watch 事件只记屏幕和本地日志；
+//   * 中继模式下 Mac 没有后端令牌：向服务器取「中继令牌」（POST /api/stimlib/headset/relay_token，要登录）推到头显
+//     m1_local_token.txt，头显内「実験を開始」经中继也能用（2026-12-04，约定 §2.17）；取不到时删掉头显上的旧令牌。
+//     watch 事件只记屏幕和本地日志（中继令牌只能开始实验，不能写会话标注）；
 //   * prox off|on 的记录写 QuestProScene/Logs/prox_state.json（格式同 quest.ps1）。
 // 与 Windows 版的差别：Mac 上连没人监听的本机端口会立刻被拒（Windows 要等约 2 秒，会把 adb 服务堵住），
 // 所以网页停了也保留隧道，网页回来立即可用；防睡眠用 caffeinate（合盖仍会睡眠）。
@@ -286,13 +288,98 @@ function runStartLocalMs(st) {
   return s - (srv - st.atMs)
 }
 
-// ── 令牌（中继模式：删掉头显上的旧令牌）──────────────────────────────
-let tokenCleared = ''
-function clearDeviceToken(mode) {
-  if (mode !== 'relay' || tokenCleared === serial) return ''
-  const r = shell(`rm -f '${DEV_TOKEN}'`, 8000)
-  if (r.code === 0) { tokenCleared = serial; return 'cleared' }
+// ── 令牌（中继模式：中继令牌推到头显；取不到就删掉旧令牌）─────────────
+// 中继令牌由服务器签发（要登录：服务器网页没开登录时直接取，开了用 M1_USER / M1_PASSWORD 登录），有效期 24 h。
+// 推到头显 m1_local_token.txt；头显调 /api/stimlib/headset/* 时放进 X-Local-Token，本机网页改成 X-Relay-Token 转给服务器。
+// 从不打印令牌本身。
+const relayTok = { token: '', expMs: 0, gotAt: 0, failAt: 0, why: '', pushed: '', pushFailAt: 0, cleared: '', checkedAt: 0 }
+let cookie = ''
+async function api(method, url, body, timeoutMs = 6000, headers = {}) {
+  try {
+    const h = { 'Cache-Control': 'no-cache', ...headers }
+    if (cookie) h.Cookie = cookie
+    if (body !== undefined) h['Content-Type'] = 'application/json'
+    const res = await fetch(url, { method, headers: h, body: body !== undefined ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(timeoutMs) })
+    const text = await res.text()
+    let data = null
+    try { data = JSON.parse(text) } catch { }
+    const sc = typeof res.headers.getSetCookie === 'function' ? res.headers.getSetCookie() : []
+    for (const c of sc) if (/^wfer_session=/.test(c)) cookie = c.split(';')[0]
+    return { ok: res.ok, status: res.status, data }
+  } catch (e) {
+    return { ok: false, status: 0, data: null, err: (e && (e.cause?.code || e.name || e.message)) || String(e) }
+  }
+}
+async function fetchRelayToken() {
+  // 返回 { token, expMs } 或 { why }
+  let r = await api('POST', `${WEB}/api/stimlib/headset/relay_token`, {})
+  if (r.status === 401) {
+    if (!process.env.M1_PASSWORD) return { why: '服务器网页开了登录：设置环境变量 M1_USER / M1_PASSWORD（服务器网页的账号）后重新 up' }
+    const lg = await api('POST', `${WEB}/api/auth/login`, { username: process.env.M1_USER || 'admin', password: process.env.M1_PASSWORD })
+    if (!lg.ok) return { why: lg.status === 401 ? 'M1_USER / M1_PASSWORD 登录被拒（用户名或口令错误）' : `登录失败（${lg.status ? 'HTTP ' + lg.status : lg.err || '无响应'}）` }
+    r = await api('POST', `${WEB}/api/stimlib/headset/relay_token`, {})
+  }
+  if (r.status === 404 || r.status === 405) return { why: '服务器后端是旧版，没有中继令牌接口（服务器上拉取新代码、重启 start.bat）' }
+  if (!r.ok || !r.data || !r.data.token) return { why: `取中继令牌失败（${r.status ? 'HTTP ' + r.status : r.err || '无响应'}）` }
+  return { token: String(r.data.token), expMs: Number(r.data.exp_ms) || Date.now() + 12 * 3600e3 }
+}
+async function relayTokenUsable(tok) {
+  // 端到端检查：本机网页（X-Local-Token → X-Relay-Token）→ 服务器网页 → 后端认不认这个中继令牌。
+  // 返回 true / false（明确被拒）/ null（网络问题，判断不了）
+  const r = await api('GET', `${WEB}/api/stimlib/headset/start_options`, undefined, 6000, { 'X-Local-Token': tok })
+  if (r.ok) return true
+  if (r.status === 401) return false
+  return null
+}
+async function ensureRelayToken() {
+  // 有效且离过期还有 2 小时以上就沿用；每 5 分钟做一次端到端检查（服务器改了口令 / 网页是旧版时令牌会被拒）
+  const now = Date.now()
+  if (relayTok.token && relayTok.expMs - now > 2 * 3600e3) {
+    if (now - relayTok.checkedAt < 5 * 60e3) return relayTok.token
+    relayTok.checkedAt = now
+    const u = await relayTokenUsable(relayTok.token)
+    if (u !== false) return relayTok.token
+  }
+  if (relayTok.failAt && now - relayTok.failAt < 60e3) return ''
+  const r = await fetchRelayToken()
+  if (!r.token) { relayTok.failAt = now; relayTok.why = r.why; relayTok.token = ''; return '' }
+  const u = await relayTokenUsable(r.token)
+  if (u === false) {
+    relayTok.failAt = now; relayTok.token = ''
+    relayTok.why = '服务器签发了中继令牌，但经中继调 headset/start_options 被拒：服务器或这台 Mac 的网页（CoreCode/frontend/vite.config.js）是旧版，更新后重启 start.bat / start_relay.sh'
+    return ''
+  }
+  relayTok.token = r.token; relayTok.expMs = r.expMs; relayTok.gotAt = now; relayTok.checkedAt = now; relayTok.failAt = 0; relayTok.why = ''
+  return relayTok.token
+}
+function pushDeviceToken(tok) {
+  const tmp = path.join(os.tmpdir(), `m1_tok_${process.pid}_${Date.now()}.txt`)
+  try {
+    fs.writeFileSync(tmp, tok, { mode: 0o600 })
+    return adb(['push', tmp, DEV_TOKEN], 15000).code === 0
+  } catch { return false } finally { try { fs.unlinkSync(tmp) } catch { } }
+}
+async function syncDeviceToken(mode, pid, force = false) {
+  // 返回 'pushed' / 'same' / 'cleared' / 'fail' / 'none'（不是中继模式，或 App 没在跑）
+  if (mode !== 'relay' || !pid) return 'none'
+  const tok = await ensureRelayToken()
+  const key = `${serial}|${pid}|${tok}`
+  if (!tok) {
+    if (relayTok.cleared === `${serial}|${pid}`) return 'same'
+    const r = shell(`rm -f '${DEV_TOKEN}'`, 8000)
+    if (r.code === 0) { relayTok.cleared = `${serial}|${pid}`; relayTok.pushed = ''; return 'cleared' }
+    return 'fail'
+  }
+  if (!force && relayTok.pushed === key) return 'same'
+  if (!force && relayTok.pushFailAt && Date.now() - relayTok.pushFailAt < 30e3) return 'fail'
+  if (pushDeviceToken(tok)) { relayTok.pushed = key; relayTok.cleared = ''; relayTok.pushFailAt = 0; return 'pushed' }
+  relayTok.pushFailAt = Date.now()
   return 'fail'
+}
+function tokenMsg(res, prefix = '') {
+  if (res === 'pushed') msg(`${prefix}中继令牌已推到头显：头显空闲卡片上会出现「実験を開始」（经中继开始单人模式会话）`, 'ok')
+  else if (res === 'cleared') msg(`${prefix}头显内「実験を開始」不可用：${relayTok.why || '取不到中继令牌'}（已删掉头显上的旧令牌）`, 'warn')
+  else if (res === 'fail') msg(`${prefix}中继令牌推送 / 清理失败（adb），30 秒后再试`, 'warn')
 }
 
 // ── 子命令 ────────────────────────────────────────────────────────────
@@ -375,7 +462,7 @@ async function cmdLaunch() {
     return 1
   }
   msg(`App 已启动：pid ${pid}`, 'ok')
-  if (clearDeviceToken(info.mode) === 'cleared') msg('中继模式：已删掉头显上的旧本机令牌（头显内「実験を開始」只在服务器本机可用）。', 'dim')
+  tokenMsg(await syncDeviceToken(info.mode, pid, true), '中继模式：')
   // 等新实例的第一次回报：instance_id 和启动前不同才算（旧进程被杀前的最后一次回报不算）。
   // 不拿 ts_ms 和本机时间比：ts_ms 是服务器时钟，Mac 的钟可能差几分钟；online（服务器算的 age_s < 5 s）和时钟无关
   let sawOld = false
@@ -509,6 +596,11 @@ async function cmdDoctor() {
     const h = await http(`${WEB}/health`, 8000)
     if (healthOk(h)) check('ok', '后端', `经本机网页 ${WEB}/health 正常（本机网页 → 服务器网页 → 后端）`)
     else check('error', '后端', `经本机网页 ${WEB}/health 失败（${h.status === 502 ? (h.data && h.data.error) || 'HTTP 502：中继连不上服务器' : h.status ? 'HTTP ' + h.status : h.err || '无响应'}）`)
+    if (info.mode === 'relay' && healthOk(h)) {
+      const tok = await ensureRelayToken()
+      if (tok) check('ok', '头显内开始', `中继令牌可用（经本机网页 → 服务器验证通过，${Math.round((relayTok.expMs - Date.now()) / 3600e3)} 小时后过期，up / watch 自动续）`)
+      else check('warn', '头显内开始', `头显里不会显示「実験を開始」：${relayTok.why || '取不到中继令牌'}`)
+    }
     const v = await http(`${WEB}/m1view/status`, 3000)
     if (v.ok && v.data && v.data.ok) check('ok', '头显画面', `/m1view/status relay=${v.data.relay} viewers=${v.data.viewers}`)
     else check('warn', '头显画面', `${WEB}/m1view/status 没有：本机前端代码太旧，从服务器拷最新的 CoreCode/frontend 后重启 start_relay.sh`)
@@ -594,7 +686,7 @@ async function cmdWatch() {
   if (logFile) { appendLog(`${stamp()} === watch 开始  设备 ${serial || '?'} ===`); msg(`事件同时追加到 ${logFile}`, 'dim') }
   if (keepAwake()) msg('已阻止 Mac 空闲睡眠（caffeinate），watch 退出后恢复；合上盖子仍会睡眠', 'dim')
   if (opt.relaunch) msg(`自动重启已开启：实验运行中 App 进程消失时，先存 logcat 到 QuestProScene/Logs/crash_*.txt，再重启 App（${RELAUNCH_WINDOW_MIN} 分钟内最多 ${RELAUNCH_MAX} 次）`, 'dim')
-  msg('中继模式：Mac 没有后端令牌，watch 事件只记在屏幕和本地日志，不写进会话 events.csv', 'dim')
+  msg('中继模式：Mac 没有后端令牌，watch 事件只记在屏幕和本地日志，不写进会话 events.csv；中继令牌（头显内开始）每轮检查，需要时重推', 'dim')
   const px0 = proxWarnText()
   if (px0) event(px0)
 
@@ -640,10 +732,14 @@ async function cmdWatch() {
         if (pid && !prevPid) event(`App 已启动：pid ${pid}`, 'ok')
         else if (pid && prevPid) event(`App 换了进程：pid ${prevPid} → ${pid}`, 'warn')
         else event(`App 进程消失（原 pid ${prevPid}）`, 'error')
-        if (pid && clearDeviceToken(prevMode || 'relay') === 'cleared') msg('  已删掉头显上的旧本机令牌（中继模式）', 'dim')
       }
       prevPid = pid
-      if (pid && tokenCleared !== serial) clearDeviceToken(prevMode || 'relay')
+      // 中继令牌：App 换了进程 / 令牌换了 / 快过期时重推；取不到时删掉头显上的旧令牌（状态变化时才提示）
+      if (pid && web) {
+        const tr = await syncDeviceToken(prevMode || 'relay', pid)
+        if (tr === 'pushed') event('中继令牌已推到头显（头显内「実験を開始」可用）', 'ok')
+        else if (tr === 'cleared') event(`头显内「実験を開始」不可用：${relayTok.why || '取不到中继令牌'}`, 'warn')
+      }
       // 5. 自动重启
       if (!pid && missN >= 2 && opt.relaunch) await autoRelaunch(rl, lastPid, lastAliveMs, watchStartMs)
       // 6. 电量（每 60 秒）

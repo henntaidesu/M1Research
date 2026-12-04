@@ -94,7 +94,8 @@ app.add_middleware(
 @app.middleware("http")
 async def require_login(request: Request, call_next):
     if auth.is_enabled() and not auth.is_public(request.method, request.url.path):
-        if not auth.request_authed(request):
+        if not (auth.request_authed(request)
+                or auth.request_relay_authed(request.method, request.url.path, request)):
             return JSONResponse(status_code=401, content={"ok": False, "error": "未登录"})
     return await call_next(request)
 
@@ -699,6 +700,13 @@ def _headset_start(body: dict):
         return stimlib_playback.headset_start(body)
     except stimlib_playback.PreflightFailed as e:
         return JSONResponse(status_code=400, content={"ok": False, "error": str(e), "failed_checks": e.checks})
+
+
+@app.post("/api/stimlib/headset/relay_token")
+async def stimlib_headset_relay_token():
+    """中继笔记本取中继令牌（2026-12-04，约定 §2.17）：要登录（不在 _PUBLIC_EXACT；中继令牌本身也不能换新令牌）。
+    quest_mac.mjs 推到头显 m1_local_token.txt，头显经中继调 headset/start_options、headset/start 时用；有效期 24 h。"""
+    return {"ok": True, **auth.issue_relay_token()}
 
 
 @app.post("/api/stimlib/headset/start")

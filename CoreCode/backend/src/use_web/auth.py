@@ -20,6 +20,13 @@
 （runtime/ 不进 git）。请求头 X-Local-Token 与它一致的请求**视同已登录**（任何接口）——给本机脚本
 tools/quest.ps1（watch 写会话标注、backup）用，不必把网页口令放进脚本。令牌只在本机文件里，不经任何接口返回；
 后端重启即换新令牌。非默认端口（9501 以外，如测试用的临时后端）写 local_token_<端口>.txt，不覆盖正式后端的令牌。
+
+中继令牌（头显内开始走中继，2026-12-04，约定 §2.17）：中继笔记本上没有后端、没有本机令牌，头显内「実験を開始」
+原来只在服务器本机可用。中继令牌 = `r1.<过期秒>.<HMAC>`，由登录后的 `POST /api/stimlib/headset/relay_token`
+签发（中继笔记本的 quest_mac.mjs 用 M1_USER / M1_PASSWORD 登录后取），推到头显 m1_local_token.txt（APK 不用改：
+照旧把文件内容放进 X-Local-Token）。中继网页把它改放进 X-Relay-Token 转给服务器网页，服务器网页只在
+/api/stimlib/headset/ 下转发这个头。后端只在 _RELAY_SCOPE 两个接口上认它：能列出被试编号、开始单人会话，别的都不行。
+签名密钥 = 持久随机数（runtime/relay_secret.txt）+ 用户名口令：后端重启不失效，改口令全部失效；有效期 RELAY_TTL_S。
 """
 import hashlib
 import hmac
@@ -37,6 +44,14 @@ COOKIE_NAME = "wfer_session"
 SESSION_MAX_AGE = int(config.AUTH_SESSION_DAYS * 86400)
 LOCAL_TOKEN_HEADER = "X-Local-Token"
 _local_token = {"value": "", "path": None}
+RELAY_TOKEN_HEADER = "X-Relay-Token"
+RELAY_TTL_S = 24 * 3600
+# 中继令牌只在这两个接口上算已登录（头显内开始：读选项、开始单人会话）
+_RELAY_SCOPE = frozenset({
+    ("GET", "/api/stimlib/headset/start_options"),
+    ("POST", "/api/stimlib/headset/start"),
+})
+_relay_secret = {"value": b""}
 
 # 放行清单：(方法, 路径)。方法要分开写——例如刺激图 GET 是头显在拉图，
 # 同一路径的 DELETE 是网页在删图，后者必须拦住。
@@ -162,6 +177,62 @@ def request_authed(request) -> bool:
     if check_token(request.cookies.get(COOKIE_NAME)):
         return True
     return check_local_token(request.headers.get(LOCAL_TOKEN_HEADER))
+
+
+def _relay_secret_bytes() -> bytes:
+    """runtime/relay_secret.txt（没有就生成；写不进时只用本进程内的随机数，后端重启后已发的中继令牌失效）。"""
+    if _relay_secret["value"]:
+        return _relay_secret["value"]
+    path = config.LOCAL_TOKEN_PATH.with_name("relay_secret.txt")
+    val = ""
+    try:
+        val = path.read_text(encoding="ascii").strip()
+    except OSError:
+        pass
+    if len(val) < 32:
+        val = secrets.token_hex(32)
+        try:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = path.with_name(path.name + ".tmp")
+            tmp.write_text(val, encoding="ascii")
+            os.replace(tmp, path)
+        except OSError as e:
+            logger.warning("中继令牌密钥写不进 %s：%s（后端重启后已发的中继令牌失效）", path, e)
+    _relay_secret["value"] = val.encode("ascii")
+    return _relay_secret["value"]
+
+
+def _relay_sign(exp: int) -> str:
+    c = _conf()
+    key = hashlib.sha256(_relay_secret_bytes() + f"|{c['username']}:{c['password']}".encode("utf-8")).digest()
+    return hmac.new(key, f"relay:{exp}".encode("utf-8"), hashlib.sha256).hexdigest()
+
+
+def issue_relay_token() -> dict:
+    """签发中继令牌（调用方须已登录）。返回 {token, exp_ms, ttl_s}。"""
+    exp = int(time.time()) + RELAY_TTL_S
+    return {"token": f"r1.{exp}.{_relay_sign(exp)}", "exp_ms": exp * 1000, "ttl_s": RELAY_TTL_S}
+
+
+def check_relay_token(value) -> bool:
+    v = str(value or "").strip()
+    parts = v.split(".")
+    if len(parts) != 3 or parts[0] != "r1":
+        return False
+    try:
+        exp = int(parts[1])
+    except ValueError:
+        return False
+    if exp < time.time():
+        return False
+    return hmac.compare_digest(parts[2].encode("utf-8"), _relay_sign(exp).encode("utf-8"))
+
+
+def request_relay_authed(method: str, path: str, request) -> bool:
+    """头显经中继调 _RELAY_SCOPE 的接口、带了有效的 X-Relay-Token。"""
+    if (method, path) not in _RELAY_SCOPE:
+        return False
+    return check_relay_token(request.headers.get(RELAY_TOKEN_HEADER))
 
 
 def verify(username, password) -> bool:
