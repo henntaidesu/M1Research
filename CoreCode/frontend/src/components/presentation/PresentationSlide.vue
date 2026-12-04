@@ -139,7 +139,7 @@
             </tr>
           </tbody>
         </table>
-        <div class="callout gap mt">{{ t(slide.gap) }}</div>
+        <div class="callout gap mt-s">{{ t(slide.gap) }}</div>
       </div>
 
       <!-- 目的 -->
@@ -584,91 +584,9 @@ const TCN = (() => {
 })()
 </script>
 
+<style scoped src="./slide-base.css"></style>
+
 <style scoped>
-.slide {
-  position: absolute;
-  inset: 0;
-  padding: 52px 80px 64px;
-  display: flex;
-  flex-direction: column;
-  color: var(--p-text);
-  background:
-    radial-gradient(1200px 600px at 85% -10%, rgba(57, 135, 229, 0.08), transparent 60%),
-    var(--p-bg);
-  overflow: hidden;
-}
-.bleed { position: absolute; inset: 0; }
-.rel { position: relative; z-index: 1; }
-.shade-left { background: linear-gradient(90deg, rgba(8, 9, 12, 0.92) 0%, rgba(8, 9, 12, 0.7) 45%, rgba(8, 9, 12, 0.05) 80%); pointer-events: none; }
-.shade-all { background: linear-gradient(180deg, rgba(10, 11, 14, 0.88), rgba(10, 11, 14, 0.55) 55%, rgba(10, 11, 14, 0.8)); pointer-events: none; }
-
-/* 页眉 */
-.hd { margin-bottom: 30px; position: relative; z-index: 1; }
-.kicker { color: var(--p-accent); font-size: 20px; font-weight: 600; letter-spacing: 0.06em; margin-bottom: 10px; }
-h2 { font-size: 46px; font-weight: 700; line-height: 1.25; letter-spacing: 0.01em; }
-h3 { font-size: 27px; font-weight: 650; margin-bottom: 10px; }
-h4 { font-size: 21px; font-weight: 650; margin-bottom: 6px; }
-p { font-size: 22px; line-height: 1.6; color: var(--p-text-2); }
-.body { flex: 1; min-height: 0; position: relative; }
-.mt { margin-top: 26px; }
-.mt-s { margin-top: 18px; }
-.muted { color: var(--p-muted); font-size: 17px; }
-
-.card {
-  background: var(--p-surface);
-  border: 1px solid var(--p-border);
-  border-radius: 14px;
-  padding: 26px 30px;
-}
-.card-title { font-size: 23px; color: var(--p-text); margin-bottom: 16px; }
-.col-title { font-size: 23px; color: var(--p-accent); margin-bottom: 16px; font-weight: 650; }
-.callout {
-  border-left: 4px solid var(--p-accent);
-  background: rgba(127, 178, 255, 0.07);
-  border-radius: 0 12px 12px 0;
-  padding: 24px 30px;
-  font-size: 23px;
-  line-height: 1.6;
-}
-.callout p { color: var(--p-text); font-size: 26px; line-height: 1.6; }
-.callout.small { font-size: 17px; padding: 14px 20px; }
-.two-col { display: grid; grid-template-columns: 1.25fr 1fr; gap: 36px; }
-.stack { display: flex; flex-direction: column; gap: 18px; }
-.grid3 { display: grid; grid-template-columns: repeat(3, 1fr); gap: 22px; }
-.tag {
-  display: inline-block;
-  min-width: 48px;
-  padding: 2px 8px;
-  margin-right: 12px;
-  border-radius: 6px;
-  background: rgba(127, 178, 255, 0.12);
-  color: var(--p-accent);
-  font-weight: 700;
-  font-size: 15px;
-  text-align: center;
-  white-space: nowrap;
-}
-
-/* 页脚 */
-.ft {
-  position: absolute;
-  left: 80px; right: 80px; bottom: 22px;
-  display: flex; justify-content: space-between;
-  font-size: 14px; color: var(--p-faint);
-  z-index: 2;
-}
-.pg { font-variant-numeric: tabular-nums; }
-
-/* 封面 */
-.cover { position: relative; z-index: 1; margin-top: auto; margin-bottom: auto; max-width: 900px; }
-.cover-kicker { color: var(--p-accent); font-size: 20px; font-weight: 600; letter-spacing: 0.08em; margin-bottom: 22px; }
-.cover h1 { font-size: 56px; line-height: 1.28; font-weight: 750; letter-spacing: 0.01em; }
-.cover-sub { margin-top: 22px; font-size: 25px; color: #d4d6dc; }
-.cover-by { margin-top: 54px; padding-left: 18px; border-left: 3px solid var(--p-accent); }
-.who { font-size: 26px; font-weight: 650; }
-.aff { font-size: 19px; color: #b8bac2; margin-top: 4px; }
-.cover-credit { position: absolute; right: 36px; bottom: 26px; z-index: 1; font-size: 14px; color: rgba(255, 255, 255, 0.6); }
-
 /* 目录 */
 .outline { display: grid; grid-template-columns: 1fr 1fr; gap: 18px 60px; margin-top: 10px; max-width: 1200px; }
 .ol-item { display: flex; align-items: baseline; gap: 22px; padding: 18px 0; border-bottom: 1px solid var(--p-border); }
@@ -728,7 +646,7 @@ p { font-size: 22px; line-height: 1.6; color: var(--p-text-2); }
 /* 相关研究 */
 .rw { width: 100%; border-collapse: collapse; font-size: 21px; }
 .rw th { text-align: left; color: var(--p-muted); font-weight: 600; font-size: 18px; padding: 12px 16px; border-bottom: 1px solid var(--p-border); }
-.rw td { padding: 18px 16px; border-bottom: 1px solid #1f2128; vertical-align: top; line-height: 1.45; color: var(--p-text-2); }
+.rw td { padding: 13px 16px; border-bottom: 1px solid #1f2128; vertical-align: top; line-height: 1.45; color: var(--p-text-2); }
 .rw-name b { display: block; color: var(--p-text); }
 .rw-name small { color: var(--p-muted); font-size: 15px; }
 .rw tr.ours td { background: rgba(127, 178, 255, 0.08); color: var(--p-text); }

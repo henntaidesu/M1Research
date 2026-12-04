@@ -7,6 +7,8 @@ set "BACKEND_DIR=%SCRIPT_DIR%\CoreCode\backend"
 set "WEBSITE_DIR=%SCRIPT_DIR%\CoreCode\frontend"
 REM 后端守护循环：单独窗口里跑 python main.py，退出 5 秒后自动重启（见 tools\README.md）
 set "LOOP_PS1=%SCRIPT_DIR%\tools\backend_loop.ps1"
+REM 头显守护窗口（2026-12-03）：循环运行 quest.ps1 up -WaitDevice，头显插上 USB 就自动建隧道、启动 App 并守护
+set "HEADSET_PS1=%SCRIPT_DIR%\tools\headset_loop.ps1"
 set "CONDA_ENV_NAME=webFaceEmotionRec"
 set "MINICONDA_DIR=%USERPROFILE%\miniconda3"
 set "NODE_VERSION=22.12.0"
@@ -116,11 +118,24 @@ REM 前端：单独窗口（Vite 9500，头显和网页都经它访问后端）
 echo 正在启动前端服务（单独窗口 M1 FRONTEND）...
 start "M1 FRONTEND - Vite 9500" /d "%WEBSITE_DIR%" cmd /k npm run dev
 
+REM ComfyUI：单独窗口（刺激图片 / 视频生成用，端口 8188）。已在运行就跳过
+call :start_comfyui
+
 call :wait_ready
+set "READY_RC=%errorlevel%"
+
+REM 头显：单独窗口 M1 HEADSET（tools\headset_loop.ps1）。后端、网页都就绪才开：quest.ps1 up 的 doctor 要查后端
+if not "%READY_RC%"=="0" goto :skip_headset
+call :start_headset
+goto :after_headset
+:skip_headset
+echo 后端或网页没有就绪，先不开头显守护窗口。修好后重新运行 start.bat，或手动运行：
+echo   powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 up
+:after_headset
 echo.
 echo 网页：http://127.0.0.1:9500
-echo 后端、前端各在自己的窗口里运行，可以最小化，实验中不要关闭。本窗口可以关闭。
-echo 头显：powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 up
+echo 后端、前端、ComfyUI、头显守护各在自己的窗口里运行，可以最小化，实验中不要关闭。本窗口可以关闭。
+echo 头显：插上 USB 线并开机即可，M1 HEADSET 窗口会自动建隧道、启动 App；之后在头显里选被试、点开始。
 timeout /t 20
 endlocal
 exit /b 0
@@ -222,6 +237,38 @@ if errorlevel 2 (
 )
 for %%p in (%LOOP_PIDS%) do taskkill /pid %%p /t /f >nul 2>nul
 timeout /t 2 /nobreak >nul
+exit /b 0
+
+:start_comfyui
+if not exist "%SCRIPT_DIR%\comfyui\start.bat" (
+    echo 没有找到 comfyui\start.bat，跳过 ComfyUI：生成刺激时需要它
+    exit /b 0
+)
+netstat -ano | findstr /r /c:":8188 .*LISTENING" >nul
+if not errorlevel 1 (
+    echo ComfyUI 已在运行：端口 8188，不再启动
+    exit /b 0
+)
+echo 正在启动 ComfyUI（单独窗口 M1 COMFYUI，端口 8188，第一次启动较慢）...
+start "M1 COMFYUI" /d "%SCRIPT_DIR%\comfyui" cmd /c call "%SCRIPT_DIR%\comfyui\start.bat"
+exit /b 0
+
+:start_headset
+REM 已有头显守护（M1 HEADSET 窗口，或手动运行的 quest.ps1 up / watch）时不要再开一个：两个 watch 会同时重建隧道、重启 App
+set "HS_PIDS="
+for /f "usebackq delims=" %%s in (`powershell -NoProfile -ExecutionPolicy Bypass -File "%HEADSET_PS1%" -Find 2^>nul`) do set "HS_PIDS=!HS_PIDS! %%s"
+if not defined HS_PIDS goto :start_headset_open
+echo 已有头显守护在运行（M1 HEADSET 窗口，或手动运行的 quest.ps1 up / watch）：PID%HS_PIDS%
+choice /c YN /t 15 /d N /m "是否结束它后重新打开 M1 HEADSET 窗口？（15 秒无操作视为 N：保留原来的）"
+if errorlevel 2 (
+    echo 保留原来的头显守护，不再打开新窗口。
+    exit /b 0
+)
+for %%p in (%HS_PIDS%) do taskkill /pid %%p /t /f >nul 2>nul
+timeout /t 2 /nobreak >nul
+:start_headset_open
+echo 正在打开头显守护窗口 M1 HEADSET：头显插上 USB 就自动建隧道、启动 App 并守护，实验中不要关闭...
+start "M1 HEADSET" /d "%SCRIPT_DIR%" powershell -NoProfile -ExecutionPolicy Bypass -NoExit -File "%HEADSET_PS1%"
 exit /b 0
 
 :wait_ready

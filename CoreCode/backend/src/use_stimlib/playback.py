@@ -21,6 +21,11 @@ GET /api/stimlib/playback?client=vr 每 0.3s 一次（兼作在线心跳，并�
   「停止」带原因（cmd_stop(reason, note)，写 stop 事件与 meta.stop_reason / stop_note）。
   运行中操作员标注：add_note → events.csv op_note（watch 日志 src=watch）。受试者长按 B/Y：头显打点 subject_pause
   → 自动暂停（原因 subject_request，优先级最高，继续不拒绝）。
+  单人模式（2026-12-03，start body.solo；没有实验员在场）：佩戴相关的开始前检查推迟（_solo_defer）；指导语一定显示、
+  期间不判掉线；读完后核对佩戴（_run_solo_gate，state.solo_gate）；暂停中受试者长按扳机 / A → 打点 subject_resume
+  → 按「继续」守卫继续（_subject_resume）。头显据 state.solo 换掉「実験者がまいります」等说法。
+  受试者退出（2026-12-04）：头显评分面板 / 暂停画面上的「実験をやめる」确认后打点 subject_quit → 按 participant_request
+  停止（_subject_quit），数据保留；state.end_reason 告诉头显换结束语。
 
 崩溃安全：ack / ack_late 事件 detail 末尾带 onset_ms=<服务器时刻>；后端重启时 mark_orphaned_sessions 把遗留的
 running 会话标 aborted，并按 events.csv 的 ack 补写没来得及写的 stimulus.csv 行（quality=aborted、exposed=1）。
@@ -69,7 +74,10 @@ user_absent（没戴着 > 2 s）> app_unfocused（App 失去焦点 / 被系统�
                      condition（V/A 条件，同 target_emotion；v3 追加）
                      trial_class=practice / closing 的行是练习 / 结束刺激（不进训练）；quality=aborted 是崩溃后重建的行
     selfreport.csv   timestamp_ms, image_id, label7, valence, arousal, scene_id, trial, rating_ms, intensity, attempt,
-                     rating_mode(full/quick), rating_src(headset/operator)
+                     rating_mode(full/quick), rating_src(headset/operator),
+                     va_points, intensity_points, valence_raw, arousal_raw, intensity_raw（2026-12-03 追加）
+                     valence / arousal 是 1–9 的等价值、intensity 是 1–5 的等价值（5 档 → 1,3,5,7,9；3 档 → 1,3,5），
+                     受试者实际按的档与面板档数在 *_raw / *_points；之前的会话没有这几列（= 9 / 5 档，原值即等价值）
     posed.csv        onset_ms, offset_ms, emotion, rep, fea_cov, interrupted, paused_ms
                      （表演校准，标签就是提示的类别；hold 被暂停 / 跳过 / 停止截断记 interrupted=1，见 _run_posed）
     review.json      会后复核（排除标记、撤回 withdrawn、问卷分数、备注），POST .../review 合并写入；
@@ -95,7 +103,7 @@ import time
 from .. import config
 from ..safe_path import is_safe_id
 from ..use_model.fea_emotion import FEA_DIM, OVR_FACE_EXPRESSIONS, normalize_blendshapes
-from . import catalog, conditions, library, protocol, safe_io, scenes, trialtypes
+from . import catalog, conditions, library, protocol, safe_io, scenes, trialtypes, voice
 
 logger = logging.getLogger(__name__)
 
@@ -105,6 +113,10 @@ SEQ_DEFAULTS = {"fixation_s": 5.0, "stimulus_s": 30.0, "rating_timeout_s": 0.0, 
                 "posed_reps": 0, "posed_hold_s": 4.0, "posed_relax_s": 3.0,
                 "recovery_long_s": 30.0, "long_recovery_arousal": 0, "break_every": 0, "break_s": 120.0,
                 "rest_after_break_s": 0.0, "require_label7": False, "ask_intensity": False,
+                "va_points": 5, "intensity_points": 3,
+                # 2026-12-04：边看边评 / 只问不快－快 / 每场抽场景 / 封顶（protocol.py 的同名字段；这里是旧行为）
+                "rating_after_s": 0.0, "ask_arousal": True, "sample_per_condition": 0, "max_session_s": 0.0,
+                "allow_neutral": True,
                 "min_fea_coverage": 0.8, "requeue_bad": False, "max_attempts": 1,
                 "templates": {},
                 # v3 流程（protocol.py 的 A1 字段；这里是 compare / 旧快照的「关闭」值）
@@ -134,13 +146,18 @@ NOTE_SRCS = ("operator", "watch")
 SCHEMA_VERSION = 3            # meta.json schema_version（v3：purpose / cb_index / stop_reason / manifest …）
 PURPOSES = ("formal", "pilot", "norming")    # 会话用途（start body.purpose）；formal 以外 meta.pilot = true
 RESUME_GAP_MAX_S = 7200       # 续跑距原会话结束超过 2 h → problems（error 级，可强制）
-REBASELINE_DEFAULT_S = 30.0   # 暂停后补的静息：rest_after_break_s 为 0 时用它
+REBASELINE_DEFAULT_S = 10.0   # 暂停后补的静息：rest_after_break_s 为 0 时用它（2026-12-03 用户要求 30 → 10 s）
 AUTO_UPGRADE_TO = ("user_absent", "app_unfocused")
 RESUME_REFUSE_MSG = {
     "app_unfocused": "头显 App 失去焦点：受试者按了 Meta 键（系统菜单）或系统弹窗挡住了 App，面部数据已停止。"
                      "请受试者再按一次 Meta 键回到 App，画面恢复后再点「继续」",
     "user_absent": "受试者还没戴回头显（头显仍回报没戴着）：戴好、画面恢复后再点「继续」",
 }
+# 单人模式（2026-12-03，start body.solo）：没有实验员在场，戴头显的人自己在网页上点开始、戴上头显读完指导语就开始，
+# 暂停后在头显里长按扳机 / A 自己继续。开始时头显多半摘着（App 休眠），佩戴相关的检查推迟到读完指导语之后（_run_solo_gate）
+SOLO_DEFERRED = ("online", "ft_src", "fea_hz", "user_present", "app_focus", "controllers", "gaze")
+SOLO_ONLINE_GRACE_S = 1800    # 单人模式开始时头显可以不在线，但 30 min 内要回报过（从没回报过照样不通过）
+SOLO_GATE_OK_S = 2.0          # 佩戴核对：各项连续通过 2 s 才往下走
 MIN_FEA_HZ = 25.0             # 开始前检查：实测采样率下限
 MIN_SENSOR_HZ = 20.0          # 开始前检查：sdk_ms 去重后的面部追踪更新率下限（有 sdk_ms 时）
 GAZE_MIN_FRAC = 0.8           # 开始前检查 gaze：最近 5 s blendshape 行里 eye_valid=1 的比例下限
@@ -198,7 +215,8 @@ STIMULUS_HEADER = ["onset_ms", "image_id", "target_emotion", "offset_ms", "dwell
                    "attempt", "fea_cov", "quality", "onset_src", "kind", "trial_class",
                    "exposed", "interrupted", "paused_ms", "sha", "condition"]
 SELFREPORT_HEADER = ["timestamp_ms", "image_id", "label7", "valence", "arousal", "scene_id", "trial", "rating_ms",
-                     "intensity", "attempt", "rating_mode", "rating_src"]
+                     "intensity", "attempt", "rating_mode", "rating_src",
+                     "va_points", "intensity_points", "valence_raw", "arousal_raw", "intensity_raw"]
 POSED_HEADER = ["onset_ms", "offset_ms", "emotion", "rep", "fea_cov", "interrupted", "paused_ms"]
 _CSV_HEADERS = {"events.csv": EVENTS_HEADER, "stimulus.csv": STIMULUS_HEADER,
                 "selfreport.csv": SELFREPORT_HEADER, "posed.csv": POSED_HEADER}
@@ -213,11 +231,16 @@ _state = {
     "waiting_headset": False, "run": None, "manual_subject": "anon",
     "cue": None,                  # 表演校准当前提示 {"emotion", "rep", "i", "n"}
     "upcoming": None,             # 注视阶段：接下来要呈现的刺激（头显据此把灰屏亮度匹配到该图）
-    "rating_opts": {"require_label7": False, "ask_intensity": False},
+    "rating_opts": {"require_label7": False, "ask_intensity": False, "va_points": 5, "intensity_points": 3,
+                    "ask_arousal": True, "rating_after_s": 0.0, "allow_neutral": True},
     "auto_pause_reason": "",      # user_absent / app_unfocused / headset_offline / fea_stalled / subject_request；
                                   # 操作员点「继续」才清空
     "write_warning": "",          # CSV / meta 写不进时的提示（已暂存到 .pending.csv）
     "end_status": "",             # 上一场的结束状态 done / stopped / error（阶段 done 时头显据此显示文本）；开始时清空
+    "end_reason": "",             # 上一场 stopped 时的停止原因（STOP_REASONS；participant_request = 受试者自己退出，
+                                  # 头显换成「実験を終了しました」的结束语，2026-12-04）；开始时清空
+    "solo": False,                # 本场（或上一场）是单人模式：头显换成没有实验员的说法、允许长按扳机继续；开始时重设
+    "solo_gate": [],              # 单人模式读完指导语后的佩戴核对还没通过的项（_run_solo_gate；空 = 没在核对或都通过）
 }
 _manual_prefetch: list = []
 _prefetch_requested = False       # 本次后端启动后是否请求过预缓存（开始前检查的 cache 项：没请求过判失败）
@@ -265,6 +288,8 @@ _unfocus_iv: list = []            # 本场已结束的失焦区间 [(start_ms, e
 _hs_err_seen: set = set()         # 本场已写过 headset_error 事件的 (试次, 错误文本)
 _instr_src = ""                   # 指导语阶段收到结束信号的来源：headset（打点 instructions_done）
 _rebaseline_pending = False       # 继续后要在下一个注视之前补一段静息（rebaseline_after_pause_s）
+_time_up = False                  # 本场到了 max_session_s（2026-12-04）：_seq_stop 已置位，但按正常结束（done）收尾
+RATING_EARLY_SLACK_S = 1.0        # 边看边评：头显按自己的时钟在 rating_after_s 时亮面板，后端早这么多秒内的提交也收
 _pause_reasons_cur: set = set()   # 当前这次暂停出现过的原因（含升级；手动暂停记 manual）
 # 实例绑定（规格 H）：开始时记下头显 instance_id；运行中别的实例的 blendshape / 状态 / 评分 / 打点，在绑定实例 3 s 内
 # 回报过时一律拒绝（foreign_instance 事件）；绑定实例离线 ≥ 3 s 后出现的新实例视为 App 重启，改绑（见 _accept_instance）
@@ -336,6 +361,8 @@ def state() -> dict:
         # 头显（受试者）界面语言：实验运行中用开始时锁定的值，空闲 / 手动时用当前流程的 headset_lang
         # （与操作员网页语言、旧面板的 stimulus_control.lang 无关，见 protocol.py）
         s["lang"] = (_run_private.get("lang") if _state["mode"] == "sequence" else "") or protocol.headset_lang()
+        # 头显语音提示（protocol.headset_voice）：同上，运行中用开始时锁定的值（头显只在 sequence 模式念）
+        s["voice"] = bool(_run_private.get("voice")) if _state["mode"] == "sequence" else protocol.headset_voice()
         s["prefetch"] = _prefetch_list()
         s["recording"] = _fea_writer is not None
         s["server_ms"] = _now_ms()        # 头显用往返时间估计时钟偏移
@@ -809,7 +836,7 @@ def _note_pause_reason(reason: str) -> None:
         it["_pause_reasons"].append(reason)
 
 
-def _set_paused(paused: bool, auto_reason: str = "", forced: bool = False) -> bool:
+def _set_paused(paused: bool, auto_reason: str = "", forced: bool = False, src: str = "") -> bool:
     """暂停 / 继续（调用方持锁）。auto_reason 非空 = 自动暂停。
 
     刺激呈现之后（已确认 onset）的暂停把当前试次记为 interrupted 并累计 paused_ms。
@@ -818,6 +845,7 @@ def _set_paused(paused: bool, auto_reason: str = "", forced: bool = False) -> bo
     表演 hold（phase=posed）里的暂停同样把当前 hold 记为 interrupted 并累计 paused_ms（_run_posed 据此补做）。
     继续时清空 auto_pause_reason，并重置掉线判断的起算点（给头显留出完整的阈值）。
     forced：操作员强制越过「继续」守卫（cmd_pause），resume 事件 detail 记 "<原因> forced"。
+    src：继续的来源（单人模式受试者在头显里长按 = headset，见 _subject_resume），非空时 resume 事件 detail 末尾加 " src=<src>"。
     刺激阶段里的暂停把原因记进该试次的 _pause_reasons（_maybe_requeue：有 user_absent / subject_request 不重排）。
     继续时：这次暂停 ≥ rebaseline_after_pause_s 或其间出现过 user_absent → _rebaseline_pending（下一个注视前补静息）。
     """
@@ -873,7 +901,8 @@ def _set_paused(paused: bool, auto_reason: str = "", forced: bool = False) -> bo
             _forced_skip.add(prev)      # 否则 0.5–2 s 后 _liveness_problem 又按同一状况暂停，强制继续形同虚设
             if prev == "app_unfocused":
                 _close_unfocus_forced("forced_resume")
-        _event("resume", detail=f"{prev} forced".strip() if forced else prev)
+        detail = f"{prev} forced".strip() if forced else prev
+        _event("resume", detail=f"{detail} src={src}".strip() if src else detail)
     _bump()
     return True
 
@@ -940,6 +969,7 @@ def cmd_stop(reason: str = "operator", note: str = "") -> dict:
                 _state["paused"] = False
                 _state["auto_pause_reason"] = ""
                 _state["end_status"] = "stopped"
+                _state["end_reason"] = _run_private.get("stop_reason", "")
                 _enter_phase("done", None, None)
         return state()        # 线程还在收尾（等迟到 blendshape 算覆盖率）时由它自己切到 done
     with _LOCK:
@@ -950,19 +980,50 @@ def cmd_stop(reason: str = "operator", note: str = "") -> dict:
     return state()
 
 
+def _library_scene_stims(line: str) -> list:
+    """刺激库里每个场景（scenes.json 全部，含练习 / 结束专用的 S21、S22）选定那张全景在 line 上的刺激：
+    有媒体（url）、该对没被剔除（qc=reject）的。不过 pair_gate（视频复核等门槛只管能不能开始实验，不管缓存）。"""
+    out = []
+    for sc in scenes.list_scenes():
+        pid = (sc.get("selected") or {}).get("pair_id")
+        if not pid or (library.read_meta(pid) or {}).get("qc") == "reject":
+            continue
+        st = catalog.get_stimulus(f"{pid}:{line}")
+        if st and st.get("url"):
+            out.append({**st, "scene_id": sc["id"]})
+    return out
+
+
+def _with_library(stims: list) -> list:
+    """预缓存 'all' = 当前流程的刺激在前，再接上刺激库里其余场景（同一条线）选定的刺激（2026-12-04 用户要求
+    「将全部的场景缓存到头显中」：每场随机抽场景、改流程换场景时都不用现下载）。头显按列表顺序下载，所以本场
+    要用的先下完；开始前检查的 cache 项只核对本场的播放列表，库里其余场景没下完不挡开始。实验运行中预缓存列表
+    换成本场剩下的试次（_prefetch_list），不会和播放抢带宽。"""
+    stims = list(stims)
+    try:
+        line = protocol.get().get("line") or "image"
+        have = {s["id"] for s in stims}
+        stims += [s for s in _library_scene_stims(line) if s["id"] not in have]
+    except Exception:                       # noqa: BLE001 —— 补不上库里的场景就只缓存本流程的
+        logger.exception("预缓存：读取刺激库全部场景失败")
+    return stims
+
+
 def _prefetch_stims(all_: bool, ids: list, items: list | None = None) -> list:
-    """预缓存列表的当前内容。all_：当前流程要用到的全部刺激（items 不给时现解析；流程一个都解析不出时
-    退回库里全部未剔除的）；否则按 ids 逐个重新查 catalog（拿当前的 url / sha）。"""
+    """预缓存列表的当前内容。all_：当前流程要用到的全部刺激（items 不给时现解析），后面接上刺激库里其余场景
+    选定的刺激（_with_library）；流程一个都解析不出时退回库里全部未剔除的。否则按 ids 逐个重新查 catalog
+    （拿当前的 url / sha）。"""
     if all_:
         stims = items if items is not None else protocol.resolve()["items"]
         if not stims:
-            stims = [s for m in library.list_pairs() if m.get("qc") != "reject" for s in m["stimuli"]]
-        return list(stims)
+            return [s for m in library.list_pairs() if m.get("qc") != "reject" for s in m["stimuli"]]
+        return _with_library(stims)
     return [s for s in (catalog.get_stimulus(i) for i in ids) if s]
 
 
 def set_prefetch(ids) -> dict:
-    """手动模式的预缓存列表；'all' = 当前流程要用到的全部刺激（流程有问题时退回库里全部未剔除的）。
+    """手动模式的预缓存列表；'all' = 当前流程要用到的全部刺激 + 刺激库里其余场景选定的刺激（_with_library；
+    流程有问题时退回库里全部未剔除的）。
     记下请求的是 'all' 还是哪些 id：之后开始前检查 / 开始时按当前流程与刺激库刷新（refresh_prefetch）。"""
     global _manual_prefetch, _prefetch_requested, _prefetch_all, _prefetch_ids
     all_ = ids == "all"
@@ -997,6 +1058,7 @@ def refresh_prefetch(items: list | None = None) -> bool:
             stims = list(items if items is not None else protocol.resolve()["items"])
             if not stims:
                 return False
+            stims = _with_library(stims)    # 再接上刺激库里其余场景（2026-12-04）
         else:
             stims = _prefetch_stims(False, ids)
     except Exception:                       # noqa: BLE001 —— 刷新失败就保留旧列表，不能挡住开始前检查
@@ -1154,11 +1216,15 @@ def _lvl(formal: bool) -> str:
 def _preflight_checks(subject_id: str, playlist: list, problems: list, sessions: list,
                       subject_hidden: bool = False, proto_desc: str = "", purpose: str = "formal",
                       subject_info: dict | None = None, est_upper_s=None, release: str = "",
-                      kind: str = "protocol", resume: bool = False, exposures=None, q_required=None) -> list:
+                      kind: str = "protocol", resume: bool = False, exposures=None, q_required=None,
+                      solo: bool = False) -> list:
     """约定 2.3 的检查，顺序与 key 固定：online, app, ft_perm, ft_src, fea_hz, clock, user_present, cache,
     protocol, trials, subject_reuse, battery, et_perm，之后追加 app_focus, generator, prox（C3），
     再追加规格 v3 D 的 disk, controllers, gaze, consent, screening, checklist, auth, backend_rev,
-    stimulus_release, video_review, backup, q_pre。
+    stimulus_release, video_review, backup, q_pre，再追加单人模式的 solo（2026-12-03）。
+
+    solo：单人模式。佩戴相关的项（SOLO_DEFERRED）不通过时推迟到读完指导语之后核对（_solo_defer：记为通过，
+    带 deferred="headset"）；online 只在头显 30 min 内回报过时推迟。
 
     purpose：formal 时 battery / prox / subject_reuse（有曝光）/ controllers（两只都没连）/ consent / screening /
     checklist / video_review 是 error 级；pilot / norming 只是 warn（consent 不检查）。各项 level = 不通过时的级别
@@ -1259,7 +1325,9 @@ def _preflight_checks(subject_id: str, playlist: list, problems: list, sessions:
                       else f"流程有问题{desc}：" + "；".join(problems[:5])
                       + (f"（另有 {len(problems) - 5} 条）" if len(problems) > 5 else "")))
 
-    n = protocol.n_rated_trials(playlist)
+    # 每场抽场景（sample_per_condition）时按抽到的个数报：GET 预检传的是全部场景，开始时传的是已抽好的列表
+    # （sample_items 幂等，再抽一次不变）。以前这里报场景池大小（48），受试者实际只做 8 个（2026-12-04）
+    n = protocol.n_rated_trials(protocol.sample_items(playlist, protocol.get()) if kind == "protocol" else playlist)
     out.append(_check("trials", "warn", n >= protocol.MIN_TRIALS,
                       f"计划 {n} 个需评分试次（建议 ≥ {protocol.MIN_TRIALS}）"))
 
@@ -1303,7 +1371,37 @@ def _preflight_checks(subject_id: str, playlist: list, problems: list, sessions:
     out.append(_video_review_check(playlist, formal))
     out.append(_backup_check(subject_hidden))
     out.append(_q_pre_check(subject_id, formal, subject_hidden, q_required))
+    if solo:
+        out = [_solo_defer(c, hs, age) for c in out]
+    out.append(_solo_check(solo, playlist))
     return out
+
+
+def _solo_defer(c: dict, hs: dict, age) -> dict:
+    """单人模式：佩戴相关的项（SOLO_DEFERRED）不通过时推迟到读完指导语之后的佩戴核对（_run_solo_gate）——
+    开始时受试者本人在电脑前，头显摘着、App 多半已休眠。记为通过并带 deferred="headset"。
+    例外：online 只在头显 30 min 内回报过时推迟（从没回报过 = App 没装 / 没启动，照样不通过）；
+    controllers 只推迟「两只都没连」（手柄休眠），电量低 / 惯用手没连照样提示。"""
+    if c["ok"] or c["key"] not in SOLO_DEFERRED:
+        return c
+    if c["key"] == "online" and (age is None or age >= SOLO_ONLINE_GRACE_S):
+        return c
+    if c["key"] == "controllers" and (hs.get("ctrl_r") is True or hs.get("ctrl_l") is True):
+        return c
+    return {**c, "ok": True, "deferred": "headset", "msg": "单人模式：戴上头显、读完指导语后再核对——" + c["msg"]}
+
+
+def _solo_check(solo: bool, playlist: list) -> dict:
+    """solo（warn）：非单人模式恒通过；单人模式提醒没有实验员时做不到的事，流程含伦理等级 2 的刺激时不通过。"""
+    if not solo:
+        return _check("solo", "warn", True, "有实验员在场（非单人模式）")
+    msg = ("单人模式：受试者自己在头显里读完指导语即开始，暂停后长按扳机继续；"
+           "休息时没人问 FMS，结束后在网页补问卷")
+    tier2 = sorted({x["id"] for x in playlist if int(x.get("ethics_tier") or 0) >= 2})
+    if tier2:
+        return _check("solo", "warn", False, msg + "；流程含伦理等级 2 的刺激（" + "、".join(tier2[:5])
+                      + "），没有实验员在场时不宜使用")
+    return _check("solo", "warn", True, msg)
 
 
 def _reuse_check(subject_id: str, sessions: list, hidden: bool, formal: bool, resume: bool, exposures) -> dict:
@@ -1706,8 +1804,10 @@ def _auto_cb_index_cached(subject_id: str, purpose: str = "formal") -> int:
 
 
 def preflight(subject_id: str = "", purpose: str = "formal", redact_subject: bool = False,
-              subject_info: dict | None = None, resume_session: str = "") -> dict:
+              subject_info: dict | None = None, resume_session: str = "", solo: bool = False) -> dict:
     """GET /api/stimlib/preflight：按当前 ④ 实验流程做开始前检查（网页每 2 秒调一次）。
+
+    solo：网页勾了单人模式（佩戴相关的项推迟到头显里核对，见 _solo_defer）。
 
     purpose：formal（缺省）/ pilot / norming（规格 D：formal 时 consent / screening / checklist / battery / prox /
     subject_reuse / video_review 等是 error 级，其余只 warn）。
@@ -1736,9 +1836,9 @@ def preflight(subject_id: str = "", purpose: str = "formal", redact_subject: boo
                                proto_desc=_protocol_desc(p, items), purpose=purpose, subject_info=si,
                                est_upper_s=est["upper_s"], release=str(p.get("stimulus_release") or ""),
                                resume=bool(str(resume_session or "").strip()), exposures=exposures,
-                               q_required=p.get("questionnaires_required") or [])
+                               q_required=p.get("questionnaires_required") or [], solo=bool(solo))
     return {"ok": not any(not c["ok"] and c["level"] == "error" for c in checks), "checks": checks,
-            "subject_sessions": sessions, "planned_trials": protocol.n_rated_trials(items),
+            "subject_sessions": sessions, "planned_trials": protocol.n_rated_trials(protocol.sample_items(items, p)),
             "min_trials": protocol.MIN_TRIALS,
             "est_minutes": round(protocol.estimate_s(p, len(items), items) / 60, 1),
             "est_expected_minutes": round(est["expected_s"] / 60, 1),
@@ -2432,6 +2532,8 @@ def start_sequence(body: dict) -> dict:
     body：subject_id, kind, seed, consent_tier2, resume_session, force, force_keys, resume_override_reason, pilot, subject_info,
     purpose（formal / pilot / norming；缺省 pilot=true → pilot，续跑 → 原会话的，否则 formal）、
     cb_index（int ≥ 0，覆盖自动值 _auto_cb_index；续跑沿用原会话的值），
+    solo（单人模式，2026-12-03：佩戴相关的开始前检查推迟到读完指导语后核对；不论流程开没开都显示指导语；
+    暂停可以由受试者在头显里长按继续；state.solo / run.solo / meta.solo），
     （compare：cb_group, conditions, qc_only 与各阶段时长）。
     开始前检查有 error 级不通过且 force 不为 true 时返回 400「开始前检查未通过：…」（PreflightFailed）。
     force + force_keys（审查 2026-11-26）：只越过 key 在 force_keys 里的不通过项，其余照样 400（列出剩下的项）；
@@ -2446,7 +2548,7 @@ def start_sequence(body: dict) -> dict:
     """
     global _items, _seq_thread, _run_gen, _exposures, _requeues, _run_private, _run_t0, _run_paused_s
     global _pause_mono, _live_ref_ms, _cur_item, _cur_posed, _absent_since, _unfocus_since, _unfocus_iv
-    global _instr_src, _rebaseline_pending, _pause_reasons_cur, _bound_inst, _bound_seen_ms
+    global _instr_src, _rebaseline_pending, _pause_reasons_cur, _bound_inst, _bound_seen_ms, _time_up
     raw = str(body.get("subject_id") or "").strip()
     if not is_safe_id(raw):
         raise ValueError("请填写受试者 ID（只能用字母、数字、_、-）")
@@ -2460,6 +2562,8 @@ def start_sequence(body: dict) -> dict:
     force_keys = _force_keys(body)
     override = " ".join(str(body.get("resume_override_reason") or "").split())[:300]
     pilot = bool(body.get("pilot"))
+    solo = body.get("solo") is True
+    start_src = "headset" if body.get("start_src") == "headset" else "web"   # 只由 headset_start 设为 headset
     purpose = str(body.get("purpose") or "").strip()
     if purpose and purpose not in PURPOSES:
         raise ValueError("purpose 只能是 formal / pilot / norming")
@@ -2519,11 +2623,13 @@ def start_sequence(body: dict) -> dict:
             p = protocol.get()
             res = protocol.resolve(p, seed)
             problems = res["problems"]
-            playlist = protocol.order_items(res["items"], p, seed, cb_index)
+            exposures = _subject_exposures(subject_id)    # 本受试者以前所有会话的曝光（A5）
+            # 每场随机抽场景（sample_per_condition，2026-12-04）：同一受试者优先抽没看过的；预缓存仍是整个场景池
+            picked = protocol.sample_items(res["items"], p, seed, exposures)
+            playlist = protocol.order_items(picked, p, seed, cb_index)
             settings = {k: p.get(k, v) for k, v in SEQ_DEFAULTS.items()}
             extra["protocol"] = p
             order_scheme = p.get("order") or ""
-            exposures = _subject_exposures(subject_id)    # 本受试者以前所有会话的曝光（A5）
             desc = _protocol_desc(p, playlist)
             refresh_prefetch(res["items"])
         tier2 = sorted({x["id"] for x in playlist if int(x.get("ethics_tier") or 0) >= 2})
@@ -2564,13 +2670,20 @@ def start_sequence(body: dict) -> dict:
         raise ValueError(why)
     sessions = _subject_sessions(subject_id)
     snap = extra.get("protocol") if isinstance(extra.get("protocol"), dict) else {}
+    # 本场头显语言：新流程取 protocol.headset_lang；续跑取原会话流程快照里的（旧快照没有则取当前流程的）。
+    # 语音提示同理（旧快照没有 headset_voice：取当前流程的）。写进 settings：表演校准的说明 / 准备时间按语音延长
+    # （voice.effective_posed）、估时都要用
+    run_lang = protocol.norm_lang(snap.get("headset_lang") or protocol.headset_lang())
+    run_voice = bool(snap.get("headset_voice", protocol.headset_voice()))
+    settings["headset_lang"] = run_lang
+    settings["headset_voice"] = run_voice
     est = protocol.estimate_s(settings, len(playlist), playlist)
     est_range = protocol.estimate_range(settings, playlist)
     # 规格 D：按本场的用途 / subject_info / 实际播放列表检查（续跑：subject_reuse 不按曝光拦；release 取快照里的）
     checks = _preflight_checks(subject_id, playlist, problems, sessions, proto_desc=desc, purpose=purpose,
                                subject_info=subject_info, est_upper_s=est_range["upper_s"],
                                release=str(snap.get("stimulus_release") or ""), kind=kind, resume=bool(resume),
-                               exposures=exposures, q_required=snap.get("questionnaires_required") or [])
+                               exposures=exposures, q_required=snap.get("questionnaires_required") or [], solo=solo)
     failed = [c for c in checks if not c["ok"]]
     failed_err = [c for c in failed if c["level"] == "error"]
     # 审查 2026-11-26：force 只越过操作员确认过的项（force_keys）；没带 force_keys 的旧调用方照旧越过全部
@@ -2586,8 +2699,6 @@ def start_sequence(body: dict) -> dict:
         if force:
             msg += "（这些项不在强制开始确认过的列表里：" + ", ".join(c["key"] for c in left) + "）"
         raise PreflightFailed(msg, failed_err, force_keys if force else None)
-    # 本场头显语言：新流程取 protocol.headset_lang；续跑取原会话流程快照里的（旧快照没有则取当前流程的）
-    run_lang = protocol.norm_lang(snap.get("headset_lang") or protocol.headset_lang())
     rev = _backend_rev()
     dirty = _git_dirty()
 
@@ -2606,12 +2717,21 @@ def start_sequence(body: dict) -> dict:
         _state["auto_pause_reason"] = ""
         _state["write_warning"] = ""
         _state["end_status"] = ""
+        _state["end_reason"] = ""
+        _state["solo"] = solo
+        _state["solo_gate"] = []
         _state["rating_opts"] = {"require_label7": bool(settings["require_label7"]),
-                                 "ask_intensity": bool(settings["ask_intensity"])}
+                                 "ask_intensity": bool(settings["ask_intensity"]),
+                                 "va_points": _points(settings.get("va_points"), "va_points"),
+                                 "intensity_points": _points(settings.get("intensity_points"), "intensity_points"),
+                                 "ask_arousal": bool(settings.get("ask_arousal", True)),
+                                 "allow_neutral": bool(settings.get("allow_neutral", True)),
+                                 "rating_after_s": float(settings.get("rating_after_s") or 0)}
         _state["run"] = {"run_id": session_id, "session_id": session_id, "subject_id": subject_id,
                          "kind": kind, "cb_group": cb_group, "seed": seed, "settings": settings,
                          "index": 0, "total": len(_items), "started_ms": _now_ms(), "pilot": pilot,
-                         "purpose": purpose, "cb_index": cb_index, "order_scheme": order_scheme,
+                         "purpose": purpose, "cb_index": cb_index, "order_scheme": order_scheme, "solo": solo,
+                         "start_src": start_src,
                          "stimulus_release": str(snap.get("stimulus_release") or ""),
                          "est_total_s": round(est, 1), "est_expected_s": est_range["expected_s"],
                          "est_upper_s": est_range["upper_s"], "elapsed_s": 0.0, **extra}
@@ -2619,6 +2739,7 @@ def start_sequence(body: dict) -> dict:
         _run_private = {
             "subject_info": subject_info, "forced_checks": forced,
             "preflight_failed": failed, "backend_rev": rev, "lang": run_lang,
+            "voice": run_voice, "voice_info": voice.info(run_lang, run_voice),
             "backend_dirty": None if dirty is None else bool(dirty),
             "stop_reason": "", "stop_note": "", "error": "", "write_warnings": [], "unmerged_files": [],
             "headset": {"app_version": _hs["app_version"], "instance_ids": [_hs["instance_id"]] if _hs["instance_id"] else [],
@@ -2645,6 +2766,7 @@ def start_sequence(body: dict) -> dict:
         _hs_err_seen.clear()
         _instr_src = ""
         _rebaseline_pending = False
+        _time_up = False
         _pause_reasons_cur = set()
         _seq_stop.clear()
         _seq_skip.clear()
@@ -2662,9 +2784,163 @@ def start_sequence(body: dict) -> dict:
             else:                       # 按最后一次回报，从现在起算（回报停了也照样判）
                 _unfocus_since = _now_ms()
                 _event("focus", detail=f"{'paused' if _hs['app_paused'] is True else 'lost'} since_ms={_unfocus_since}")
+        if start_src == "headset":
+            _event("headset_start", detail=f"purpose={purpose} new_subject={1 if body.get('new_subject') else 0}")
         _seq_thread = threading.Thread(target=_seq_loop, args=(gen,), name="stimlib-seq", daemon=True)
         _seq_thread.start()
     return state()
+
+
+# ── 头显里开始（2026-12-03）────────────────────────────────────────────
+# 头显空闲卡片的「実験を開始」→ 选被试 → 开始：不用网页。接口要登录：头显带 X-Local-Token（quest.ps1 把本机令牌
+# adb push 到 App 数据目录的 m1_local_token.txt；只有本机就是服务器、跑着 start.bat 时才有令牌，中继笔记本上没有 →
+# 头显不显示开始按钮）。一律单人模式；已有被试沿用其上一场的用途，新被试为 pilot；开始前检查照常（error 级不通过就不开始，
+# 原因显示在头显里）。不续跑、不强制、不带 subject_info（formal 的同意 / 筛查 / 核对表要在网页上先做好）。
+HEADSET_START_MAX_SUBJECTS = 8     # 头显里列出的已有被试（按最近一场的时间倒序）
+
+
+def _subject_summaries() -> list:
+    """Capture 下的被试（有至少一场 meta.json 的目录；不含撤回名单里的）→ 按最近一场倒序：
+    [{id, n_sessions, last_ms, purpose, status}]。purpose / status 取最近一场的 meta。"""
+    out = []
+    withdrawn = _withdrawn_subjects()
+    try:
+        dirs = [d for d in config.CAPTURE_DIR.iterdir() if d.is_dir() and is_safe_id(d.name)
+                and not d.name.startswith(("_", "."))]
+    except OSError:
+        return []
+    for d in dirs:
+        if d.name.lower() in withdrawn:
+            continue
+        last, last_ms, n = None, -1, 0
+        for mp in d.glob("*/meta.json"):
+            m = _read_meta(mp)
+            if not isinstance(m, dict) or m.get("source") not in (None, "stimlib"):
+                continue
+            n += 1
+            ms = int(_num(m.get("created_ms"), 0) or 0)
+            if ms > last_ms:
+                last, last_ms = m, ms
+        if not n:
+            continue
+        out.append({"id": d.name, "n_sessions": n, "last_ms": max(last_ms, 0),
+                    "purpose": _meta_purpose(last), "status": str((last or {}).get("status") or "")})
+    out.sort(key=lambda x: x["last_ms"], reverse=True)
+    return out
+
+
+def _next_subject_id(existing: list) -> str:
+    """新被试的自动编号：沿用最近一个「字母前缀 + 数字」ID 的前缀与位数（pilot01 → pilot02），没有就 S01。
+    跳过已有目录、撤回名单、归一后相同的 ID（p1 / P01）。"""
+    prefix, width = "S", 2
+    for s in existing:                                   # existing 已按最近一场倒序
+        m = re.fullmatch(r"([A-Za-z][A-Za-z_-]*?)(\d+)", s["id"])
+        if m:
+            prefix, width = m.group(1), max(2, len(m.group(2)))
+            break
+    used = {_norm_subject(s["id"]) for s in existing}
+    try:
+        used |= {_norm_subject(d.name) for d in config.CAPTURE_DIR.iterdir() if d.is_dir()}
+    except OSError:
+        pass
+    used |= {_norm_subject(x) for x in _withdrawn_subjects()}
+    nums = [int(m.group(2)) for s in existing
+            for m in [re.fullmatch(r"([A-Za-z][A-Za-z_-]*?)(\d+)", s["id"])] if m and m.group(1) == prefix]
+    k = max(nums, default=0) + 1
+    for _ in range(10000):      # 撤回名单的硬检查由 start_sequence 的 _withdrawn_block 做（名单读不出时它拒绝开始）
+        sid = f"{prefix}{k:0{width}d}"
+        if _norm_subject(sid) not in used:
+            return sid
+        k += 1
+    return f"{prefix}{k:0{width}d}"
+
+
+def _headset_prefetch(items: list) -> dict:
+    """头显内开始的预缓存（2026-12-03）：网页 ④ 的「让头显预缓存」头显里点不到，而开始前检查的 cache 项
+    没请求过预缓存就判失败（后端每次重启都要重新请求）。所以头显开始面板读选项时，把预缓存列表设成当前流程
+    要用的全部刺激（= 网页上点「预缓存」的 'all'）；已经是 'all' 时只按当前流程刷新。实验运行中 / 收尾中不动。
+    items：当前流程解析出的刺激（空 = 流程一个都解析不出：不请求，免得 set_prefetch 退回全库）。
+    返回面板显示的进度：cache_total / cache_done（本场带媒体的刺激，头显磁盘上已有当前 sha 的个数）、
+    dl_id / dl_progress（正在下载的刺激与进度 0–1，不知道为 -1）、cache_error（最近一次预缓存失败）。"""
+    if items and not _busy():
+        with _LOCK:
+            have_all = _prefetch_requested and _prefetch_all
+        if have_all:
+            refresh_prefetch(items)
+        else:
+            set_prefetch("all")
+            logger.info("头显开始面板：已让头显预缓存当前流程的全部刺激")
+    with _LOCK:
+        ck = None if _hs["cached_keys"] is None else list(_hs["cached_keys"])
+        cids = list(_hs["cached_ids"])
+        dl_id = str(_hs.get("dl_id") or "")
+        prog = _hs.get("dl_progress")
+        err = str(_hs.get("prefetch_error") or "")
+    media = _media_keys(items or [])
+    missing = _missing_media(media, ck, cids)
+    return {"cache_total": len(media), "cache_done": len(media) - len(missing), "dl_id": dl_id,
+            "dl_progress": float(prog) if prog is not None else -1.0, "cache_error": err[:160]}
+
+
+def headset_start_options() -> dict:
+    """GET /api/stimlib/headset/start_options：头显开始面板的内容。
+    {ok, busy, subjects:[{id, n_sessions, last_ms, purpose, status}], more, new_id, protocol, est_minutes, trials,
+     cache_total, cache_done, dl_id, dl_progress, cache_error}
+    （est_minutes / trials / cache_* 流程读不出时为 0）。顺带让头显预缓存本场要用的刺激（_headset_prefetch），
+    面板在 cache_done < cache_total 时每几秒重读一次显示进度、下完才让点「開始」。"""
+    subs = _subject_summaries()
+    out = {"ok": True, "busy": _busy(), "subjects": subs[:HEADSET_START_MAX_SUBJECTS],
+           "more": max(0, len(subs) - HEADSET_START_MAX_SUBJECTS), "new_id": _next_subject_id(subs),
+           "protocol": "", "est_minutes": 0, "trials": 0,      # 读不出时给 0（头显的 JsonUtility 不认 null 数字）
+           "cache_total": 0, "cache_done": 0, "dl_id": "", "dl_progress": -1.0, "cache_error": ""}
+    items = []
+    try:
+        p = protocol.get()
+        items = protocol.resolve(p)["items"]
+        out["protocol"] = _protocol_desc(p, items)
+        out["est_minutes"] = round(protocol.estimate_s(p, len(items), items) / 60, 1)
+        out["trials"] = protocol.n_rated_trials(protocol.sample_items(items, p))
+    except Exception as e:      # noqa: BLE001  流程读不出：照样给被试列表，开始时 start_sequence 会报原因
+        out["protocol"] = f"流程读不出：{e}"
+    try:
+        out.update(_headset_prefetch(items))
+    except Exception:           # noqa: BLE001  预缓存请求失败不挡面板；开始前检查的 cache 项会报
+        logger.exception("头显开始面板：请求预缓存失败")
+    return out
+
+
+def headset_start(body: dict) -> dict:
+    """POST /api/stimlib/headset/start：{subject_id} 或 {new: true}，可带 instance_id（必须是正在回报的头显实例）。
+    开始一场单人模式的新会话；返回 start_sequence 的 state()。开始前检查不通过 → PreflightFailed（app.py 转 400 + failed_checks）。"""
+    body = body or {}
+    inst = str(body.get("instance_id") or "").strip()
+    if not headset_online():
+        raise RuntimeError("头显不在线：刷新后再试")
+    if inst and _hs["instance_id"] and inst != _hs["instance_id"]:
+        raise RuntimeError("这个请求不是来自正在连接的头显（instance_id 不符）")
+    subs = _subject_summaries()
+    new = body.get("new") is True
+    if new:
+        sid = _next_subject_id(subs)
+        purpose = "pilot"
+    else:
+        sid = str(body.get("subject_id") or "").strip()
+        hit = next((s for s in subs if s["id"].lower() == sid.lower()), None)
+        if not sid or hit is None:
+            raise ValueError(f"没有这个被试：{sid or '（空）'}")
+        sid, purpose = hit["id"], hit["purpose"]
+    # 面板一般已经请求过预缓存（读选项时）；后端在那之后重启过就补一次（这次多半会被 cache 项挡下，面板显示进度）
+    with _LOCK:
+        need = not (_prefetch_requested and _prefetch_all)
+    if need and not _busy():
+        try:
+            items = protocol.resolve()["items"]
+            if items:
+                set_prefetch("all")
+        except Exception:       # noqa: BLE001  流程读不出：start_sequence 会报原因
+            pass
+    return start_sequence({"subject_id": sid, "purpose": purpose, "solo": True, "start_src": "headset",
+                           "new_subject": new})
 
 
 def _new_item(trial: int, stim: dict, attempt: int) -> dict:
@@ -2759,8 +3035,12 @@ def _seq_loop(gen: int) -> None:
         st = _state["run"]["settings"]
         posed_on = int(st.get("posed_reps", 0) or 0) > 0
         posed_end = (st.get("posed_position") or "start") == "end"
-        if st.get("instructions") and not _seq_stop.is_set():
+        solo = bool(_state.get("solo"))
+        # 单人模式：不论流程开没开都显示指导语（受试者读完按「開始」= 已经戴好、准备好了），之后核对佩戴相关的检查
+        if (st.get("instructions") or solo) and not _seq_stop.is_set():
             _run_instructions()
+        if solo and not _seq_stop.is_set():
+            _run_solo_gate()
         if st.get("rest_s", 0) > 0 and not _seq_stop.is_set():
             with _LOCK:
                 _rebaseline_pending = False             # 指导语期间的暂停：接下来这段静息本身就是新基线（不再补 after_pause）
@@ -2810,9 +3090,10 @@ def _seq_loop(gen: int) -> None:
                 break
         if not end_done and not _seq_stop.is_set() and _is_current(gen):
             _run_end_block(st, posed_on and posed_end)
-        if not _seq_stop.is_set() and _is_current(gen):
+        if (not _seq_stop.is_set() or _time_up) and _is_current(gen):
             _drain_tail(gen)
-        status = "stopped" if _seq_stop.is_set() else "done"
+        # 到了 max_session_s（_time_up）：停止标记已置位，但这是计划内的结束 → done（头显显示正常的结束语）
+        status = "stopped" if _seq_stop.is_set() and not _time_up else "done"
     except Exception as e:     # noqa: BLE001 —— 线程里的异常必须收尾，否则状态卡在 sequence
         logger.exception("stimlib sequence crashed")
         status = "error"
@@ -2836,6 +3117,7 @@ def _seq_loop(gen: int) -> None:
                 _state["paused"] = False
                 _state["auto_pause_reason"] = ""
                 _state["end_status"] = end_status
+                _state["end_reason"] = _run_private.get("stop_reason", "") if end_status == "stopped" else ""
                 _enter_phase("done", None, None)      # stopped / error 也停在 done（头显按 end_status 显示文本）
                 hm = _run_private.get("headset")
                 if isinstance(hm, dict):              # 收尾时头显还没上传的 blendshape 行数（最后一次回报的 backlog）
@@ -2864,7 +3146,7 @@ def _drain_tail(gen: int) -> None:
     （结束静息 / 结尾刺激的尾巴）都丢了，掉线时整个积压都丢（审查 2026-11-26）。等待期间阶段不变。"""
     t_end = _now_ms()
     deadline = time.monotonic() + TAIL_DRAIN_S
-    while time.monotonic() < deadline and not _seq_stop.is_set():
+    while time.monotonic() < deadline and (not _seq_stop.is_set() or _time_up):
         with _LOCK:
             if not _is_current(gen):
                 return
@@ -2893,11 +3175,90 @@ def _run_instructions() -> None:
     _seq_skip.clear()
 
 
+def _solo_problems(now_ms: int) -> list:
+    """单人模式的佩戴核对（调用方持锁）：开始时推迟的那几项现在不通过的 key，按给受试者看的先后排。
+    判据与开始前检查相同（online / app_focus / user_present / ft_src / fea_hz / clock / controllers）；
+    绑定实例掉线而新实例在回报（App 重启过）时先改绑（_adopt_waiting_instance）。"""
+    age = _hs_age_s(now_ms)
+    if (age is None or age >= HEADSET_ONLINE_S) and not _adopt_waiting_instance(now_ms):
+        return ["online"]
+    out = []
+    if _hs_unfocused():
+        out.append("app_focus")
+    if _hs["user_present"] is False:
+        out.append("user_present")
+    if _hs["ft_src"] != "visual":
+        out.append("ft_src")
+    recv = _fea_hz()
+    hz = recv if _hs["fea_hz"] is None else min(float(_hs["fea_hz"]), recv)
+    shz = _recent_sensor()["sensor_hz"]
+    if shz is None and _hs.get("fea_sensor_hz") is not None and recv:
+        shz = float(_hs["fea_sensor_hz"])
+    if hz < MIN_FEA_HZ or (shz is not None and shz < MIN_SENSOR_HZ):
+        out.append("fea_hz")
+    if _hs["clock_offset_ms"] is None:
+        out.append("clock")
+    r, l = _hs.get("ctrl_r"), _hs.get("ctrl_l")
+    if (r is not None or l is not None) and r is not True and l is not True:
+        out.append("controllers")
+    return out
+
+
+def _run_solo_gate() -> None:
+    """单人模式：读完指导语之后、开头静息之前核对开始时推迟的佩戴相关检查（_solo_problems），连续 SOLO_GATE_OK_S
+    都通过才往下走。阶段仍是 instructions；没通过时 state.solo_gate = 不通过的 key（头显在指导语卡片上告诉受试者
+    该怎么办），不通过的组合变了写 solo_gate 事件 detail="wait <keys>"，通过写 "ok"，操作员「跳过」写 "skip"。
+    核对期间不判掉线（受试者在调头显，_wait_phase 也不在这里跑）；暂停中不计通过时间。通过后重置掉线判断的起算点。
+    停止 → 置 _seq_stop。"""
+    global _live_ref_ms
+    _seq_skip.clear()
+    ok_since = 0.0
+    logged: list = []
+    result = "ok"
+    while True:
+        if _seq_stop.is_set():
+            result = "stop"
+            break
+        if _seq_skip.is_set():
+            result = "skip"
+            break
+        with _LOCK:
+            if _state["mode"] != "sequence":
+                result = "stop"
+                break
+            if _state["paused"]:
+                ok_since = 0.0
+            else:
+                probs = _solo_problems(_now_ms())
+                if probs != _state["solo_gate"]:
+                    _state["solo_gate"] = probs
+                    _bump()
+                if probs and probs != logged:
+                    _event("solo_gate", detail="wait " + ",".join(probs))
+                    logged = probs
+                if probs:
+                    ok_since = 0.0
+                elif not ok_since:
+                    ok_since = time.monotonic()
+                elif time.monotonic() - ok_since >= SOLO_GATE_OK_S:
+                    break
+        time.sleep(0.1)
+    with _LOCK:
+        _state["solo_gate"] = []
+        if result != "stop" and _state["mode"] == "sequence":
+            _event("solo_gate", detail=result)
+            _live_ref_ms = _now_ms()
+        _bump()
+    _seq_skip.clear()
+    if result == "stop":
+        _seq_stop.set()
+
+
 def _run_posed_block(st: dict) -> str:
     """表演校准：说明卡片 posed_intro（posed_intro_s，0 = 不显示；「跳过」= 提前结束）→ _run_posed。
     返回 stop / done。"""
     _seq_skip.clear()
-    intro = float(st.get("posed_intro_s") or 0)
+    intro, _lead = voice.effective_posed(st)        # 开启语音时至少念得完说明（voice.py）
     if intro > 0:
         _phase("posed_intro", None, intro)
         if _wait_phase() == "stop":
@@ -3036,9 +3397,15 @@ def _run_trial(it: dict, st: dict) -> str:
     rating=none 时跳过自评阶段。
     """
     plan = trialtypes.plan(it["stimulus"], st, _state["run"]["seed"], it["trial"])
+    # 边看边评（rating_after_s > 0，2026-12-04）：刺激呈现 rating_after_s 秒后头显把评分面板叠在画面上，
+    # 受试者评完（submit_rating 在 stimulus 阶段收下）刺激段立即结束、不再进评分阶段；到 stimulus_s 还没评 →
+    # 照常进评分阶段（头显不撤画面）。刺激段 = [onset, 评分提交]，评分面板出现的时刻记 rating_open 事件。
+    during = float(st.get("rating_after_s") or 0) if plan["rating"] != "none" else 0.0
     for name in ("fixation", "stimulus", "rating", "recovery"):
         if name == "rating" and plan["rating"] == "none":
             continue
+        if name == "rating" and during > 0 and it.get("rating"):
+            continue                            # 看的时候已经评了
         if name == "rating" and not it.get("acked"):
             # 头显没确认呈现（确认超时）：试次记 not_shown、会重排；不让受试者给没看到 / 只看到一部分的刺激打分
             # （以前照样进评分，这条评分还会进 Stimulus/lib/ratings.csv；审查 2026-11-26）
@@ -3055,7 +3422,7 @@ def _run_trial(it: dict, st: dict) -> str:
             if plan["trial_class"] == "closing":
                 continue                        # 结束（情绪恢复）刺激：不评分、无恢复期
             thr = int(st.get("long_recovery_arousal") or 0)
-            if thr and it["rating"] and it["rating"]["arousal"] >= thr:
+            if thr and it["rating"] and (it["rating"].get("arousal") or 0) >= thr:   # 不问唤醒度时 arousal 为 None
                 dur = max(dur, float(st["recovery_long_s"]))
         _phase(name, stim, dur, wait_ack=(name == "stimulus"))
         if name == "fixation":
@@ -3063,7 +3430,7 @@ def _run_trial(it: dict, st: dict) -> str:
                 _state["upcoming"] = it["stimulus"]
                 _bump()
         # 暂停中进入刺激阶段：此时还在等确认（受试者没看到），由 _set_paused / _note_ack_pauses 按是否与曝光重叠判打断
-        outcome = _wait_phase(rating=(name == "rating"))
+        outcome = _wait_phase(rating=(name == "rating"), early_rating=during if name == "stimulus" else 0.0)
         with _LOCK:
             if name == "stimulus":
                 it["offset_ms"] = _now_ms()
@@ -3160,7 +3527,9 @@ def _run_posed(st: dict) -> None:
     pending: list = []                              # [(on, off, cue, interrupted, paused_ms, outcome)] 还没写的段
     retried: set = set()                            # 已补排过的 (rep, emotion)
     min_cov = float(st.get("min_fea_coverage", 0) or 0)
-    lead = float(st.get("posed_lead_s", 0) or 0)    # 每段 hold 前的准备时间（阶段 posed_ready）
+    # 每段 hold 前的准备时间（阶段 posed_ready）；开启语音时至少念得完「次は X の表情です。準備してください」，
+    # 免得提示压到 hold 上（voice.effective_posed，posed_lead_s = 0 时不延长）
+    _intro, lead = voice.effective_posed(st)
     k = 0                                           # 下一段在 cues 里的下标
 
     def requeue(c: dict) -> None:
@@ -3321,15 +3690,66 @@ def _subject_pause() -> None:
         _bump()
 
 
-def _wait_phase(rating: bool = False, until_resumed: bool = False) -> str:
+def _subject_resume(ts_ms: int) -> None:
+    """头显打点 subject_resume（单人模式下受试者长按扳机 / A ≥ 1.5 s，调用方持锁）→ 继续，与网页「继续」同一守卫
+    （_resume_blocker，不强制）；resume 事件 detail 末尾记 src=headset。只在单人模式、暂停中、且打点晚于这次暂停的
+    开始时生效（批量上传晚到的上一次暂停的打点不算）。守卫拒绝 → 写 resume_refused 事件，暂停不变（头显照样显示
+    暂停提示，受试者可以再按）。非单人模式的会话里这个打点只记进 events.csv，不起作用（继续由操作员判断）。"""
+    if _state["mode"] != "sequence" or not _state["solo"] or not _state["paused"]:
+        return
+    if _pause_mono and ts_ms < _now_ms() - int((time.monotonic() - _pause_mono) * 1000) - 200:
+        return
+    why = _resume_blocker()
+    if why:
+        _event("resume_refused", detail=f"src=headset reason={_state['auto_pause_reason']}")
+        return
+    _set_paused(False, src="headset")
+
+
+def _subject_quit(detail: str) -> None:
+    """头显打点 subject_quit（受试者在头显里按「実験をやめる」并在确认框里选「やめる」，2026-12-04；调用方持锁）：
+    按受试者要求停止，与网页「停止」选 participant_request 相同：写 stop 事件（detail
+    "reason=participant_request note=src=headset …"）、meta.stop_reason / stop_note，置停止标志；收尾由 _seq_loop
+    做（end_status = stopped、end_reason = participant_request，头显显示「実験を終了しました」）。已经采到的数据都保留；
+    participant_request 不在 RESUMABLE_STOP 里（不建议续做）。已在停止 / 不在运行中时不起作用。
+    不调 cmd_stop：它要等线程收尾（最多 3 s），而 /events 在事件循环里直接调用。"""
+    if _state["mode"] != "sequence" or _seq_stop.is_set():
+        return
+    note = " ".join(("src=headset " + detail).split())[:500]
+    _run_private["stop_reason"] = "participant_request"
+    _run_private["stop_note"] = note
+    _event("stop", detail=f"reason=participant_request note={note}")
+    _seq_stop.set()
+    _bump()
+
+
+def _wait_phase(rating: bool = False, until_resumed: bool = False, early_rating: float = 0.0) -> str:
     """等当前阶段结束：返回 "done" / "skip" / "stop"。每 50 ms 检查一次掉线（未暂停、且不在 break 阶段时）；
     自动暂停中检查原因是否该升级；任何暂停中都检查受试者是否摘了头显（_note_absent_in_pause）。
-    until_resumed：不看时长，等到不再暂停就返回 "done"（休息结束时的掉线暂停）。"""
-    global _counting, _resume_t, _stim_onset_ms, _ack_timed_out, _onset_src
+    until_resumed：不看时长，等到不再暂停就返回 "done"（休息结束时的掉线暂停）。
+    early_rating > 0（刺激阶段、边看边评）：计时到这么多秒时写 rating_open 事件；当前试次收到评分就返回 "done"。
+    max_session_s（2026-12-04）：从开始算到时间 → 写 time_limit 事件、置停止标记（_time_up，按正常结束收尾）。"""
+    global _counting, _resume_t, _stim_onset_ms, _ack_timed_out, _onset_src, _time_up
+    opened = False
     while not _seq_stop.is_set():
         if _seq_skip.is_set():
             return "skip"
         with _LOCK:
+            run = _state.get("run")
+            cap = float((run or {}).get("settings", {}).get("max_session_s") or 0) if run else 0.0
+            if (cap > 0 and not _time_up and _state["mode"] == "sequence"
+                    and _now_ms() - int(run.get("started_ms") or 0) >= cap * 1000):
+                _time_up = True
+                _event("time_limit", detail=f"{cap:g}s")
+                _seq_stop.set()
+                _bump()
+                break
+            if early_rating > 0:
+                if _cur_item is not None and _cur_item.get("rating"):
+                    return "done"                    # 看的时候评完了：结束刺激段
+                if not opened and not _state["waiting_headset"] and _elapsed() >= early_rating:
+                    opened = True
+                    _event("rating_open", detail=f"{early_rating:g}s")
             if rating and _state["phase"] != "rating":
                 return "done"                        # 评分已提交，submit_rating 切走了阶段
             if _instr_src and _state["phase"] == "instructions":
@@ -3338,7 +3758,8 @@ def _wait_phase(rating: bool = False, until_resumed: bool = False) -> str:
                 return "done"
             if _state["mode"] == "sequence":
                 if not _state["paused"]:
-                    if _state["phase"] != "break":
+                    # 单人模式的指导语不判掉线：开始时受试者还在电脑前，头显摘着（读完之后由 _run_solo_gate 核对）
+                    if _state["phase"] != "break" and not (_state["solo"] and _state["phase"] == "instructions"):
                         reason = _liveness_problem(_now_ms())
                         if reason:
                             _set_paused(True, auto_reason=reason)
@@ -3367,9 +3788,35 @@ def _wait_phase(rating: bool = False, until_resumed: bool = False) -> str:
 
 
 # ── 自评 ────────────────────────────────────────────────────────────
-def submit_rating(body: dict) -> dict:
-    """自评：{stimulus_id, valence, arousal, label7?, intensity?, rating_ms?, mode?(full/quick), src?(headset/operator)}。
+LEGACY_POINTS = {"va_points": 9, "intensity_points": 5}     # 2026-12-03 之前的面板（旧 APK 不带档数）
+CANON_TOP = {"va_points": 9, "intensity_points": 5}         # 记盘用的等价量程：愉快度 / 激动程度 1–9，强度 1–5
 
+
+def _points(v, key: str) -> int:
+    """档数规范化：不在 protocol.SCALE_POINTS 里的值（含缺省）按旧面板的档数。"""
+    try:
+        v = int(v)
+    except (TypeError, ValueError):
+        return LEGACY_POINTS[key]
+    return v if v in protocol.SCALE_POINTS[key] else LEGACY_POINTS[key]
+
+
+def _canon(raw: int, points: int, key: str) -> int:
+    """把 1..points 的选择换成 1..CANON_TOP 的等价值（5 → 1,3,5,7,9；3 → 1,3,5）；同档数时原样。"""
+    top = CANON_TOP[key]
+    return 1 + (raw - 1) * (top - 1) // (points - 1)
+
+
+def submit_rating(body: dict) -> dict:
+    """自评：{stimulus_id, valence, arousal, label7?, intensity?, rating_ms?, mode?(full/quick), src?(headset/operator),
+    va_points?, intensity_points?}。
+
+    va_points / intensity_points：这次面板实际显示的档数（5|9、3|5）；不带 = 旧 APK 的 9 / 5 档。
+    arousal：本场不问唤醒度（rating_opts.ask_arousal = false）时可以不带 / 带 0 → 记空（selfreport / ratings.csv 为空串）。
+    边看边评（rating_opts.rating_after_s > 0，2026-12-04）：刺激阶段计时 ≥ rating_after_s − 1 s 后也收当前试次的评分
+    （不切阶段，_wait_phase 看到后结束刺激段）；rating 事件 detail 末尾记 during=stimulus t=<刺激段已呈现秒数>。
+    valence / arousal / intensity 是受试者按的第几档（1..档数），写盘时 valence / arousal 换成 1–9、intensity 换成 1–5
+    的等价值，原值与档数另记（selfreport.csv 的 *_raw / *_points 列）。
     quick = 情感网格快评（V/A 来自网格，不问强度，intensity 记 0）；require_label7 两种都生效。
     src=operator：受试者手柄失灵时操作员在网页代评（selfreport.csv 的 rating_src 列记 operator）。
     先写 selfreport.csv 与 ratings.csv，写成功后才改试次状态（写不进就返回 409，头显会重试）。
@@ -3381,20 +3828,32 @@ def submit_rating(body: dict) -> dict:
     src = str(body.get("src") or "headset")
     if src not in ("headset", "operator"):
         raise ValueError("src 只能是 headset / operator")
+    vp = _points(body.get("va_points"), "va_points")
+    ip = _points(body.get("intensity_points"), "intensity_points")
+    ask_ar = _state["mode"] != "sequence" or bool(_state["rating_opts"].get("ask_arousal", True))
+    a_raw = body.get("arousal")
+    no_ar = not ask_ar and a_raw in (None, "", 0, "0")       # 本场不问唤醒度
     try:
-        v, a = int(body.get("valence")), int(body.get("arousal"))
+        rv = int(body.get("valence"))
+        ra = None if no_ar else int(a_raw)
     except (TypeError, ValueError):
-        raise ValueError("valence / arousal 必须是 1–9 的整数")
-    if not (1 <= v <= 9 and 1 <= a <= 9):
-        raise ValueError("valence / arousal 必须在 1–9")
+        raise ValueError(f"valence / arousal 必须是 1–{vp} 的整数")
+    if not (1 <= rv <= vp and (ra is None or 1 <= ra <= vp)):
+        raise ValueError(f"valence / arousal 必须在 1–{vp}")
+    v = _canon(rv, vp, "va_points")
+    a = None if ra is None else _canon(ra, vp, "va_points")
     label7 = str(body.get("label7") or "")
     if label7 and label7 not in config.TRAIN_CLASSES:
         label7 = ""
     try:
-        intensity = int(body.get("intensity") or 0)
+        ri = int(body.get("intensity") or 0)
     except (TypeError, ValueError):
-        intensity = 0
-    intensity = intensity if 1 <= intensity <= 5 and mode == "full" else 0
+        ri = 0
+    ri = ri if 1 <= ri <= ip and mode == "full" else 0
+    intensity = _canon(ri, ip, "intensity_points") if ri else 0
+    if (_state["mode"] == "sequence" and label7 == "neutral"
+            and not _state["rating_opts"].get("allow_neutral", True)):
+        raise ValueError("本场不收「特になし」（allow_neutral = false）：请选一种情绪")
     if _state["mode"] == "sequence" and _state["rating_opts"].get("require_label7") and not label7:
         raise ValueError("请选择最接近的情绪")
     # 实例绑定（规格 H）：头显带 instance_id 时，别的实例的评分拒收（409）；操作员代评不查
@@ -3418,8 +3877,13 @@ def submit_rating(body: dict) -> dict:
         if run:
             idx = run["index"]
             it = _items[idx - 1] if 0 < idx <= len(_items) else None
-            if not it or it["stimulus"]["id"] != stim_id or _state["phase"] != "rating":
+            during = float(_state["rating_opts"].get("rating_after_s") or 0)
+            early = (during > 0 and _state["phase"] == "stimulus" and it is not None and it is _cur_item
+                     and not _state["waiting_headset"] and _elapsed() >= during - RATING_EARLY_SLACK_S)
+            if not it or it["stimulus"]["id"] != stim_id or (_state["phase"] != "rating" and not early):
                 raise RuntimeError("当前不在该刺激的评分阶段")
+            if early and it.get("rating"):
+                raise RuntimeError("这个试次已经评过了")
             # 操作员代评带上网页显示的试次号（审查 2026-11-26）：确认框弹着时同一刺激可能已重排到后面的试次
             if src == "operator" and body.get("trial") not in (None, ""):
                 try:
@@ -3437,26 +3901,31 @@ def submit_rating(body: dict) -> dict:
             "subject_id": run["subject_id"] if run else _state["manual_subject"],
             "cb_group": run["cb_group"] if run else "", "trial": trial, "stimulus_id": stim_id,
             "pair_id": stim["pair_id"], "line": stim["line"], "condition": stim["condition"],
-            "valence": v, "arousal": a, "label7": label7, "rating_ms": rating_ms,
+            "valence": v, "arousal": "" if a is None else a, "label7": label7, "rating_ms": rating_ms,
             "scene_id": stim.get("scene_id", ""), "intensity": intensity, "attempt": attempt, "rating_mode": mode,
             "rating_src": src,
         }
         if run:
             ok = _append("selfreport.csv", SELFREPORT_HEADER,
-                         [now, stim_id, label7, v, a, stim.get("scene_id", ""), trial, rating_ms, intensity, attempt,
-                          mode, src])
+                         [now, stim_id, label7, v, "" if a is None else a, stim.get("scene_id", ""), trial, rating_ms,
+                          intensity, attempt, mode, src, vp, ip, rv, "" if ra is None else ra, ri])
             if not ok:
                 raise RuntimeError("评分写盘失败（selfreport.csv 与暂存文件都写不进），请重试")
         if not (run and _cls(stim) in SIDE_CLASSES):    # 练习的自评不进跨会话汇总（方案对比用）
             res = library.append_rating(row)
             _note_write(res, "lib/ratings.csv")
         if run:
-            it["rating"] = {"valence": v, "arousal": a, "label7": label7, "intensity": intensity, "mode": mode}
+            it["rating"] = {"valence": v, "arousal": a, "label7": label7, "intensity": intensity, "mode": mode,
+                            "va_points": vp, "intensity_points": ip, "valence_raw": rv, "arousal_raw": ra,
+                            "intensity_raw": ri}
             it["rating_src"] = src
             it["status"] = "rated"
-            _event("rating", detail=f"v={v} a={a} {label7} i={intensity} {mode} src={src}")
-            _state["phase"] = "rating_done"      # _wait_phase(rating=True) 看到后进入恢复期
-            _bump()
+            _event("rating", detail=f"v={v} a={'-' if a is None else a} {label7} i={intensity} {mode} src={src} "
+                                    f"raw={rv},{'-' if ra is None else ra},{ri} points={vp}/{ip}"
+                                    + (f" during=stimulus t={_elapsed():.1f}" if early else ""))
+            if not early:
+                _state["phase"] = "rating_done"  # _wait_phase(rating=True) 看到后进入恢复期
+            _bump()                              # 边看边评：_wait_phase(early_rating) 看到 it["rating"] 后结束刺激段
         elif _state["phase"] == "rating":
             _state["paused"] = False
             _enter_phase("fixation", None, None)
@@ -3631,7 +4100,9 @@ def record_events(body: dict) -> dict:
     （批量上传会晚到 0.5–1 s，那时可能已进入下一阶段）。只在实验运行中落盘，返回写入条数。
     同一会话里 (headset_ms, key, stimulus_id) 相同的打点只写一次（上传超时重试不会重复）。
     控制类打点（v3）：instructions_done（指导语阶段 → 结束指导语，src=headset）；
-    subject_pause（受试者长按 B/Y → 自动暂停 subject_request / 已暂停则升级原因，见 _subject_pause）。
+    subject_pause（受试者长按 B/Y → 自动暂停 subject_request / 已暂停则升级原因，见 _subject_pause）；
+    subject_resume（单人模式：受试者长按扳机 / A → 继续，见 _subject_resume）；
+    subject_quit（受试者按「実験をやめる」并确认 → 按 participant_request 停止，见 _subject_quit；打点早于本场开始的不算）。
     """
     global _instr_src
     try:
@@ -3675,6 +4146,10 @@ def record_events(body: dict) -> dict:
                 _instr_src = "headset"
             elif key == "subject_pause":
                 _subject_pause()
+            elif key == "subject_resume":
+                _subject_resume(hms + offset)
+            elif key == "subject_quit" and hms + offset >= int(run.get("started_ms") or 0) - 1000:
+                _subject_quit(str(e.get("detail") or ""))
     return {"ok": True, "written": written}
 
 
@@ -3747,6 +4222,12 @@ def _write_meta(status: str) -> None:
         # 附加信息（只增不改）
         "elapsed_s": run.get("elapsed_s") if status != "running" else round(_run_elapsed(), 1),
         "lang": priv.get("lang", ""), "preflight_failed": priv.get("preflight_failed") or [],
+        # 头显语音提示（2026-12-03）：{enabled, lang, available, rev, speaker, credit, n, total_s, min_s}
+        "voice": priv.get("voice_info") or {"enabled": False},
+        # 单人模式（2026-12-03）：没有实验员在场；受试者自己继续的暂停在 events.csv 的 resume 里记 src=headset
+        "solo": bool(run.get("solo")),
+        # 谁点的开始（2026-12-03）：web = 网页 ⑤；headset = 头显空闲卡片「実験を開始」（headset_start）
+        "start_src": run.get("start_src") or "web",
         "resume_chain": run.get("resume_chain", []), "quality_counts": dict(collections.Counter(
             it["quality"] for it in _items if it["quality"])),
         # v3（规格 H）

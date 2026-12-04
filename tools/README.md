@@ -30,7 +30,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> 
 
 1. 首次使用或改了 Unity 代码时，先关掉 Unity 编辑器，再运行 `build`，然后 `install`。
 2. 运行 `start.bat`（本机有后端，见下），或在外网场地的笔记本上运行 `start_relay.bat`（中继，见下「连接方式」）。受试者到之前：运行一次 `doctor`，看电脑睡眠 / 合盖 / 待重启有没有警告；如果调试时执行过 `prox off`，先运行 `prox on`。
-3. usb 方式：开工时（头显醒着：有人戴着或挡住距离传感器）运行 `up`，进入 watch 后窗口一直开到收工（多名受试者之间不用重跑）。**usb 方式的正式采集一律用 `up`**：watch 会守护隧道、阻止电脑睡眠，App 崩溃时自动存日志并重启，事件同时记进当天的 watch 日志和会话 events.csv（中继模式下只记 watch 日志），事后用来解释数据空档。实验运行中这个窗口被误关时不要重跑 `up`（它会 `am start -S` 杀掉正在跑的 App），改运行 `watch -AutoRelaunch -LogFile QuestProScene\Logs\watch_<yyyyMMdd>.log`。2026-11-26 起只有 USB 方式（Wi-Fi 的 server / lan 方式已删除），见下「连接方式」。`launch -Usb` 没有守护循环，只用于调试。完整步骤见 `Docs/数据采集SOP_2026-11-25.md` §3.2。
+3. usb 方式：服务器本机上 `start.bat` 会自动打开「M1 HEADSET」窗口运行 `up`（2026-12-03，见下「start.bat 与守护窗口」），头显插上 USB、开机就行，不用再手动运行。中继笔记本（`start_relay.bat`）和手动方式：开工时（头显醒着：有人戴着或挡住距离传感器）运行 `up`，进入 watch 后窗口一直开到收工（多名受试者之间不用重跑）。**usb 方式的正式采集一律用 `up`**：watch 会守护隧道、阻止电脑睡眠，App 崩溃时自动存日志并重启，事件同时记进当天的 watch 日志和会话 events.csv（中继模式下只记 watch 日志），事后用来解释数据空档。实验运行中这个窗口被误关时不要重跑 `up`（它会 `am start -S` 杀掉正在跑的 App），改运行 `watch -AutoRelaunch -LogFile QuestProScene\Logs\watch_<yyyyMMdd>.log`。2026-11-26 起只有 USB 方式（Wi-Fi 的 server / lan 方式已删除），见下「连接方式」。`launch -Usb` 没有守护循环，只用于调试。完整步骤见 `Docs/数据采集SOP_2026-11-25.md` §3.2。
 4. 结束后运行 `stop`，再在服务器上运行 `backup`（或网页 ⑥ 的备份按钮）。
 
 ## 连接方式（规格 v3 P；2026-11-26 起只有 USB）
@@ -43,7 +43,7 @@ powershell -NoProfile -ExecutionPolicy Bypass -File tools\quest.ps1 <子命令> 
 
 | 电脑 | 运行 | 链路 |
 |---|---|---|
-| 服务器本机 | `start.bat`，然后 `quest.ps1 up`（整场开着） | 头显 → USB → 服务器网页 → 本机后端 9501 |
+| 服务器本机 | `start.bat`（自动打开 M1 HEADSET 窗口运行 `quest.ps1 up`，整场开着） | 头显 → USB → 服务器网页 → 本机后端 9501 |
 | 外出场地的笔记本（中继） | `start_relay.bat`，然后 `quest.ps1 up`（整场开着） | 头显 → USB → 笔记本网页（中继）→ 外网 → 服务器网页 → 后端 |
 
 两种都用 `quest.ps1 up` 进入（doctor → grant → tunnel → launch -Usb → watch -AutoRelaunch，见上「典型流程」）。中继方式下数据经互联网、以明文 http 送到服务器，笔记本只是中继，并不因此不经外网（见 SOP §1.2）。两种都不需要为 node.exe 放行入站端口：头显经 adb 隧道连本机网页。
@@ -81,7 +81,7 @@ target = http://nas.makurochan.com:9500
 
 前端（`CoreCode\frontend\vite.config.js` + `vite-m1web.js`）在中继模式下：
 
-- `/api`、`/health` 反代到 `VITE_API_PROXY_TARGET`（缺省 `http://localhost:9501`）；目标不是本机时 `changeOrigin`，去掉 Set-Cookie 的 Domain，服务器连不上时回 `502 {"ok":false,"error":"relay: upstream … unreachable (…)"}`。`/api` 不用 WebSocket / SSE（头显画面走 `/m1view`，也是普通 HTTP），所以不转发 ws。经网页反代的请求一律去掉 `X-Local-Token` 头（服务器和中继都是；审查 2026-11-26）：本机令牌只能直连 9501 使用，万一泄露也不能从 9500 拿它登录。`/comfyui` 仍按 `VITE_COMFYUI_PROXY_TARGET`（缺省本机 8188），中继模式下旧的 ComfyUI 页面不可用（刺激生成由服务器后端调用 ComfyUI，不受影响）。
+- `/api`、`/health` 反代到 `VITE_API_PROXY_TARGET`（缺省 `http://localhost:9501`）；目标不是本机时 `changeOrigin`，去掉 Set-Cookie 的 Domain，服务器连不上时回 `502 {"ok":false,"error":"relay: upstream … unreachable (…)"}`。`/api` 不用 WebSocket / SSE（头显画面走 `/m1view`，也是普通 HTTP），所以不转发 ws。经网页反代的请求一律去掉 `X-Local-Token` 头（服务器和中继都是；审查 2026-11-26）：本机令牌只能直连 9501 使用，万一泄露也不能从 9500 拿它登录。唯一的例外是头显内开始（2026-12-03，约定 §2.17）：反代目标是本机后端（不是中继）、路径在 `/api/stimlib/headset/` 下、连接来自本机回环（adb reverse）、且没有 `X-Forwarded-For` / `Forwarded` / `X-Real-IP` 时保留这个头（`vite.config.js` `keepHeadsetToken`）。`/comfyui` 仍按 `VITE_COMFYUI_PROXY_TARGET`（缺省本机 8188），中继模式下旧的 ComfyUI 页面不可用（刺激生成由服务器后端调用 ComfyUI，不受影响）。
 - `GET /m1web.json` 返回 `{"m1web":1,"name":"<主机名>","url":"http://<请求的 Host>","relay":true|false,"target":"<反代目标 host>"}`，头显用它确认地址，quest.ps1 用它判断本机是不是中继模式。
 - 头显画面（2026-11-26，取代 WebRTC）：`POST /m1view/frame` 收 App 经 USB 发来的 JPEG 帧，本机 `/m1view/stream` 显示，中继模式下再转发到服务器网页的 `/m1view/frame`。`GET /m1view/status` 返回 `{"ok":true,"has_frame":…,"age_ms":…,"viewers":n,"want":…,"relay":…}`，由 Vite 自己回答、不反代。
 - 局域网信标（`VITE_LAN_BEACON`，UDP 9599）：2026-11-26 起不用，`start_relay.bat` 不再开启。
@@ -106,6 +106,8 @@ quest.ps1 在中继模式下：后端检查和只读请求都经 `http://127.0.0
 
 后端启动时生成本机令牌 `CoreCode\backend\runtime\local_token.txt`（规格 v3 B3）。脚本发往本机后端 `http://127.0.0.1:9501` 的所有请求都带请求头 `X-Local-Token`，后端视同已登录；经网页 9500 的请求一律不带。令牌每次后端重启都会换，脚本每次请求都重读。中继模式下本机没有后端，watch 事件不写进会话（watch 开始时提示一次）。
 
+**推到头显（头显内开始，2026-12-03）**：`launch` 在 App 启动后、`watch`（含 `up`）每轮把本机令牌推到 App 数据目录 `/sdcard/Android/data/com.DefaultCompany.webFaceEmotionRec2/files/m1_local_token.txt`：令牌变了（后端重启）或 App 换了进程（重装会清掉数据目录）才推，推送失败 30 秒后再试，推成功时打印「本机令牌已推到头显」。头显有这个文件、又连着空闲的后端时，空闲卡片上出现「実験を開始」，在头显里选被试就能开始一场单人模式的会话（约定 §2.17、SOP §4.6）。中继模式（本机没有令牌）时 watch 删掉头显上的旧令牌。脚本从不打印令牌本身。
+
 watch 的重要事件（隧道丢失 / 重建、设备断开 / 恢复、App 退出 / 启动 / 重启、头显回报中断 / 恢复、连接方式变化、低电量、自动重启）会 `POST /api/stimlib/watch/note {text, level}`。实验运行中后端把它写进 events.csv（`event=op_note`，`detail=kind=watch <text>`，`src=watch`），屏幕和日志里这行末尾标 `[已记入会话]`；没在运行时后端不记。后端是旧版（没有该接口）时只提示一次，之后只记本地日志。
 
 ## 电脑睡眠与重启
@@ -117,17 +119,20 @@ watch 的重要事件（隧道丢失 / 重建、设备断开 / 恢复、App 退�
 
 `build` 成功后把 APK 复制到 `QuestProScene\Builds\archive\m1collect_<versionName>.apk`，旁边写 `m1collect_<versionName>.sha256`（`sha256sum` 格式：`<hex>  <文件名>`，可用 `sha256sum -c` 校验）。versionName 是 `0.2.<yyyyMMddHHmm>`，与会话 meta.json 里的 `app_version` 对应，事后能找回当时装在头显上的包。同一 versionName 但内容不同（一分钟内打了两次）时新文件加 `_<HHmmss>` 后缀，不覆盖旧存档；找不到 aapt 时用 `build<APK 修改时间>` 代替 versionName。
 
-## start.bat 与后端守护窗口
+## start.bat 与守护窗口
 
-`start.bat`（仓库根）准备好 conda 环境和前端依赖后：
+`start.bat`（仓库根）一次启动本机需要的全部程序：后端、前端、ComfyUI、头显守护（2026-12-03 起后两个也由它启动）。准备好 conda 环境和前端依赖后：
 
 1. 检查上次的后端守护窗口是否还在（`tools\backend_loop.ps1 -Find`，按进程命令行认）。在的话问是否结束它（15 秒无操作视为 N，N 则退出）：只结束 9501 上的 python 没用，守护循环 5 秒后又会把它拉起来。
 2. 照旧检查 9501 / 9500 端口，被占用时问是否结束占用的进程。
 3. 在单独窗口里启动后端：`tools\backend_loop.ps1`，窗口标题「M1 BACKEND – 実験中は閉じない / 实验中不要关闭」。python main.py 退出后 5 秒自动重启；连续 3 次启动后不到 30 秒就退出（端口被占、CUDA 不可用、配置错误）时改为 30 秒重试；9501 被别的进程监听时先不启动。启停记录追加到 `CoreCode\backend\logs\backend_loop.log`。**Ctrl+C = 停止后端且不再重启；关掉窗口 = 后端立刻被杀。**
 4. 在另一个窗口「M1 FRONTEND - Vite 9500」里启动前端（`npm run dev`，退出后窗口保留，能看到报错）。
-5. 本窗口等后端 `/health` 和网页端口就绪（约 2 分钟内，只做提示），然后可以关闭。
+5. 在窗口「M1 COMFYUI」里启动 ComfyUI（`comfyui\start.bat`，与双击 `start_comfyUI.bat` 相同，端口 8188，刺激生成用）。8188 已经在监听就跳过；没有 `comfyui\start.bat` 时只提示。
+6. 本窗口等后端 `/health` 和网页端口就绪（约 2 分钟内）。
+7. 都就绪后打开窗口「M1 HEADSET – 実験中は閉じない / 实验中不要关闭」，运行 `tools\headset_loop.ps1`：循环运行 `quest.ps1 up -WaitDevice`。头显没插时只打印一行「等待头显 USB 连接」并每 3 秒安静地查一次；插上后照常 doctor → 授权 → 隧道 → 启动 App → watch -AutoRelaunch。`up` 因 doctor 错误（后端没起来、距离传感器停用等）退出时 30 秒后重试，按 Enter 立即重试。启停记录追加到 `QuestProScene\Logs\headset_loop.log`。**Ctrl+C = 停止守护；关掉窗口 = 守护立刻停止（实验中不要关）。** 开之前先用 `headset_loop.ps1 -Find` 找已有的头显守护（这个窗口，或手动运行的 `quest.ps1 up` / `watch`，按进程命令行认）：有的话问是否结束后重开（15 秒无操作视为 N = 保留原来的，不再开新窗口），避免两个 watch 同时重建隧道、重启 App。后端或网页没就绪时不开这个窗口，只打印手动命令。
+8. 打印网页地址后本窗口可以关闭。
 
-后端自身的日志（`CoreCode\backend\logs\backend.log`，RotatingFileHandler 5 MB × 5）由后端代码写，守护循环不重复记录。
+后端自身的日志（`CoreCode\backend\logs\backend.log`，RotatingFileHandler 5 MB × 5）由后端代码写，守护循环不重复记录。`start_relay.bat`（中继笔记本）不开 ComfyUI 和头显守护窗口，仍要手动运行 `quest.ps1 up`。
 
 ## prox 状态文件
 
@@ -146,6 +151,36 @@ watch 的重要事件（隧道丢失 / 重建、设备断开 / 恢复、App 退�
 
 - 头显没戴时，Horizon OS 会显示 Guardian 提示并拦下启动。`launch` 会报出系统给的原因。系统会缓存这次启动，提示消失后自动拉起 App。调试时可以先运行 `prox off`。
 - adb 服务被重启后（例如 Unity 编辑器或 batchmode 退出、其他版本的 adb 启动），所有 `adb reverse` 都会消失。实测 2026-11-22 一下午出现过多次，`watch` 会在 2 秒内重建。采集期间尽量不要在本机跑 Unity。
+- **本机网页 9500 没开时不建隧道（2026-12-03）。** 网页没开、隧道却在时，头显 App 每次经隧道重连，adb 服务都要在主线程里等约 2 秒（Windows 连一个没人监听的本机端口就是这么慢）。App 不停重连，adb 服务就一直被占着：`adb devices`、`install` 全部超时，看起来像设备断开。（`%TEMP%\adb.log` 里会满是 `failed to connect to socket 'tcp:9500'`。）所以：
+  - `tunnel`、`launch -Usb` 和 `up` 在 9500 没在监听时直接报错，并撤掉已有的隧道；
+  - `watch` 在网页停了时撤掉隧道，网页开了再建；
+  - `watch` 发现 adb 服务已经被堵住时（`get-state` 超时、网页又没开），会结束 adb 进程，最多每 30 秒一次。
+  
+  判断方法是直接连一次 `127.0.0.1:9500`。不查监听表，因为这台机器上 `netstat` 有时列不出别的进程的监听。
 - 只用一个版本的 adb。`doctor` 会对多版本并存发出警告。
 - “充电”只认系统电池状态为充电中 / 已充满。插着电脑 USB 口但电量仍在下降时，`doctor` / `status` / `watch` 会单独提示“插着电源但没在充电”。
-- `quest.ps1`、`backend_loop.ps1` 必须保存为 **UTF-8 带 BOM**。否则 PowerShell 5.1 会按 GBK 读取，中文会变成乱码。`start.bat` 是 GBK 编码（CRLF），改它时保持编码，不要写入日文等 GBK 以外的字符。`start_relay.bat` 只用 ASCII（CRLF）：它要在日文系统（CP932）的笔记本上运行。
+- `quest.ps1`、`backend_loop.ps1`、`headset_loop.ps1` 必须保存为 **UTF-8 带 BOM**。否则 PowerShell 5.1 会按 GBK 读取，中文会变成乱码。`start.bat` 是 GBK 编码（CRLF），改它时保持编码，不要写入日文等 GBK 以外的字符。`start_relay.bat` 只用 ASCII（CRLF）：它要在日文系统（CP932）的笔记本上运行。
+
+## voicevox/：头显语音提示（2026-12-03）
+
+头显把受试者看到的指导语和阶段提示用日语念出来。音频用 [VOICEVOX](https://voicevox.hiroshiba.jp/) 离线合成，打进 APK（不经网络）。
+
+| 文件 | 作用 |
+|---|---|
+| `voicevox/voice_lines.json` | 台词清单：每条 `key` / `text`（念的句子，读音不稳处写假名）/ `where`（对应头显上哪段显示文字、什么时候念）；`instr_min_{n}`、`instr_practice_{n}` 按 `values` 展开。还有声线（`speaker`，缺省 `No.7/アナウンス`）、合成参数（`params`）和峰值归一化（`normalize_peak_db`） |
+| `voicevox/gen_voice.py` | 调 VOICEVOX 引擎合成，输出 `QuestProScene/webFaceEmotionRec2/Assets/Resources/Voice/ja/<key>.wav` 与 `manifest.json`（台词、读音カナ、时长、声线、署名）。只用标准库 |
+
+```powershell
+python tools/voicevox/gen_voice.py                    # 生成 / 更新（没变的条目跳过；清单里删掉的条目连同 .meta 一起删）
+python tools/voicevox/gen_voice.py --dry-run          # 合成全部但不写文件：打印每条的读音（カナ）和时长，检查读音
+python tools/voicevox/gen_voice.py --list             # 引擎里的声线（名前/スタイル = id）
+python tools/voicevox/gen_voice.py --audition tools/voicevox/audition    # 候选声线各念一句（目录已 gitignore）
+python tools/voicevox/gen_voice.py --speaker "冥鳴ひまり/ノーマル" --force  # 换声线，全部重新生成
+```
+
+- 需要 VOICEVOX 在运行（桌面版打开即可，引擎在 `http://127.0.0.1:50021`；别的地址用 `--engine` 或环境变量 `VOICEVOX_URL`）。
+- 生成后要 `quest.ps1 build` → `install` 才会到头显上。后端（`use_stimlib/voice.py`）读仓库里的 `manifest.json` 的时长，开启语音时把表情课题的说明卡 / 每段准备时间延长到念得完；两边要用同一版语音。
+- 改了头显上的显示文字（`InfoCard.cs` 的 `StimInstructionText`、`StimulusPlayer.cs`）要同步改台词清单。Unity 只经 `VoiceGuide.cs` 的 `VoiceKeys` 常量引用 key；`gen_voice.py` 检查这些常量都在清单里。
+- 读音：VOICEVOX 会念错的词改写法，用 `--dry-run` 的カナ核对（已知：「長押し」念成ナゲシ → 写「長く押す」；「快」单字念成ココロヨ → 写「かい」；情绪的「怒り」写「いかり」；「」引号前后会停顿）。
+- 声线条款：每个声线不同。发表时写「VOICEVOX:<キャラ名>」（`manifest.json` 的 `speaker.credit`）。No.7 只许非商用（学术研究可以）。
+- 什么时候念什么、打点 `evt:voice`、基线剔除，见接口约定 §2.15。

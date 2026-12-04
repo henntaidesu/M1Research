@@ -35,6 +35,9 @@ const routes = [
   // 项目介绍演示（类 PPT，全屏，无侧边栏）；按需加载，不进主包
   { path: '/cn/present',   component: PresentationPanel, props: { lang: 'zh' }, meta: { bare: true } },
   { path: '/jp/present',   component: PresentationPanel, props: { lang: 'ja' }, meta: { bare: true } },
+  // 第 2 回デモ発表（2026-12-04）：前回以来的改进 + 预备计测结果
+  { path: '/cn/demo2',     component: PresentationPanel, props: { lang: 'zh', deck: 'demo2' }, meta: { bare: true, deck: 'demo2' } },
+  { path: '/jp/demo2',     component: PresentationPanel, props: { lang: 'ja', deck: 'demo2' }, meta: { bare: true, deck: 'demo2' } },
 ]
 
 const router = createRouter({

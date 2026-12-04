@@ -32,14 +32,32 @@ function isSelfTarget(target) {
  * 审查 2026-11-26：后端把带正确 X-Local-Token 的请求视同已登录（auth.py request_authed），而且不管请求从哪来。
  * 令牌只给本机脚本直连 9501 用（quest.ps1 从不经 9500 发它），所以经网页反代的请求一律去掉这个头：
  * 令牌万一泄露，也不能从公网 9500（或会场里笔记本的 9500）拿它登录。
+ *
+ * 例外（头显内开始，2026-12-03，约定 §2.17）：头显经 USB（adb reverse，连接从本机回环进来）调
+ * /api/stimlib/headset/* 时带 quest.ps1 推给它的本机令牌，这一种保留。条件全部满足才保留：反代目标是本机后端
+ * （不是中继：中继到服务器时令牌不出这台电脑）、路径在 /api/stimlib/headset/ 下、连接来自本机回环、
+ * 没有 X-Forwarded-For / Forwarded（本机上的反代 / 隧道转来的公网请求会带它们）。
  */
-function withoutLocalToken(opts) {
+const HEADSET_TOKEN_PREFIX = '/api/stimlib/headset/'
+const LOOPBACK_ADDRS = new Set(['127.0.0.1', '::1', '::ffff:127.0.0.1'])
+
+function keepHeadsetToken(req) {
+  const url = String((req && (req.originalUrl || req.url)) || '')
+  if (!url.startsWith(HEADSET_TOKEN_PREFIX)) return false
+  const addr = String((req.socket && req.socket.remoteAddress) || '')
+  if (!LOOPBACK_ADDRS.has(addr)) return false
+  const h = req.headers || {}
+  return !h['x-forwarded-for'] && !h['forwarded'] && !h['x-real-ip']
+}
+
+function withoutLocalToken(opts, { allowHeadset = false } = {}) {
   const prev = opts.configure
   return {
     ...opts,
     configure: (proxy, options) => {
       if (prev) prev(proxy, options)
-      proxy.on('proxyReq', (proxyReq) => {
+      proxy.on('proxyReq', (proxyReq, req) => {
+        if (allowHeadset && keepHeadsetToken(req)) return
         proxyReq.removeHeader('x-local-token')
       })
     },
@@ -85,7 +103,7 @@ export default defineConfig(({ mode }) => {
       allowedHosts,
       proxy: {
         '/health': withoutLocalToken(apiProxyOptions(apiTarget)),
-        '/api': withoutLocalToken(apiProxyOptions(apiTarget)),
+        '/api': withoutLocalToken(apiProxyOptions(apiTarget), { allowHeadset: isLocalTarget(apiTarget) }),
         '/comfyui': {
           target: comfyTarget,
           changeOrigin: true,

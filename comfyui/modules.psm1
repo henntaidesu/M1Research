@@ -27,10 +27,10 @@
     [switch]$NoPause
 )
 # ComfyUI Installer 版本和检查更新间隔
-$script:COMFYUI_INSTALLER_VERSION = 560
+$script:COMFYUI_INSTALLER_VERSION = 562
 $script:UPDATE_TIME_SPAN = 3600
 # SD WebUI All In One 内核最低版本
-$script:CORE_MINIMUM_VER = "2.6.25"
+$script:CORE_MINIMUM_VER = "2.6.27"
 
 function Convert-WebResponseContentToText {
 

@@ -39,9 +39,10 @@
     backup [目标目录] [-Seconds n]   让后端备份采集数据（POST /api/stimlib/backup），轮询进度直到完成；
                                     目标为 conf.ini [backup] targets，给目录时只备份其中这一个（必须是已配置的）。
                                     只能在服务器（本机有后端）上运行：中继模式下跳过并提示
-    up [-Seconds n] [-LogFile f] [-NoAutoRelaunch] [-NoFailover]
+    up [-Seconds n] [-LogFile f] [-NoAutoRelaunch] [-WaitDevice] [-NoFailover]
                                     一键：doctor → (缺权限时 grant) → tunnel → launch -Usb → watch -AutoRelaunch；
-                                    不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log；-NoFailover 只为兼容保留
+                                    不给 -LogFile 时 watch 日志写到 QuestProScene\Logs\watch_yyyyMMdd.log；-NoFailover 只为兼容保留；
+                                    -WaitDevice：没有可用设备时先安静等待（start.bat 经 tools\headset_loop.ps1 在 M1 HEADSET 窗口里这样调）
 
   通用参数：-Serial <序列号>（只连一台设备时可省略，自动选）；-Force（up 忽略 doctor 错误和 prox off / build 忽略编辑器版本不符、
   后端地址检查 / 实验运行中仍执行 launch、install、build、prox off——审查 2026-11-26 起这几个在实验运行中默认拒绝；
@@ -77,6 +78,7 @@ param(
     [switch]$Force,
     [switch]$AutoRelaunch,
     [switch]$NoAutoRelaunch,
+    [switch]$WaitDevice,                 # up：没有可用设备时安静等待（start.bat 的 M1 HEADSET 窗口经 headset_loop.ps1 用）
     [switch]$NoFailover                  # 兼容旧命令行：launch 现在一律传 failover off，加不加都一样
 )
 
@@ -428,6 +430,41 @@ function Select-Device {
     }
 }
 
+function Wait-Device {
+    # up -WaitDevice（2026-12-03，start.bat 的 M1 HEADSET 窗口）：没有可用设备时安静等待，每 3 秒查一次，
+    # 状态变了才打印一行（没插 / 未授权 / 多台 / 其他状态），不像 doctor 那样每轮刷一整屏。Ctrl+C 退出
+    $said = ''
+    while ($true) {
+        if (Select-Device -Quiet) {
+            if ($said) { Show-Msg ('检测到设备 {0}，继续。' -f $script:Serial) 'ok' }
+            return $true
+        }
+        $devs = @(Get-AdbDevices)
+        $cand = $devs
+        if ($script:Serial) { $cand = @($devs | Where-Object { $_.Serial -eq $script:Serial }) }
+        $ready = @($cand | Where-Object { $_.State -eq 'device' })
+        $now = 'none'
+        $msg = '等待头显 USB 连接：插上能传数据的线、头显开机（每 3 秒检查一次，Ctrl+C 退出）…'
+        if ($ready.Count -gt 1) {
+            $now = 'multi'
+            $msg = ('连着多台设备（{0}）：只留头显一台，或用 -Serial 指定。' -f (($ready | ForEach-Object { $_.Serial }) -join '、'))
+        } elseif ($cand.Count -gt 0) {
+            $st = $cand[0].State
+            $now = $st
+            if ($st -eq 'unauthorized' -or $st -eq 'authorizing') {
+                $msg = ('头显 {0} 未授权 USB 调试：戴上头显，在弹窗里勾选「始终允许这台电脑」再点「允许」…' -f $cand[0].Serial)
+            } else {
+                $msg = ('头显 {0} 状态为 {1}：拔插数据线试试…' -f $cand[0].Serial, $st)
+            }
+        }
+        if ($now -ne $said) {
+            Show-Msg ('[{0}] {1}' -f (Get-Date).ToString('HH:mm:ss'), $msg) 'warn'
+            $said = $now
+        }
+        Start-Sleep -Seconds 3
+    }
+}
+
 function Get-AppPid {
     $r = Invoke-Shell -Cmd "pidof $Pkg" -TimeoutMs 8000
     $t = $r.Out.Trim()
@@ -449,6 +486,32 @@ function Add-Reverse {
     [void](Invoke-Adb -AdbArgs @('reverse', "tcp:$TunnelPort", "tcp:$TunnelPort") -TimeoutMs 8000)
     return (Test-Reverse)
 }
+
+function Remove-Reverse {
+    [void](Invoke-Adb -AdbArgs @('reverse', '--remove', "tcp:$TunnelPort") -TimeoutMs 8000)
+}
+
+function Test-WebListening {
+    # 2026-12-03：本机网页（Vite）有没有在 $TunnelPort 监听。只查监听表、不去连。
+    # 原因：Windows 上连一个没人监听的本机端口要等约 2 秒才失败，而 adb 服务在主线程里同步做隧道这一头的连接。
+    # 网页没开、隧道却在时，头显 App 每次重连都占住 adb 服务约 2 秒，App 一直重连，adb 服务就一直被占着：
+    # adb devices / get-state / install 全部超时（看起来像「设备断开」）。所以网页没开时不留隧道。
+    # 判断方法：直接连一次 127.0.0.1:$TunnelPort，和隧道这一头的 adb 做的一样。不查监听表：
+    # 这台机器上 GetActiveTcpListeners / netstat 有时列不出别的进程的监听（实测 2026-12-03，9500 能访问却不在表里）。
+    # 网页没开时 Windows 约 2 秒才报连接失败，所以最多等 2.5 秒；只拖慢本脚本这一轮，不碍 adb
+    $c = New-Object System.Net.Sockets.TcpClient
+    try {
+        $t = $c.ConnectAsync('127.0.0.1', $TunnelPort)
+        if (-not $t.Wait(2500)) { return $false }
+        return [bool]$c.Connected
+    } catch {
+        return $false
+    } finally {
+        try { $c.Close() } catch { }
+    }
+}
+
+$WebDownTunnelText = "本机网页 $TunnelPort 没在监听：先运行 start.bat（本机后端）或 start_relay.bat（中继到服务器）。网页没开时不建隧道（头显 App 经隧道连不上时会把 adb 服务堵死）"
 
 function Invoke-Wake {
     # 头显没戴时会休眠，休眠时 am start 可能静默失败；先叫醒
@@ -544,6 +607,45 @@ function Get-LocalToken {
         if (-not (Test-Path -LiteralPath $LocalTokenFile)) { return '' }
         return ([IO.File]::ReadAllText($LocalTokenFile)).Trim()
     } catch { return '' }
+}
+
+# 头显内开始（2026-12-03）：App 调需要登录的 /api/stimlib/headset/* 时带这个文件里的本机令牌（X-Local-Token）
+$DevTokenPath = "/sdcard/Android/data/$Pkg/files/m1_local_token.txt"
+$script:TokenSync = @{ serial = ''; token = $null; cleared = $false; failAt = [datetime]::MinValue }
+
+function Sync-LocalToken {
+    # 把本机令牌推到 App 的数据目录（Application.persistentDataPath）。后端每次重启都换令牌，watch 每轮比一次，变了才推；
+    # -Force 不管上次推过没有（App 换了进程：重装会清掉数据目录）。不打印令牌本身。
+    # 返回 'pushed' / 'same' / 'none'（本机没有令牌）/ 'cleared'（中继模式，删掉了头显上的旧令牌）/ 'fail'
+    param([switch]$Force)
+    $ts = $script:TokenSync
+    if ($ts.serial -ne $script:Serial) { $ts.serial = $script:Serial; $ts.token = $null; $ts.cleared = $false; $ts.failAt = [datetime]::MinValue }
+    $tok = Get-LocalToken
+    if (-not $tok) {
+        # 中继模式（start_relay.bat）本机没有后端、没有令牌：删掉头显上可能留着的旧令牌，头显就不显示「実験を開始」
+        if ($script:WebMode -eq 'relay' -and -not $ts.cleared) {
+            $r = Invoke-Shell -Cmd ("rm -f '{0}'" -f $DevTokenPath) -TimeoutMs 8000
+            if ($r.Code -eq 0) { $ts.cleared = $true; $ts.token = $null; return 'cleared' }
+            return 'fail'
+        }
+        return 'none'
+    }
+    if ((-not $Force) -and $ts.token -eq $tok) { return 'same' }
+    # 推送失败后 30 秒内不再试，免得每轮都跑 adb push
+    if ((-not $Force) -and ((Get-Date) - $ts.failAt).TotalSeconds -lt 30) { return 'fail' }
+    $tmp = [IO.Path]::Combine([IO.Path]::GetTempPath(), ('m1_tok_{0}.txt' -f [guid]::NewGuid().ToString('N')))
+    try {
+        [IO.File]::WriteAllText($tmp, $tok, (New-Object System.Text.UTF8Encoding($false)))
+        $r = Invoke-Adb -AdbArgs @('push', $tmp, $DevTokenPath) -TimeoutMs 15000
+        if ($r.Code -eq 0) { $ts.token = $tok; $ts.cleared = $false; $ts.failAt = [datetime]::MinValue; return 'pushed' }
+        $ts.failAt = Get-Date
+        return 'fail'
+    } catch {
+        $ts.failAt = Get-Date
+        return 'fail'
+    } finally {
+        try { Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue } catch { }
+    }
 }
 
 function Resolve-WebMode {
@@ -1544,6 +1646,11 @@ function Invoke-Install {
 # ── 子命令：tunnel / launch / stop / prox ─────────────────────────────
 function Invoke-Tunnel {
     Show-Msg ('== tunnel：adb reverse tcp:{0} tcp:{0} ==' -f $TunnelPort) 'title'
+    if (-not (Test-WebListening)) {
+        if (Test-Reverse) { Remove-Reverse }
+        Show-Msg ($WebDownTunnelText + '。') 'error'
+        return 1
+    }
     if (Test-Reverse) {
         Show-Msg ('隧道已存在：头显 127.0.0.1:{0} → 本机 {0}' -f $TunnelPort) 'ok'
     } else {
@@ -1679,6 +1786,11 @@ function Invoke-Launch {
         return 1
     }
     Show-Msg ('App 已启动：pid {0}' -f $appPid) 'ok'
+    switch (Sync-LocalToken -Force) {
+        'pushed' { Show-Msg '本机令牌已推到头显：待机画面可以直接「実験を開始」' 'dim' }
+        'fail' { Show-Msg '本机令牌推到头显失败：头显内开始暂时不可用（watch 会再试）' 'warn' }
+        default { }
+    }
     # 等新实例的第一次状态回报。新 pid 出现时旧进程已被杀，此后的回报（ts_ms 是后端收到的本机时间）才可能来自新实例；
     # 回报带 instance_id 时再加一道：必须和启动前记下的不同，才算新实例（防旧实例在途的最后一次回报）
     $t0ms = Get-NowMs
@@ -2209,6 +2321,10 @@ function Invoke-Watch {
     $appPid = ''
     $lastPid = ''         # 最近一次看到的 App pid（存崩溃日志时写进文件头）
     $missN = 0            # App 进程连续几轮不在：至少 2 轮（约 2–4 秒）才考虑自动重启
+    $tokPid = ''          # 上次推令牌时的 App pid（Sync-LocalToken）
+    $prevTokR = ''        # 上次推令牌的结果：只在变化时报一次
+    $prevWebUp = $null    # 上一轮本机网页 9500 是否在监听（Test-WebListening）
+    $adbKillAt = [datetime]::MinValue   # 上次因 adb 服务被堵住而结束 adb 进程的时刻（至少隔 30 秒）
     # lastAliveMs：最近一次看到 App 进程的本机时刻；watchStartMs：本次 watch 开始的本机时刻（都和 stop 标记比，见 Invoke-AutoRelaunch）
     $relaunch = @{ times = (New-Object System.Collections.ArrayList); last = $null; limitWarned = $false; idleNoted = $false
         stopNoted = $false; lastAliveMs = [int64]0; watchStartMs = [int64](Get-NowMs) }
@@ -2229,15 +2345,31 @@ function Invoke-Watch {
             if ($Seconds -gt 0 -and ($loop - $t0).TotalSeconds -ge $Seconds) { break }
             Start-AdbServer
             $seg = @()
+            # 2026-12-03：本机网页没开时不留隧道（原因见 Test-WebListening）
+            $webUp = Test-WebListening
+            if ($null -ne $prevWebUp -and $webUp -ne $prevWebUp) {
+                if ($webUp) { Write-WatchEvent ('本机网页 {0} 已开始监听，重建隧道' -f $TunnelPort) }
+                else { Write-WatchEvent ('本机网页 {0} 停了：撤掉隧道，等网页重新开了再建（网页没开时留着隧道会把 adb 服务堵死）' -f $TunnelPort) }
+            }
+            $prevWebUp = $webUp
             $st = Invoke-Adb -AdbArgs @('get-state') -TimeoutMs 5000
             $devOk = ($st.Out.Trim() -eq 'device')
+            # adb 服务已经被堵住（get-state 超时）而网页没开：结束 adb 进程，下一轮重新拉起服务（隧道随之消失，网页没开就不再建）
+            if ($st.TimedOut -and -not $webUp -and ((Get-Date) - $adbKillAt).TotalSeconds -ge 30) {
+                $adbKillAt = Get-Date
+                Get-Process -Name adb -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
+                Write-WatchEvent ('adb 服务没有响应（本机网页 {0} 没开，隧道里的连接占住了它）：已结束 adb 进程，下一轮重新连接' -f $TunnelPort)
+            }
             if ($null -ne $prevDev -and $devOk -ne $prevDev) {
                 if ($devOk) { Write-WatchEvent '设备恢复连接（adb）' -Note } else { Write-WatchEvent ('设备断开（数据线 / adb 服务）：{0}' -f $st.Text) -Note }
             }
             $prevDev = $devOk
             if ($devOk) {
                 $seg += '设备ok'
-                if (Test-Reverse) {
+                if (-not $webUp) {
+                    if (Test-Reverse) { Remove-Reverse }
+                    $seg += '隧道停(网页未开)'
+                } elseif (Test-Reverse) {
                     $seg += '隧道ok'
                 } elseif (Add-Reverse) {
                     Write-WatchEvent ('隧道 tcp:{0} 丢失，已重建' -f $TunnelPort) -Note
@@ -2264,6 +2396,18 @@ function Invoke-Watch {
                     $missN++
                     $seg += 'App--'
                 }
+                # 头显内开始（2026-12-03）：本机令牌变了（后端重启）就重推；App 换了进程也重推（重装会清掉数据目录）
+                $tokR = Sync-LocalToken -Force:([bool]($appPid -and $appPid -ne $tokPid))
+                if ($appPid) { $tokPid = $appPid }
+                if ($tokR -eq 'pushed' -or ($tokR -ne 'same' -and $tokR -ne $prevTokR)) {
+                    switch ($tokR) {
+                        'pushed' { Write-WatchEvent '本机令牌已推到头显：待机画面可以直接「実験を開始」' }
+                        'fail' { Write-WatchEvent '本机令牌推到头显失败：头显内开始暂时不可用，30 秒后重试' }
+                        'cleared' { Write-WatchEvent '中继模式：已删掉头显上的旧本机令牌（头显内开始只在本机有后端时可用）' }
+                        default { }
+                    }
+                }
+                if ($tokR -ne 'same') { $prevTokR = $tokR }
             } else {
                 $seg += '设备--'
             }
@@ -2796,8 +2940,9 @@ Quest Pro 设备脚本（接口约定 2026-11-22 第 5 节）
                                    （之后重开的 watch、新开始的一场不受它影响；launch / up 撤销）
   backup [目标目录] [-Seconds n]    让后端备份采集数据并显示进度（目标为 conf.ini [backup] targets；给目录时只备份其中这一个；实验运行中不能备份）；
                                    只在服务器（本机有后端）上运行，中继模式下跳过
-  up [-Seconds n] [-LogFile f] [-Force] [-NoAutoRelaunch] [-NoFailover]
+  up [-Seconds n] [-LogFile f] [-Force] [-NoAutoRelaunch] [-WaitDevice] [-NoFailover]
                                    doctor → grant（需要时）→ tunnel → launch -Usb → watch -AutoRelaunch；
+                                   -WaitDevice：没有可用设备时先安静等待（start.bat 的 M1 HEADSET 窗口用）；
                                    watch 日志默认 QuestProScene\Logs\watch_yyyyMMdd.log。prox off 时拒绝（-Force）；
                                    实验运行中 App 还活着时不重启 App，直接进 watch；-NoFailover 只为兼容保留
 
@@ -2871,7 +3016,12 @@ try {
                     'stop' { $r = Invoke-Stop }
                     'backup' { $r = Invoke-Backup }
                     'up' {
-                        if (-not $script:Adb) { $r = Invoke-Doctor } else { Start-AdbServer; $r = Invoke-Up }
+                        if (-not $script:Adb) { $r = Invoke-Doctor } else {
+                            Start-AdbServer
+                            # -WaitDevice：先安静地等到有一台可用设备，再走 doctor → … → watch
+                            if ($WaitDevice) { [void](Wait-Device) }
+                            $r = Invoke-Up
+                        }
                     }
                 }
             }

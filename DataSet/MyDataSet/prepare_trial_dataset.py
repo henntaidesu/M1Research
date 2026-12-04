@@ -15,6 +15,8 @@
                         最后 --fix-tail-s 秒（默认 3 s；0 = 整个注视期），events.csv 里找不到时退回刺激前 --fix-s 秒（D15）；
                         fix_ok (N,) bool 标出是否算出来了
       valence, arousal (N,) i64（1–9）；label7 (N,) i64（-1 = 未选）；intensity (N,) i64（0 = 未问，或 full 面板选了 neutral「特になし」时不问强度）
+                        2026-12-03 起头显默认 5 档 / 3 档：selfreport.csv 里已换成 1–9 / 1–5 的等价值（5 档 → 1,3,5,7,9；
+                        3 档 → 1,3,5），这里原样读；档数见 trials.csv 的 va_points / intensity_points
       subj, session, stimulus_id, condition (N,) str；trial, attempt (N,) i64；fea_cov (N,) f32
                         condition = stimulus.csv 的 condition 列（spec A4），旧会话用 target_emotion 列（同义）
       kind, trial_class, rating_mode, onset_src, rating_src (N,) str   刺激类型 / 试次模板 / 快评或完整 SAM /
@@ -38,7 +40,9 @@
                         gaze / head 只在至少一个会话的 fea.csv 有这些列时输出
   trials.csv   与 trials.npz 同序、每个保留试次一行（spec §M）：subject, session, trial, stimulus_id, scene_id, condition,
                line, lang, position, rating_ms, onset_src, sha, release, purpose, valence, arousal, label7, intensity,
-               eyes_closed_frac, look_away_frac, stim_luminance, stim_colorfulness, stim_motion
+               va_points, intensity_points（自评面板的档数；旧会话没有这两列 = 9 / 5），
+               rating_open_s（边看边评时评分面板在刺激开始后第几秒出现；看完再评的试次为空）、
+               view_s（X 里实际用到的观看时长：边看边评时默认截到评分面板出现，见 --keep-rating-window），eyes_closed_frac, look_away_frac, stim_luminance, stim_colorfulness, stim_motion
                （stim_* 取冻结刺激集 manifest（meta.stimulus_release）里同 (id, sha) 的行，没有时取 lib/<pair>/meta.json
                的 features[line]——只在该对现在的 sha 与试次的 sha 一致时；都没有为空）
   participants.csv  每名受试者一行：subject, n_sessions, n_trials_kept, included, exclude_reason, withdrawn, 人口学协变量
@@ -103,13 +107,13 @@ FEA_DIM = cio.FEA_DIM
 # 与 v3 控制打点（指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause）；
 # 与 analyze_yield.py 同一集合（接口约定：头显诊断事件）
 NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
-                   "instructions_done", "subject_pause", "door_closed", "phase_applied"}   # door_closed：与 bang 是同一物理事件
+                   "instructions_done", "subject_pause", "subject_resume", "voice", "door_closed", "phase_applied"}   # door_closed：与 bang 是同一物理事件
 OUT_NPZ = ("trials.npz", "posed.npz", "events.npz")   # 每次运行先删再写，本次为空的那项就不存在
 OUT_CSV = ("trials.csv",)                             # 同上（participants.csv 每次都写）
 TRIALS_CSV_COLS = ["subject", "session", "trial", "stimulus_id", "scene_id", "condition", "line", "lang", "position",
                    "rating_ms", "onset_src", "sha", "release", "purpose", "valence", "arousal", "label7", "intensity",
                    "eyes_closed_frac", "look_away_frac", "stim_luminance", "stim_colorfulness", "stim_motion",
-                   "notes", "presentation", "fix_clean_s"]
+                   "notes", "presentation", "fix_clean_s", "va_points", "intensity_points", "rating_open_s", "view_s"]
 SUBJECT_INFO_COLS = ["age", "gender", "handedness", "glasses", "headset_fit", "ipd_mm", "native_lang", "ja_proficiency",
                      "vr_experience", "eye_makeup", "facial_hair"]
 CONSENT_COLS = ["general", "version", "date", "share_dataset", "secondary_use", "recontact"]
@@ -277,6 +281,9 @@ def main():
                     help="丢弃 min(conf_lower, conf_upper) 低于该值的帧（默认 0 = 不过滤）")
     ap.add_argument("--keep-noted", action="store_true",
                     help="保留刺激期有操作员 artifact 标注（说话 / 咳嗽 / 调整头显 / 噪声）的试次（默认丢弃：noted）")
+    ap.add_argument("--keep-rating-window", action="store_true",
+                    help="边看边评（rating_after_s > 0）的试次保留评分面板出现之后的帧（默认截到 events.csv 的 "
+                         "rating_open：之后受试者在看面板、按按钮，表情不再只是对画面的反应）")
     ap.add_argument("--keep-presentation-issues", action="store_true",
                     help="保留头显报 video_error / onset_fallback 的试次（默认丢弃：呈现失败或 onset 是猜的）")
     ap.add_argument("--allow-id-collisions", action="store_true",
@@ -341,6 +348,7 @@ def main():
         events = cio.read_csv(os.path.join(sdir, "events.csv"))
         prows = cio.phase_rows(events)
         flags = cio.trial_flags(events)
+        rating_open = cio.rating_open_by_trial(events)      # 边看边评：评分面板出现的时刻（2026-12-04）
         note_ev = cio.note_events(events)
         base_excl = cio.baseline_excluded_intervals(events)
         usable_trials, class_of_trial = set(), {}
@@ -407,7 +415,10 @@ def main():
                 if noted and not args.keep_noted:
                     dropped["noted"] += 1
                     continue
-                n = max(0, min(T, int((off - on) / 1000 * args.rate_hz)))
+                ro = rating_open.get(trial_key)
+                # 边看边评：X 只取评分面板出现之前（纯观看）；notes 仍按整个刺激期 [on, off) 判
+                view_off = off if (ro is None or args.keep_rating_window) else max(on, min(off, ro))
+                n = max(0, min(T, int((view_off - on) / 1000 * args.rate_hz)))
                 x, mk = cio.grid_window(ts, feats, on, T, args.rate_hz, gap_ms)
                 mk[n:] = False
                 x[n:] = 0.0
@@ -477,10 +488,15 @@ def main():
                     "onset_src": r.get("onset_src") or "", "sha": sha, "release": release, "purpose": s["purpose"],
                     "valence": _fmt(cio.to_int(rep.get("valence"))), "arousal": _fmt(cio.to_int(rep.get("arousal"))),
                     "label7": label7, "intensity": _fmt(cio.to_int(rep.get("intensity"))),
+                    # 自评档数（2026-12-03 追加的列）：没有评分时为空，旧会话没有这两列 = 9 / 5 档
+                    "va_points": (cio.to_int(rep.get("va_points")) or 9) if rep else "",
+                    "intensity_points": (cio.to_int(rep.get("intensity_points")) or 5) if rep else "",
                     "eyes_closed_frac": _fmt(ecf), "look_away_frac": _fmt(laf),
                     "stim_luminance": _fmt(sf["luminance"]), "stim_colorfulness": _fmt(sf["colorfulness"]),
                     "stim_motion": _fmt(sf["motion"], 6), "notes": ",".join(noted), "presentation": pres,
-                    "fix_clean_s": round(fix_clean_s, 3)})
+                    "fix_clean_s": round(fix_clean_s, 3),
+                    "rating_open_s": _fmt((ro - on) / 1000.0, 3) if ro is not None else "",
+                    "view_s": _fmt((view_off - on) / 1000.0, 3)})
 
         # 事件锁定窗口
         for e in events:
@@ -648,6 +664,7 @@ def main():
             "fix_window_src": dict(fix_src), "max_gap_s": args.max_gap_s, "min_valid": args.min_valid,
             "min_fix_s": args.min_fix_s, "keep_noted": args.keep_noted,
             "keep_presentation_issues": args.keep_presentation_issues,
+            "keep_rating_window": args.keep_rating_window,
             "note_window_ms": [-cio.NOTE_PRE_MS, cio.NOTE_POST_MS], "note_kinds": list(cio.NOTE_ARTIFACT_KINDS),
             "min_trials": args.min_trials, "keep_repeats": args.keep_repeats, "include_pilot": args.include_pilot,
             "include_norming": args.include_norming, "allow_prior_exposure": args.allow_prior_exposure,

@@ -12,32 +12,12 @@ conf.ini
 .env
 .env.*
 !.env.example
+
+# 运行时缓存（argos-translate / pip / torchinductor；根目录、QuestProScene/、comfyui/ 下都有）
 cache/
+
 # 打包的 ComfyUI 运行时（66 GB，非项目源码）
 comfyui/core/
-comfyui/cache/
-
-# Unity 生成物（打开工程时自动重建）
-QuestProScene/**/Library/
-QuestProScene/**/Temp/
-QuestProScene/**/Logs/
-QuestProScene/**/UserSettings/
-QuestProScene/**/obj/
-QuestProScene/**/Build/
-QuestProScene/Builds/
-QuestProScene/**/*.csproj
-QuestProScene/**/*.sln
-
-# 数据集：只提交脚本与说明，数据本体留在本地
-DataSet/PublicDataSet/*/
-DataSet/MyDataSet/Capture/
-DataSet/MyDataSet/AffectData/
-DataSet/MyDataSet/Stimulus/
-DataSet/MyDataSet/timeline_sliced/
-DataSet/MyDataSet/trial_dataset/
-DataSet/MyDataSet/SimCapture/
-DataSet/MyDataSet/trial_dataset_sim/
-DataSet/MyDataSet/DeviceBackup/
 
 # 后端运行时文件（本机令牌 runtime/local_token.txt）与日志（logs/backend.log）
 CoreCode/backend/runtime/
@@ -49,7 +29,32 @@ CoreCode/backend/predict_checkpoints/
 CoreCode/backend/Model/
 CoreCode/backend/Eval/
 
-# Unity Android 构建中间产物
+# Unity 生成物（打开工程时自动重建）
+QuestProScene/**/Library/
+QuestProScene/**/Temp/
+QuestProScene/**/Logs/
+QuestProScene/**/UserSettings/
+QuestProScene/**/obj/
+QuestProScene/**/Build/
 QuestProScene/**/.utmp/
-# 路径 A 导出的 Capture 格式（含受试者数据；export_affect_timeline.py 默认输出，2026-11-26）
+QuestProScene/**/*.csproj
+QuestProScene/**/*.sln
+# quest.ps1 产出：APK（Builds/）与日志 / prox 状态（QuestProScene/Logs/，由上面的 **/Logs/ 覆盖）
+QuestProScene/Builds/
+
+# 数据集：只提交脚本与说明，数据本体留在本地
+DataSet/PublicDataSet/*/
+DataSet/MyDataSet/Capture/
+DataSet/MyDataSet/AffectData/
+DataSet/MyDataSet/Stimulus/
+DataSet/MyDataSet/DeviceBackup/
+# 路径 A 导出的 Capture 格式（含受试者数据；export_affect_timeline.py 默认输出）
 DataSet/MyDataSet/AffectCapture/
+# 模拟数据（simulate_sessions.py：SimCapture/、SimCapture_demo2/ …）
+DataSet/MyDataSet/SimCapture*/
+# 切片 / 训练集产出（trial_dataset/、trial_dataset_sim*/、timeline_sliced/）
+DataSet/MyDataSet/trial_dataset*/
+DataSet/MyDataSet/timeline_sliced/
+
+# VOICEVOX 声线试听样本（tools/voicevox/gen_voice.py --audition）
+tools/voicevox/audition/

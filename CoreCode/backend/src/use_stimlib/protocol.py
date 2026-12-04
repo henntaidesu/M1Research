@@ -10,7 +10,7 @@
         受试者可以摘下头显，休息结束时再检查一次）；rest_after_break_s > 0 时休息后再做一段静息
         （phase=rest，事件 detail=after_break），重新戴上头显后面部追踪的基线会变，给数据脚本重新取基线
         一次暂停 ≥ rebaseline_after_pause_s 或暂停期间出现过 user_absent：继续后在下一个注视之前插一段静息
-        （detail=after_pause，时长 rest_after_break_s，为 0 时 30 s）
+        （detail=after_pause，时长 rest_after_break_s，为 0 时 10 s）
     结束静息 rest_end_s（phase=rest，事件 detail=end；给数据脚本估计基线漂移）
     表演校准 posed_intro_s 说明卡 + posed_reps 轮 × 7 类（每段先 posed_ready posed_lead_s 显示提示词，
         再 hold posed_hold_s、放松 posed_relax_s）；posed_position=start 时放在练习之前（旧流程的位置）
@@ -52,6 +52,10 @@ extra_ids：catalog 里的刺激 id（事件场景、模仿片段、带常模视
 templates：按 trial_class 覆盖试次模板的时长（见 trialtypes.py）。
 headset_lang：头显（受试者）界面语言 ja / zh / en，缺省 ja（本研究在日本做）。与操作员网页的界面语言无关；
     playback.state() 的 lang 在空闲 / 手动时取当前流程的值，实验运行中取开始时锁定的值，并记入 meta.json 的 lang。
+headset_voice：头显语音提示（2026-12-03，缺省开）：头显把指导语 / 阶段提示念出来（VOICEVOX 离线合成、打进 APK，
+    见 voice.py 与 tools/voicevox/）。只有 headset_lang = ja 有音频。与 lang 一样开始时锁定（state().voice），
+    记入 meta.json 的 voice。开启时 posed_intro_s / posed_lead_s 实际取 max(设定值, 语音时长 + 0.3 s)（voice.effective_posed），
+    保证「次は X の表情です。準備してください」念完才进 hold；估时也按实际值算。
 practice_ids / closing_ids：catalog id（"<pair>:image" / "<pair>:video" / catalog 条目 id），视频线门槛同场景刺激；
     与正式刺激重复 → problems（练习的曝光会让正式试次的 attempt 变成 2，不可用）。
 stimulus_release：冻结的刺激集版本（Stimulus/releases/<id>/，由 DataSet/MyDataSet/freeze_stimuli.py 生成）；
@@ -67,7 +71,7 @@ import threading
 
 from .. import config
 from ..safe_path import is_safe_id
-from . import catalog, library, scenes, trialtypes
+from . import catalog, library, scenes, trialtypes, voice
 
 PROTOCOL_PATH = config.IMAGE_DIR / "protocol.json"
 _LOCK = threading.Lock()
@@ -95,13 +99,26 @@ DEFAULTS = {
     "break_s": 120.0,
     "rest_after_break_s": 0.0,  # 每次休息后再做一段静息基线（秒，0–600）；0 = 不做
     "require_label7": True,     # 自评面板 7 类情绪必选（不选则该试次没有 7 类标签）
-    "ask_intensity": True,      # 追问所选情绪的强度 1–5
+    "ask_intensity": True,      # 追问所选情绪的强度（档数见 intensity_points）
+    # 自评档数（2026-12-03 用户要求：愉快度 / 激动程度 5 档、强度 3 档，每个按钮写明含义）。
+    # 头显按这里显示；selfreport.csv 的 valence / arousal / intensity 仍记 1–9 / 1–5 的等价值
+    # （5 档 → 1,3,5,7,9；3 档 → 1,3,5），原始选择与档数另记在 *_raw / *_points 列。
+    "va_points": 5,             # 愉快度 / 激动程度：5 或 9
+    "intensity_points": 3,      # 强度：3 或 5
+    # ── 2026-12-04 用户要求（缺省值保持旧行为，新值写在 protocol.json）──
+    "ask_arousal": True,        # 问激动程度（唤醒度）；关掉时评分面板只有不快－快 / 情绪 / 强度，selfreport 的 arousal 为空
+    "allow_neutral": True,      # 情绪一行给「特になし」（label7 = neutral）；关掉时只有 6 种情绪可选，后端拒收 neutral
+    "rating_after_s": 0.0,      # > 0：刺激呈现这么多秒后，评分面板叠在仍在播放的画面上；评完即结束刺激段（最长 stimulus_s，
+                                #       到时还没评就进评分阶段，画面不撤）。0 = 看完再评（旧流程）
+    "sample_per_condition": 0,  # > 0：每场从 scene_ids 里每个条件随机抽这么多个场景（同一受试者优先没看过的）；0 = 全部
+    "max_session_s": 0.0,       # > 0：从开始算（含指导语、暂停）到这么多秒立即结束，按正常结束（events 的 time_limit）
     "min_fea_coverage": 0.8,
     "requeue_bad": True,
     "max_attempts": 2,
     "extra_ids": [],            # catalog 刺激 id，追加在场景刺激之后
     "templates": {},            # {trial_class: {fixation_s, stimulus_s, rating_timeout_s, recovery_s}}
     "headset_lang": "ja",       # 头显（受试者）界面语言 ja / zh / en
+    "headset_voice": True,      # 头显语音提示（VOICEVOX，只有 ja）；开始时锁定，记入 meta.json 的 voice
     # ── v3（2026-11-25）──
     "instructions": True,       # 静息前先显示头显内指导语卡片（阶段 instructions）
     "practice_ids": [],         # 练习试次（catalog id），trial_class 强制为 practice，不进训练
@@ -128,9 +145,13 @@ _NUM_KEYS = ("rest_s", "fixation_s", "stimulus_s", "rating_timeout_s", "recovery
              "posed_hold_s", "posed_relax_s", "recovery_long_s", "break_s")
 # v3 新增的数值项：(下限, 上限)，越界夹到范围内（与 _NUM_KEYS 相同的处理）
 _RANGE_KEYS = {"posed_intro_s": (0.0, 60.0), "posed_lead_s": (0.0, 5.0), "rest_end_s": (0.0, 600.0),
-               "closing_s": (10.0, 300.0), "rebaseline_after_pause_s": (0.0, 600.0)}
-_INT_KEYS = {"posed_reps": (0, 5), "long_recovery_arousal": (0, 9), "break_every": (0, 100), "max_attempts": (1, 3)}
-_BOOL_KEYS = ("require_label7", "ask_intensity", "requeue_bad", "instructions")
+               "closing_s": (10.0, 300.0), "rebaseline_after_pause_s": (0.0, 600.0),
+               "rating_after_s": (0.0, 600.0), "max_session_s": (0.0, 7200.0)}
+_INT_KEYS = {"posed_reps": (0, 5), "long_recovery_arousal": (0, 9), "break_every": (0, 100), "max_attempts": (1, 3),
+             "sample_per_condition": (0, 20)}
+_BOOL_KEYS = ("require_label7", "ask_intensity", "requeue_bad", "instructions", "headset_voice", "ask_arousal",
+              "allow_neutral")
+SCALE_POINTS = {"va_points": (5, 9), "intensity_points": (3, 5)}   # 自评档数的可选值
 LUM_SPREAD_MAX = 0.15           # 各条件场景刺激平均亮度（features.<line>.luminance）的最大允许差
 BALANCE_TRIES = 2000            # balanced 块内打乱最多试几次
 CONDITION_ORDER = ("HVHA", "HVLA", "LVHA", "LVLA", "NEU")   # balanced 分块公式里的条件序号 ci（固定）
@@ -156,21 +177,32 @@ def norm_lang(v) -> str:
     return v if v in HEADSET_LANGS else DEFAULTS["headset_lang"]
 
 
-_lang_cache = {"key": None, "lang": DEFAULTS["headset_lang"]}
+_lang_cache = {"key": None, "lang": DEFAULTS["headset_lang"], "voice": DEFAULTS["headset_voice"]}
 
 
-def headset_lang() -> str:
-    """当前流程的头显语言（playback.state() 每 0.3 s 被轮询一次：按 protocol.json 的 mtime / size 缓存）。"""
+def _headset_cached() -> dict:
+    """当前流程的头显语言 / 语音开关（playback.state() 每 0.3 s 被轮询一次：按 protocol.json 的 mtime / size 缓存）。"""
     try:
         st = os.stat(PROTOCOL_PATH)
         key = (st.st_mtime_ns, st.st_size)
     except OSError:
         key = None
     if key is None:
-        return DEFAULTS["headset_lang"]
+        return {"lang": DEFAULTS["headset_lang"], "voice": DEFAULTS["headset_voice"]}
     if key != _lang_cache["key"]:
-        _lang_cache.update(key=key, lang=get()["headset_lang"])
-    return _lang_cache["lang"]
+        p = get()
+        _lang_cache.update(key=key, lang=p["headset_lang"], voice=bool(p.get("headset_voice", True)))
+    return _lang_cache
+
+
+def headset_lang() -> str:
+    """当前流程的头显语言。"""
+    return _headset_cached()["lang"]
+
+
+def headset_voice() -> bool:
+    """当前流程是否开启头显语音提示。"""
+    return bool(_headset_cached()["voice"])
 
 
 def _id_list(body: dict, key: str) -> list:
@@ -246,6 +278,15 @@ def save(body: dict) -> dict:
     for k in _BOOL_KEYS:
         if k in body:
             p[k] = bool(body[k])
+    for k, allowed in SCALE_POINTS.items():
+        if k in body:
+            try:
+                v = int(body[k])
+            except (TypeError, ValueError):
+                v = -1
+            if v not in allowed:
+                raise ValueError(f"{k} 只能是 {' / '.join(map(str, allowed))}")
+            p[k] = v
     if "min_fea_coverage" in body:
         p["min_fea_coverage"] = max(0.0, min(1.0, float(body["min_fea_coverage"])))
     if "rest_after_break_s" in body:
@@ -385,7 +426,13 @@ def resolve(p: dict | None = None, seed: int = 0) -> dict:
         warnings.append("选定的视频来自不同版本的视频流水线（" + "；".join(
             f"v{v}：{'、'.join(sc[:4])}{'…' if len(sc) > 4 else ''}" for v, sc in sorted(versions.items()))
             + "）：同一场实验建议全部用同一版本重新生成")
-    n_rated = n_rated_trials(items)
+    if p.get("headset_voice", True):
+        if p.get("headset_lang", "ja") != "ja":
+            warnings.append("头显语音提示只有日语音频：头显语言不是日本語时不会念（只显示文字）")
+        elif not voice.durations("ja"):
+            warnings.append("开启了头显语音提示，但还没生成语音（tools/voicevox/gen_voice.py），头显只会显示文字；"
+                            "生成后要重新打包安装 APK")
+    n_rated = n_rated_trials(sample_items(items, p))
     if items and n_rated < MIN_TRIALS:
         warnings.append(f"计划的需评分试次只有 {n_rated} 个，少于建议的 {MIN_TRIALS} 个（每名受试者可用试次会偏少）")
     est = estimate_range(p, items)
@@ -509,6 +556,32 @@ def pair_gate(pid: str, line: str, label: str, stim: dict | None, stimulus_s: fl
     return out
 
 
+def sample_items(items: list, p: dict, seed: int = 0, exposures=None) -> list:
+    """每场随机抽场景（2026-12-04 用户要求「每次启动或者换人都是随机的一组」）。
+
+    sample_per_condition = k > 0 时，正式场景刺激（role=main）每个条件只留 k 个：先按 seed 打乱，再按该受试者的
+    曝光次数（exposures {stimulus_id: 次数}）稳定排序，所以同一受试者优先抽没看过的、同样少的随机。
+    保持 items 原来的相对顺序（之后由 order_items 排序）；extra / 练习 / 结束刺激不动；某条件不足 k 个时全留。
+    幂等：对已抽过的列表（每条件 ≤ k）再抽结果不变——estimate_s / estimate_range 因此可以放心再抽一次。
+    k = 0 时原样返回（全部 scene_ids）。"""
+    k = int((p or {}).get("sample_per_condition") or 0)
+    if k <= 0:
+        return list(items)
+    rng = random.Random(f"{seed}:sample")
+    exp = exposures or {}
+    by = collections.defaultdict(list)
+    for i, s in enumerate(items):
+        if _role(s) == "main":
+            by[s.get("condition") or ""].append(i)
+    keep = set()
+    for cond in sorted(by):
+        idx = by[cond]
+        rng.shuffle(idx)
+        idx.sort(key=lambda i: exp.get(items[i]["id"], 0))
+        keep.update(idx[:k])
+    return [s for i, s in enumerate(items) if _role(s) != "main" or i in keep]
+
+
 def n_rated_trials(items: list) -> int:
     """需要自评的正式试次数（rating=none 的刺激、练习、结束刺激都不算）。"""
     return sum(1 for s in items if (s.get("rating") or "full") != "none" and is_main(s))
@@ -516,8 +589,9 @@ def n_rated_trials(items: list) -> int:
 
 def playlist(p: dict, seed: int, cb_index: int = 0) -> list:
     """按 order 生成本次会话的试次顺序：练习在最前、结束刺激在最后，中间是排好序的正式试次。
+    sample_per_condition > 0 时先按 seed 抽场景（sample_items；不看曝光，开始实验时 start_sequence 自己带曝光抽）。
     cb_index 只对 balanced 有用（跨受试者轮换各场景所在的块）。"""
-    return order_items(resolve(p, seed)["items"], p, seed, cb_index)
+    return order_items(sample_items(resolve(p, seed)["items"], p, seed), p, seed, cb_index)
 
 
 def order_items(items: list, p: dict, seed: int, cb_index: int = 0) -> list:
@@ -684,12 +758,14 @@ def _n_main(n: int, items: list | None) -> int:
 
 
 def _posed_s(p: dict) -> float:
-    """表演校准名义时长：说明卡 + 每段（准备 + hold + 放松）。posed_reps=0 时为 0。"""
+    """表演校准名义时长：说明卡 + 每段（准备 + hold + 放松）。posed_reps=0 时为 0。
+    说明卡 / 准备时间按实际值（开启语音时至少念得完，voice.effective_posed）。"""
     reps = int(p.get("posed_reps", 0) or 0)
     if reps <= 0:
         return 0.0
-    unit = float(p.get("posed_hold_s", 0) or 0) + float(p.get("posed_relax_s", 0) or 0) + float(p.get("posed_lead_s", 0) or 0)
-    return float(p.get("posed_intro_s", 0) or 0) + reps * 7 * unit
+    intro, lead = voice.effective_posed(p)
+    unit = float(p.get("posed_hold_s", 0) or 0) + float(p.get("posed_relax_s", 0) or 0) + lead
+    return intro + reps * 7 * unit
 
 
 def estimate_s(p: dict, n: int, items: list | None = None) -> float:
@@ -697,13 +773,17 @@ def estimate_s(p: dict, n: int, items: list | None = None) -> float:
     含指导语（开放时长按 INSTRUCTIONS_EST_S 估）、表演说明卡 / 准备时间、结束静息；练习 / 结束刺激按各自模板。
     不算重看、长恢复、加载等待；更现实的范围见 estimate_range。"""
     if items is not None:
+        items = sample_items(items, p)          # 每场抽场景时按抽到的个数估
+        n = len(items)
         trials = sum(trialtypes.estimate_s(s, p) for s in items)
     else:
         trials = n * (p["fixation_s"] + p["stimulus_s"] + 15 + p["recovery_s"])
     breaks = _n_breaks(_n_main(n, items), p.get("break_every")) * (float(p.get("break_s") or 0)
                                                                    + float(p.get("rest_after_break_s") or 0))
     instr = INSTRUCTIONS_EST_S["nominal"] if p.get("instructions") else 0.0
-    return p["rest_s"] + instr + _posed_s(p) + trials + breaks + float(p.get("rest_end_s") or 0)
+    total = p["rest_s"] + instr + _posed_s(p) + trials + breaks + float(p.get("rest_end_s") or 0)
+    cap = float(p.get("max_session_s") or 0)
+    return min(total, cap) if cap > 0 else total
 
 
 # ── 时长范围（estimate_range）的经验参数 ──
@@ -735,6 +815,7 @@ def estimate_range(p: dict, items: list) -> dict:
     不含戴头显、预缓存、问卷等准备时间（约 15–20 分钟）。p 可以是流程（protocol.json）或本场 settings。
     """
     q = {**DEFAULTS, **(p or {})}
+    items = sample_items(items, q)              # 每场抽场景时按抽到的个数估（幂等）
     n = len(items)
     n_main = _n_main(n, items)
     plans = [trialtypes.estimate_plan(s, q) for s in items]
@@ -750,15 +831,17 @@ def estimate_range(p: dict, items: list) -> dict:
         for s, pl in zip(items, plans):
             r_nom, r_case = trialtypes.rating_s(pl), trialtypes.rating_s(pl, rtab)
             ld = LOAD_S.get(s.get("media") or "", LOAD_OTHER_S) * load_k
-            trials += pl["fixation_s"] + pl["stimulus_s"] + r_nom + pl["recovery_s"]
-            rating_extra += r_case - r_nom
+            core_nom = trialtypes.core_s(pl, r_nom, q)          # 注视 + 刺激 + 评分 + 恢复（边看边评时评分在刺激段里）
+            core_case = trialtypes.core_s(pl, r_case, q)
+            trials += core_nom
+            rating_extra += core_case - core_nom
             load += ld
             if not is_main(s):                  # 练习 / 结束刺激：不延长恢复、不重排
                 continue
             if thr and pl["rating"] != "none":
                 prob = LONG_P[case].get(s.get("condition") or "", LONG_P_OTHER[case])
                 long_rec += prob * max(0.0, rec_long - pl["recovery_s"])
-            unit_sum += pl["fixation_s"] + pl["stimulus_s"] + r_case + pl["recovery_s"] + ld
+            unit_sum += core_case + ld
         n_case = n_main + (int(round(n_main * REQUEUE_P[case])) if requeue else 0)
         nb = _n_breaks(n_case, q.get("break_every"))
         parts = {
@@ -775,6 +858,8 @@ def estimate_range(p: dict, items: list) -> dict:
             "rest_after_break_s": nb * float(q.get("rest_after_break_s") or 0),
             "rest_end_s": float(q.get("rest_end_s") or 0),
         }
-        out[f"{case}_s"] = round(sum(parts.values()), 1)
+        total = sum(parts.values())
+        cap = float(q.get("max_session_s") or 0)
+        out[f"{case}_s"] = round(min(total, cap) if cap > 0 else total, 1)   # 到时间就结束（max_session_s）
         out["parts" if case == "expected" else "parts_upper"] = {k: round(v, 1) for k, v in parts.items()}
     return out

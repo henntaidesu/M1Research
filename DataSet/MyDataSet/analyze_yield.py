@@ -63,7 +63,7 @@ FEA_DIM = 70
 # 头显诊断打点（不是刺激事件）：片段播完、视频卡顿、onset 兜底、视频循环回绕、视频解码错误；
 # v3 控制打点：指导语读完 instructions_done、受试者长按 B/Y 请求暂停 subject_pause；与 prepare_trial_dataset 同一集合
 NON_STIM_EVENTS = {"complete", "video_stall", "onset_fallback", "video_loop", "video_error",
-                   "instructions_done", "subject_pause", "phase_applied", "door_closed"}
+                   "instructions_done", "subject_pause", "subject_resume", "voice", "phase_applied", "door_closed"}
 # 与 prepare_timeline_dataset.py 的 OVR_FACE_EXPRESSIONS 同序（OVRPlugin.FaceExpression2；定义在 capture_io）
 OVR_FACE_EXPRESSIONS = cio.OVR_FACE_EXPRESSIONS
 assert len(OVR_FACE_EXPRESSIONS) == FEA_DIM

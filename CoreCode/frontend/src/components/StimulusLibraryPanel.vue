@@ -328,8 +328,11 @@
                 <option value="zh">中文</option>
                 <option value="en">English</option>
               </select></label>
+            <label v-if="protoRaw && 'headset_voice' in protoRaw" class="check" :title="T.headsetVoiceHint">
+              <input v-model="pf.headset_voice" type="checkbox" /> {{ T.headsetVoice }}</label>
           </div>
           <p v-if="pf.headset_lang !== 'ja'" class="warn small">⚠ {{ T.headsetLangNotJa }}</p>
+          <p v-if="pf.headset_voice && pf.headset_lang !== 'ja' && protoRaw && 'headset_voice' in protoRaw" class="hint small">{{ T.headsetVoiceNotJa }}</p>
           <div class="grid4">
             <label class="field"><span class="field-label">{{ T.rest }}</span>
               <input v-model.number="pf.rest_s" type="number" min="0" class="ctrl-num" /></label>
@@ -365,6 +368,26 @@
             <label><input v-model="pf.require_label7" type="checkbox" /> {{ T.requireLabel7 }}</label>
             <label><input v-model="pf.ask_intensity" type="checkbox" /> {{ T.askIntensity }}</label>
             <label><input v-model="pf.requeue_bad" type="checkbox" /> {{ T.requeueBad }}</label>
+          </div>
+          <!-- 自评档数（2026-12-03）：头显按钮 5 档 / 3 档时直接写含义；数据仍记 1–9 / 1–5 的等价值 -->
+          <div v-if="'va_points' in pf" class="row">
+            <label class="field"><span class="field-label" :title="T.scalePointsHint">{{ T.vaPoints }}</span>
+              <select v-model.number="pf.va_points" class="ctrl-select" :title="T.scalePointsHint">
+                <option :value="5">5</option><option :value="9">9</option></select></label>
+            <label class="field"><span class="field-label" :title="T.scalePointsHint">{{ T.intensityPoints }}</span>
+              <select v-model.number="pf.intensity_points" class="ctrl-select" :disabled="!pf.ask_intensity" :title="T.scalePointsHint">
+                <option :value="3">3</option><option :value="5">5</option></select></label>
+            <label v-if="'ask_arousal' in pf"><input v-model="pf.ask_arousal" type="checkbox" /> {{ T.askArousal }}</label>
+            <label v-if="'allow_neutral' in pf" :title="T.allowNeutralHint"><input v-model="pf.allow_neutral" type="checkbox" /> {{ T.allowNeutral }}</label>
+          </div>
+          <!-- 短流程（2026-12-04）：边看边评 / 每场随机抽场景 / 单场上限。旧后端没有这些键时不显示 -->
+          <div v-if="'rating_after_s' in pf" class="row">
+            <label class="field"><span class="field-label" :title="T.ratingAfterHint">{{ T.ratingAfter }}</span>
+              <input v-model.number="pf.rating_after_s" type="number" min="0" max="600" class="ctrl-num" :title="T.ratingAfterHint" /></label>
+            <label class="field"><span class="field-label" :title="T.samplePerCondHint">{{ T.samplePerCond }}</span>
+              <input v-model.number="pf.sample_per_condition" type="number" min="0" max="20" class="ctrl-num" :title="T.samplePerCondHint" /></label>
+            <label class="field"><span class="field-label" :title="T.maxSessionHint">{{ T.maxSession }}</span>
+              <input v-model.number="pf.max_session_s" type="number" min="0" max="7200" class="ctrl-num" :title="T.maxSessionHint" /></label>
           </div>
 
           <!-- 会话结构（规格 v3 A1）：指导语 / 练习 / 结束静息 / 表演校准位置 / 情绪恢复刺激 / 暂停后重取基线。旧后端没有这些字段时不显示 -->
@@ -625,6 +648,11 @@
             <span v-if="purposeEff === 'formal'" class="tag formal-badge">{{ T.formalBadge }}</span>
             <span class="muted small">{{ T.purposeHints[purposeEff] }}</span>
           </div>
+          <!-- 单人模式（2026-12-03）：没有实验员在场，戴头显的人自己开始 / 继续（约定 §2.16） -->
+          <div class="row purpose-row">
+            <label class="check" :title="T.soloHint"><input v-model="solo" type="checkbox" /> {{ T.solo }}</label>
+            <span class="muted small">{{ solo ? T.soloOnHint : T.soloHint }}</span>
+          </div>
 
           <details class="fold" open>
             <summary>{{ T.subjInfo }}</summary>
@@ -772,6 +800,7 @@
               {{ T.unmetTitle }}{{ formalUnmet.join('、') }}</span>
           </div>
           <p v-if="pb.mode === 'sequence' && pb.phase === 'stimulus' && !pb.paused" class="muted small">{{ T.pauseStimHint }}</p>
+          <p v-if="ratingDuringOpen" class="muted small">{{ T.ratingDuringOpen }}</p>
           <p v-if="pfErrors.length && !forceStart && pb.mode !== 'sequence'" class="bad small">
             {{ T.pfBlocked }}{{ pfErrors.map(pfLabel).join('、') }}</p>
           <p v-if="runErr" class="status-msg msg-error">{{ runErr }}</p>
@@ -799,6 +828,7 @@
             <span class="muted">{{ pb.run.subject_id }} · {{ T.trial }} {{ pb.run.index }}/{{ pb.run.total }}<template
               v-if="pb.run.n_main != null">（{{ T.runCounts.replace('{m}', pb.run.n_main).replace('{p}', pb.run.n_practice || 0).replace('{c}', pb.run.n_closing || 0) }}）</template></span>
             <span v-if="runPurpose" class="tag" :class="runPurpose === 'formal' ? 'formal-badge' : 'warn'">{{ T.purposeOpts[runPurpose] || runPurpose }}</span>
+            <span v-if="pb.solo && pb.mode === 'sequence'" class="tag warn" :title="T.soloOnHint">{{ T.soloTag }}</span>
             <span v-if="pb.paused" class="tag warn">{{ T.paused }}</span>
             <span v-if="pb.recording" class="tag rec">● REC</span>
           </div>
@@ -817,7 +847,9 @@
             <div class="progress-fill" :style="{ width: phasePct + '%' }"></div>
           </div>
           <p v-if="pb.waiting_headset" class="muted">{{ T.waitingHeadset }}</p>
-          <p v-if="pb.phase === 'instructions'" class="muted">{{ T.instructionsWait }}
+          <p v-if="pb.phase === 'instructions' && pb.solo_gate?.length" class="warn">{{ T.soloGateWait }}{{ pb.solo_gate.map((k) => T.pfKeys[k] || k).join('、') }}
+            <span class="muted small">{{ T.soloGateHint }}</span></p>
+          <p v-else-if="pb.phase === 'instructions'" class="muted">{{ pb.solo ? T.soloInstructionsWait : T.instructionsWait }}
             <span class="muted small">{{ T.ratingElapsed }} {{ fmtClock(pb.phase_elapsed_s) }}</span></p>
           <p v-if="pb.phase === 'rest' && pb.mode === 'sequence'" class="muted small">{{ T.restHint }}</p>
 
@@ -848,18 +880,18 @@
                 <label class="field"><span class="field-label">{{ T.valence }}</span>
                   <select v-model="opRate.valence" class="ctrl-select">
                     <option :value="null">–</option>
-                    <option v-for="n in 9" :key="n" :value="n">{{ n }}</option></select></label>
-                <label class="field"><span class="field-label">{{ T.arousal }}</span>
+                    <option v-for="n in opVaN" :key="n" :value="n">{{ scaleOpt('valence', n) }}</option></select></label>
+                <label v-if="opAskAr" class="field"><span class="field-label">{{ T.arousal }}</span>
                   <select v-model="opRate.arousal" class="ctrl-select">
                     <option :value="null">–</option>
-                    <option v-for="n in 9" :key="n" :value="n">{{ n }}</option></select></label>
+                    <option v-for="n in opVaN" :key="n" :value="n">{{ scaleOpt('arousal', n) }}</option></select></label>
                 <label class="field"><span class="field-label">{{ T.emotion }}</span>
                   <select v-model="opRate.label7" class="ctrl-select">
                     <option value="">–</option>
-                    <option v-for="k in EMO7" :key="k" :value="k">{{ T.emo7[k] }}</option></select></label>
+                    <option v-for="k in opEmo7" :key="k" :value="k">{{ T.emo7[k] }}</option></select></label>
                 <button class="btn-primary" :disabled="busy || !pb.stimulus || !opRateReady"
                         @click="submitOpRating">{{ T.opRateSubmit }}</button>
-                <span v-if="!opRateReady" class="muted small">{{ T.opRatePick }}</span>
+                <span v-if="!opRateReady" class="muted small">{{ opAskAr ? T.opRatePick : T.opRatePickV }}</span>
               </div>
               <p v-if="opRateMsg" :class="opRateMsg.ok ? 'good small' : 'bad small'">{{ opRateMsg.ok ? '✓' : '✗' }} {{ opRateMsg.text }}</p>
             </details>
@@ -876,8 +908,8 @@
                 <td>{{ it.trial }}</td><td>{{ it.scene_no ? `${T.scenePrefix}${it.scene_no} ` : '' }}{{ it.scene_name || it.stimulus_id }}
                   <span v-if="classTag(it)" class="tag warn">{{ classTag(it) }}</span></td>
                 <td>{{ it.condition }}</td><td>{{ T.itemStatus[it.status] || it.status }}</td>
-                <td>{{ it.rating?.valence ?? '' }}</td><td>{{ it.rating?.arousal ?? '' }}</td>
-                <td>{{ it.rating?.label7 ? (T.emo7[it.rating.label7] || it.rating.label7) : '' }}{{ it.rating?.intensity ? ` ·${it.rating.intensity}` : '' }}</td>
+                <td>{{ scaleVal(it.rating, 'valence') }}</td><td>{{ scaleVal(it.rating, 'arousal') }}</td>
+                <td>{{ it.rating?.label7 ? (T.emo7[it.rating.label7] || it.rating.label7) : '' }}{{ it.rating?.intensity ? ` ·${scaleVal(it.rating, 'intensity')}` : '' }}</td>
                 <td :class="qualityClass(it.quality)">{{ it.fea_cov != null ? Math.round(it.fea_cov * 100) + '%' : '' }}
                   {{ it.attempt > 1 ? T.retry : '' }}<template v-if="it.quality && it.quality !== 'ok'"> {{ T.quality[it.quality] || it.quality }}</template></td>
               </tr>
@@ -1018,7 +1050,7 @@
               <thead><tr><th>{{ T.trial }}</th><th>{{ T.scene }}</th><th>{{ T.valence }}</th><th>{{ T.arousal }}</th><th>{{ T.emotion }}</th><th>{{ T.ratingTime }}</th></tr></thead>
               <tbody>
                 <tr v-for="(r, i) in sessDetail.ratings" :key="i">
-                  <td>{{ r.trial }}</td><td>{{ sceneName(r.scene_id, r.image_id) }}</td><td>{{ r.valence }}</td><td>{{ r.arousal }}</td>
+                  <td>{{ r.trial }}</td><td>{{ sceneName(r.scene_id, r.image_id) }}</td><td>{{ scaleVal(r, 'valence') }}</td><td>{{ scaleVal(r, 'arousal') }}</td>
                   <td>{{ T.emo7[r.label7] || r.label7 }}</td><td>{{ r.rating_ms ? (r.rating_ms / 1000).toFixed(1) + 's' : '' }}</td>
                 </tr>
               </tbody>
@@ -1581,7 +1613,8 @@ async function genVideoSelected() {
 const pf = reactive({ scene_ids: [], order: 'balanced', line: 'image', rest_s: 60, fixation_s: 5, stimulus_s: 30,
   rating_timeout_s: 0, recovery_s: 10, posed_reps: 2, posed_hold_s: 4, posed_relax_s: 3, break_every: 0, break_s: 120,
   rest_after_break_s: 0, long_recovery_arousal: 7, recovery_long_s: 30, require_label7: true, ask_intensity: true, min_fea_coverage: 0.8,
-  requeue_bad: true, max_attempts: 2, extra_ids: [], templates: {}, headset_lang: 'ja',
+  va_points: 5, intensity_points: 3, ask_arousal: true, allow_neutral: true, rating_after_s: 0, sample_per_condition: 0, max_session_s: 0,
+  requeue_bad: true, max_attempts: 2, extra_ids: [], templates: {}, headset_lang: 'ja', headset_voice: true,
   // 规格 v3 A1（旧后端没有这些键：页面上不显示，PUT 时后端忽略）
   instructions: true, practice_ids: [], posed_position: 'end', posed_intro_s: 8, posed_lead_s: 1, rest_end_s: 60,
   closing_ids: [], closing_s: 60, rebaseline_after_pause_s: 60, stimulus_release: '',
@@ -1668,8 +1701,14 @@ const flowSteps = computed(() => {
   const posedTxt = `${v3 && Number(pf.posed_intro_s) ? P.posed_intro + ' + ' : ''}${P.posed} ${pf.posed_reps}×7`
   if (posedOn && (!v3 || pf.posed_position === 'start')) out.push({ text: posedTxt })
   if (v3 && pf.practice_ids.length) out.push({ text: `${t.practiceShort} ×${pf.practice_ids.length}` })
-  let loop = `[ ${P.fixation} ${pf.fixation_s}s → ${P.stimulus} ${pf.stimulus_s}s → ${P.rating} → ${P.recovery} ${pf.recovery_s}s ]`
-    + ` × ${pf.scene_ids.length + pf.extra_ids.length}`
+  const during = Number(pf.rating_after_s) || 0
+  const k = Number(pf.sample_per_condition) || 0
+  const stimTxt = during > 0
+    ? `${P.stimulus} ≤${pf.stimulus_s}s（${t.ratingDuringShort.replace('{n}', during)}）`
+    : `${P.stimulus} ${pf.stimulus_s}s → ${P.rating}`
+  const nTrials = k > 0 ? t.sampledShort.replace('{k}', k).replace('{n}', pf.scene_ids.length) : String(pf.scene_ids.length)
+  let loop = `[ ${P.fixation} ${pf.fixation_s}s → ${stimTxt}${Number(pf.recovery_s) ? ` → ${P.recovery} ${pf.recovery_s}s` : ''} ]`
+    + ` × ${nTrials}${pf.extra_ids.length ? ` + ${pf.extra_ids.length}` : ''}`
   if (Number(pf.break_every)) {
     loop += `（${t.breakEveryShort.replace('{n}', pf.break_every).replace('{s}', pf.break_s)}`
       + (Number(pf.rest_after_break_s) ? ` + ${P.rest} ${pf.rest_after_break_s}s` : '') + '）'
@@ -1679,6 +1718,7 @@ const flowSteps = computed(() => {
   if (posedOn && v3 && pf.posed_position !== 'start') out.push({ text: posedTxt })
   if (v3 && pf.closing_ids.length) out.push({ text: `${t.closingShort} ×${pf.closing_ids.length}（${pf.closing_s}s）` })
   out.push({ text: P.done })
+  if (Number(pf.max_session_s) > 0) out.push({ text: t.maxSessionShort.replace('{s}', pf.max_session_s) })
   return out
 })
 // 平衡顺序的分块（GET /protocol 的 balance / blocks；字段名规格未定，按几种可能的形状宽松解析）
@@ -1816,7 +1856,7 @@ async function saveProto() {
 // ── ⑤ 运行 ──
 const pb = reactive({ mode: 'idle', phase: 'idle', stimulus: null, paused: false, run: null,
   phase_duration_s: null, phase_elapsed_s: 0, waiting_headset: false, recording: false,
-  auto_pause_reason: '', write_warning: '' })
+  auto_pause_reason: '', write_warning: '', solo: false, solo_gate: [] })
 const hs = reactive({ presence: null, fea_hz: 0, clock_offset_ms: null, cached_count: 0, prefetch_count: 0, error: '', age_s: null })
 // 实验进行中不能生成：后端 POST /generate 在 sequence 期间返回 409（生成会替换刺激文件），页面上先禁用
 const genBlocked = computed(() => pb.mode === 'sequence')
@@ -1827,6 +1867,8 @@ const runSeed = ref(-1)
 const consentTier2 = ref(false)
 // 会话用途（规格 v3 E）：formal（正式）/ pilot（试运行）/ norming（常模评定）。start body 同时发 pilot = purpose != formal
 const purpose = ref('formal')
+// 单人模式（start body.solo）：佩戴相关的开始前检查推迟到头显里读完指导语后核对；暂停由受试者在头显里长按扳机继续
+const solo = ref(false)
 const cbIndexOverride = ref('')     // 留空 = 后端自动取（已有正式会话的其他受试者数）
 const forceStart = ref(false)
 const resumeTarget = ref(null)      // 续跑：⑥ 里点「续跑」的那一场 {subject_id, session_id, seed, purpose}
@@ -2093,7 +2135,7 @@ let pfPromise = null
 let pfLegacyAt = 0
 async function fetchPreflight() {
   try {
-    const r = await api.preflight(pfSubject.value, purposeEff.value, resumeTarget.value?.session_id || '')
+    const r = await api.preflight(pfSubject.value, purposeEff.value, resumeTarget.value?.session_id || '', solo.value)
     Object.assign(pre, { loaded: true, legacy: false, err: '', ok: r.ok ?? null, cb_index: numOrNull(r.cb_index),
       checks: Array.isArray(r.checks) ? r.checks : [], subject_sessions: r.subject_sessions || [],
       planned_trials: r.planned_trials ?? null, min_trials: r.min_trials ?? null, est_minutes: r.est_minutes ?? null,
@@ -2234,8 +2276,9 @@ const pfChecks = computed(() => {
   })
 })
 const pfErrors = computed(() => pfChecks.value.filter((c) => !c.ok && c.level === 'error' && !c.scoped))
-const pfClass = (c) => (c.ok ? 'good' : c.level === 'error' && !c.scoped ? 'bad' : 'warn')
-const pfMark = (c) => (c.ok ? '✓' : c.level === 'error' && !c.scoped ? '✗' : '⚠')
+const pfClass = (c) => (c.ok ? (c.deferred === 'headset' ? 'muted' : 'good') : c.level === 'error' && !c.scoped ? 'bad' : 'warn')
+// deferred = headset：单人模式推迟到读完指导语后在头显里核对（后端 _solo_defer）
+const pfMark = (c) => (c.ok ? (c.deferred === 'headset' ? '⏳' : '✓') : c.level === 'error' && !c.scoped ? '✗' : '⚠')
 const pfLabel = (c) => c.label || T.value.pfKeys[c.key] || c.key
 
 // 后端按实际播放列表检查后拒绝开始（400「开始前检查未通过：…」）：记下当时的开始条件，条件一变就作废。
@@ -2273,7 +2316,7 @@ const cbAuto = computed(() => {
   }
   return subs.size
 })
-watch(purposeEff, () => { if (tab.value === 'run' || tab.value === 'cmp') freshPreflight() })
+watch([purposeEff, solo], () => { if (tab.value === 'run' || tab.value === 'cmp') freshPreflight() })
 
 /** 开始前按最新检查结果确认：error 未过 → 需勾选强制并二次确认；后端上次按实际列表拒绝过且勾了强制 → 二次确认；
  *  受试者 ID 已有会话 → 确认。返回 {force, forceKeys} 或 null（取消）。
@@ -2406,13 +2449,15 @@ async function startRun() {
         .replace('{order}', orderLabel(protoRaw.value?.order)).replace('{est}', preEstText.value || '–')
         .replace('{lang}', HEADSET_LANG_LABEL[protoRaw.value?.headset_lang] || HEADSET_LANG_LABEL.ja)
       if (protoUnsaved.value) msg += '\n\n' + t.protoUnsavedConfirm
+      if (solo.value) msg += '\n\n' + t.soloConfirm
       if (!window.confirm(msg)) return
-    }
+    } else if (solo.value && !window.confirm(t.soloConfirm)) return
     const seed = rt ? (rt.seed ?? -1) : (numOrNull(runSeed.value) ?? -1)
     const body = { kind: 'protocol', subject_id: sid, seed, consent_tier2: consentTier2.value,
       force: ok.force, force_keys: ok.forceKeys, purpose: pur, pilot: pur !== 'formal', subject_info: subjectInfoBody() }
     if (rt) body.resume_session = rt.session_id
     if (rt?.override_reason) body.resume_override_reason = rt.override_reason
+    if (solo.value) body.solo = true
     const cb = numOrNull(cbIndexOverride.value)
     if (!rt && cb != null && cb >= 0) body.cb_index = Math.floor(cb)      // 留空 = 后端自动取；续跑沿用原会话的
     const s = await api.seqStart(body)
@@ -2518,24 +2563,52 @@ const opRateMsg = ref(null)         // {ok, text}
 // 多源 watch（逐项比较）：getter 返回新数组时每次轮询（1 s）都会触发，代评表单每秒被清空（审查 2026-11-26 复审）
 watch([() => pb.stimulus?.id, () => pb.run?.index], () => Object.assign(opRate, blankOpRate()))
 watch([() => pb.run?.session_id, () => pb.run?.index], () => { opRateMsg.value = null })     // 结果留到下一个试次
-const opRateReady = computed(() => opRate.valence != null && opRate.arousal != null
+// 本场不问唤醒度（rating_opts.ask_arousal = false，2026-12-04）：代评也不问，提交 arousal 0 → 记空
+const opAskAr = computed(() => pb.rating_opts?.ask_arousal !== false)
+// 本场不给「特になし」（rating_opts.allow_neutral = false，2026-12-04）：代评的情绪选项也去掉 neutral（后端会拒收）
+const opEmo7 = computed(() => (pb.rating_opts?.allow_neutral === false ? EMO7.filter((k) => k !== 'neutral') : EMO7))
+const opRateReady = computed(() => opRate.valence != null && (!opAskAr.value || opRate.arousal != null)
   && !(pb.rating_opts?.require_label7 && !opRate.label7))
+// 边看边评：刺激呈现 rating_after_s 秒后头显已叠出评分面板（操作员看到的提示）
+const ratingDuringOpen = computed(() => {
+  const d = Number(pb.rating_opts?.rating_after_s) || 0
+  return pb.mode === 'sequence' && pb.phase === 'stimulus' && d > 0 && !pb.waiting_headset
+    && (Number(pb.phase_elapsed_s) || 0) >= d
+})
+// 代评按本场头显的档数（rating_opts.va_points；旧后端没有 = 9 档）
+const opVaN = computed(() => (Number(pb.rating_opts?.va_points) === 5 ? 5 : 9))
+watch(opVaN, () => Object.assign(opRate, blankOpRate()))
+// 5 档选项带上头显按钮上的含义（语言包 scaleWords）
+function scaleOpt(kind, n) {
+  const w = opVaN.value === 5 ? T.value.scaleWords?.[kind]?.[n - 1] : ''
+  return w ? `${n} ${w}` : String(n)
+}
+// 单条评分的显示：有原始档（2026-12-03 之后）且不是 9 / 5 档时显示「第几档/档数」，否则显示记盘值（1–9 / 1–5）
+function scaleVal(r, k) {
+  if (!r) return ''
+  const pk = k === 'intensity' ? 'intensity_points' : 'va_points'
+  const pts = Number(r[pk])
+  const raw = r[`${k}_raw`]
+  if (pts && pts !== (k === 'intensity' ? 5 : 9) && raw !== undefined && raw !== null && raw !== '') return `${raw}/${pts}`
+  return r[k] ?? ''
+}
 async function submitOpRating() {
   const stim = pb.stimulus
   if (!stim?.id || !opRateReady.value || busy.value) return
   const t = T.value
   const trial = pb.run?.index ?? null
   const v = opRate.valence
-  const a = opRate.arousal
+  const a = opAskAr.value ? opRate.arousal : 0
   const lab7 = opRate.label7
   const lab = lab7 ? (t.emo7[lab7] || lab7) : '–'
-  if (!window.confirm(t.opRateConfirm.replace('{v}', v).replace('{a}', a).replace('{e}', lab)
+  if (!window.confirm(t.opRateConfirm.replace('{v}', v).replace('{a}', a || '–').replace('{e}', lab)
     + (trial != null ? `\n${t.trial} ${trial}` : ''))) return
   busy.value = true
   opRateMsg.value = null
   try {
     await api.submitRating({ stimulus_id: stim.id, valence: v, arousal: a, label7: lab7, mode: 'full', src: 'operator',
-      trial, rating_ms: Math.round((Number(pb.phase_elapsed_s) || 0) * 1000) })
+      trial, rating_ms: Math.round((Number(pb.phase_elapsed_s) || 0) * 1000),
+      va_points: opVaN.value, intensity_points: Number(pb.rating_opts?.intensity_points) === 3 ? 3 : 5 })
     opRateMsg.value = { ok: true, text: t.opRateDone.replace('{trial}', trial ?? '–') }
   } catch (e) {
     opRateMsg.value = { ok: false, text: e.message || String(e) }
@@ -2853,7 +2926,7 @@ function ratingText(r) {
   if (!r) return ''
   const lab = r.label7 ? ` ${T.value.emo7[r.label7] || r.label7}` : ''
   const op = r.rating_src === 'operator' ? ` (${T.value.byOperator})` : ''
-  return `V${r.valence} A${r.arousal}${lab}${op}`
+  return `V${scaleVal(r, 'valence')} A${scaleVal(r, 'arousal')}${lab}${op}`
 }
 function trialName(it) {
   const sc = it.scene_id ? scenes.value.find((x) => x.id === it.scene_id) : null

@@ -905,8 +905,28 @@ def excluded_intervals(events):
 
 def baseline_excluded_intervals(events):
     """不能当基线（静息 / 注视）的时间段：excluded_intervals ∪ 操作员标注的说话 / 咳嗽 / 调整头显 / 噪声前后
-    （note_intervals，2026-11-26 加）。"""
-    return sorted(excluded_intervals(events) + note_intervals(events))
+    （note_intervals，2026-11-26 加）∪ 头显语音提示播放中（voice_intervals，2026-12-03 加）。"""
+    return sorted(excluded_intervals(events) + note_intervals(events) + voice_intervals(events))
+
+
+VOICE_POST_MS = 1500     # 语音念完后再留 1.5 s（受试者还在理解 / 回应提示，表情未回到静息）
+
+
+def voice_intervals(events):
+    """头显语音提示（evt:voice，detail "key=a+b dur_ms=N phase=P"）→ 播放区间 [(ts, ts + N + VOICE_POST_MS)]。
+    语音只在指导语 / 静息开头 / 表演校准 / 休息 / 暂停 / 练习与结束刺激的注视 / 第一次自评 / 结束时念，正式试次的
+    注视与刺激阶段不念；静息开头那一句（约 3 s）因此不进基线。读不出 dur_ms 时按 5 s 算。被下一句打断的按全长算（偏保守）。"""
+    out = []
+    for e in events:
+        if (e.get("event") or "") != "evt:voice":
+            continue
+        t = to_int(e.get("ts_ms"))
+        if t is None:
+            continue
+        m = re.search(r"dur_ms=(\d+)", e.get("detail") or "")
+        dur = int(m.group(1)) if m else 5000
+        out.append((t, t + dur + VOICE_POST_MS))
+    return sorted(out)
 
 
 def clean_spans(spans, excluded, min_ms=0):
@@ -1279,6 +1299,19 @@ def note_events(events, kinds=NOTE_ARTIFACT_KINDS):
 def note_intervals(events, kinds=NOTE_ARTIFACT_KINDS):
     """op_note（kind ∈ kinds）→ 受影响区间 [(t − NOTE_PRE_MS, t + NOTE_POST_MS)]。"""
     return [(t - NOTE_PRE_MS, t + NOTE_POST_MS) for t, _k in note_events(events, kinds)]
+
+
+def rating_open_by_trial(events):
+    """{trial: ts_ms}：边看边评（协议 rating_after_s > 0，2026-12-04）时评分面板叠到画面上的时刻
+    （events.csv 的服务器事件 rating_open，每个试次取第一条）。之前的会话 / 看完再评的试次没有。"""
+    out = {}
+    for e in events:
+        if (e.get("event") or "") != "rating_open":
+            continue
+        tr, t = str(e.get("trial") or ""), to_int(e.get("ts_ms"))
+        if tr and t is not None and (tr not in out or t < out[tr]):
+            out[tr] = t
+    return out
 
 
 def trial_flags(events):

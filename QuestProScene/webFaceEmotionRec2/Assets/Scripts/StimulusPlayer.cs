@@ -48,6 +48,20 @@
 //   state.paused && auto_pause_reason == subject_request 显示同一句，操作员继续后收起（后端 10 秒内一直没暂停也收起）。
 //   已暂停（其它原因）时长按照样打点：后端把原因升级为 subject_request（规格 A6）。
 // 受试者看到的文字默认日语（研究在日本做）；后端 playback 状态的 lang = zh / en 时切换。
+// 语音提示（2026-12-03，VoiceGuide；后端 state.voice = protocol.headset_voice，只在 sequence 模式）：把上面的指导语 /
+//   阶段提示念出来（VOICEVOX 离线合成的 Resources/Voice/ja/*.wav；zh / en 没有音频，不念）。念什么、什么时候念见
+//   VoiceFor：指导语每翻到一页念该页（缺手柄时先念「コントローラーを手に取り…」）；posed_intro / posed_ready（「次は X の
+//   表情です。準備してください」）/ posed（只念开始信号「どうぞ」，不占 hold）/ posed_relax；静息、休息开始 / 最后 10 秒 /
+//   延长；练习 / 结束刺激的注视说明；本场第一次自评与练习自评的标题；暂停提示条每次出现念一次；结束语。
+//   刺激 / 恢复阶段不念，进入它们时停掉正在念的。每段语音打点 voice（detail key=a+b dur_ms=N phase=P），数据脚本
+//   把语音播放区间从静息 / 注视基线里去掉（capture_io.voice_intervals）。头显没戴着（UserPresent = false）时先不念，
+//   戴上时那个场合还在就念。
+// 单人模式（2026-12-03，state.solo；没有实验员在场，约定 §2.16）：
+//   - 指导语第 4 页、暂停提示、休息延长、结束语换成「自己继续 / 自己摘下头显」的说法（文字与语音 *_solo）；
+//   - 暂停中长按扳机或 A ≥ 1.5 秒（只认暂停之后按下的）→ 打点 subject_resume，本地显示「再開します…」；
+//     后端按「继续」守卫继续（仍报没戴 / 失焦时拒绝，5 秒后可以再按）。暂停中评分面板不接受点击（RatingPanel.InputBlocked）；
+//   - 读完指导语后后端核对佩戴（state.solo_gate = 没通过的项）：指导语卡片换成「開始前の確認」，按 SoloGateKey 告诉
+//     受试者该做什么（戴好 / 调整位置 / 打开面部追踪 / 拿起手柄），并念 solo_gate_fit / ctrl_pickup / solo_gate_wait。
 // 连接设置（规格 v3 §P2；2026-11-26 起只用 USB）：空闲卡片上的「接続設定」按钮打开 ConnectionPanel（只有「USB（PC 経由）」，
 //   测 /health 与 /m1web.json 通了才切换 BackendConfig）；只在空闲时可用，实验一开始（Takeover）就关掉。
 //   状态回报 transport / conn_mode 真机上恒为 usb（Wi-Fi 的 server / lan 方式与 UDP 9599 信标已去掉）。
@@ -125,6 +139,8 @@ public class StimulusPlayer : MonoBehaviour
     public float grayLevel = 0.5f;
     [Tooltip("视频是否一律输出声音（否则只在 stimulus.audio = true 时出声）")]
     public bool videoAudio = false;
+    [Tooltip("语音提示的音量（0–1，再乘头显系统音量）")]
+    public float voiceVolume = 1.0f;
     public float panelDistance = 2.0f;
     public float panelWidth = 2.2f;
 
@@ -134,7 +150,7 @@ public class StimulusPlayer : MonoBehaviour
     // ── 后端状态（JsonUtility：null 的嵌套对象会变成字段全空的实例，用 id 判空）──
     [System.Serializable] private class SeekInfo { public float pos_s; public int ver; }
     // run.settings 是开始时的 protocol 快照；这里只取指导语要用的几个（旧后端没有的字段保持缺省）
-    [System.Serializable] private class RunSettings { public int break_every; public int posed_reps; public string[] practice_ids; }
+    [System.Serializable] private class RunSettings { public int break_every; public int posed_reps; public string[] practice_ids; public float stimulus_s; }
     [System.Serializable]
     private class RunInfo
     {
@@ -143,10 +159,19 @@ public class StimulusPlayer : MonoBehaviour
         public int n_practice;            // 规格 A2：练习试次数（没有该字段 = 0：指导语不提练习）
         public int n_closing;             // 规格 A2：结束（情绪恢复）刺激数（没有该字段 = 0：不显示「最後に、リラックスできる映像…」）
         public string purpose;            // formal / pilot / norming（有就用：norming 不做表演校准）
+        public long ended_ms;             // 结束的服务器时刻（0 = 还没结束 / 旧后端）：单人模式结束画面何时回到空闲卡片
         public RunSettings settings;
     }
     [System.Serializable] private class Cue { public string emotion; public int rep; public int i; public int n; }
-    [System.Serializable] private class RatingOpts { public bool require_label7; public bool ask_intensity; }
+    // va_points / intensity_points：自评档数（2026-12-03 起默认 5 / 3）；旧后端没有这两个字段 → 0 → 面板按 9 / 5
+    // ask_arousal / rating_after_s（2026-12-04）：不问唤醒度时面板只有不快－快 / 情绪 / 强度；rating_after_s > 0 = 边看边评：
+    // 刺激呈现这么多秒后评分面板叠在仍在播放的画面上，评分阶段也不撤画面。旧后端没有这两个字段 → 问唤醒度、看完再评
+    [System.Serializable] private class RatingOpts
+    {
+        public bool require_label7; public bool ask_intensity; public int va_points; public int intensity_points;
+        public bool ask_arousal = true; public float rating_after_s;
+        public bool allow_neutral = true;    // 情绪一行给不给「特になし」（2026-12-04；旧后端不发 = 给）
+    }
     [System.Serializable]
     private class PbState
     {
@@ -157,6 +182,11 @@ public class StimulusPlayer : MonoBehaviour
         public float phase_elapsed_s;     // 本阶段已进行（秒，不含暂停）
         public string auto_pause_reason;  // subject_request / user_absent / app_unfocused / …（规格 A6）
         public string end_status;         // done / stopped / error / ""（规格 A2：stopped / error 也进 done 阶段）
+        public string end_reason;         // stopped 时的停止原因；participant_request = 受试者自己退出（2026-12-04）
+        public bool voice;                // 语音提示开关（protocol.headset_voice，开始时锁定；旧后端没有该字段 = 不念）
+        public long phase_started_ms;     // 本阶段开始的服务器时刻：区分同名阶段的两次出现（语音每次出现念一次）
+        public bool solo;                 // 单人模式（没有实验员在场，2026-12-03）：换掉等实验员的说法，暂停中长按扳机 / A 继续
+        public string[] solo_gate;        // 单人模式读完指导语后的佩戴核对还没通过的项（空 / 没有 = 没在核对）
     }
 
     [System.Serializable] private class BuildInfo { public string git_rev; public bool dirty; public long built_ms; }
@@ -235,6 +265,10 @@ public class StimulusPlayer : MonoBehaviour
     private PbState _st;
     private string _lang = "ja";         // 研究在日本做：第一次连上后端之前（空闲卡）也用日语
     private string _curId = "";          // 正在呈现（或正在加载）的刺激
+    // 全景正中（+Z）在世界里的朝向（yaw，度）与它属于哪个刺激：FaceSubject 在开始呈现时按头部朝向定下。
+    // 这个试次的评分面板固定摆在这个方向（2026-12-04），收起媒体（灰屏评分）后也沿用
+    private float _frontYaw = float.NaN;
+    private string _frontFor = "";
     private string _curKind = "";
     private string _hsState = "";        // 回报给后端的状态
     private string _hsError = "";
@@ -283,13 +317,29 @@ public class StimulusPlayer : MonoBehaviour
     private bool _holdFired;                          // 本次按住已经触发过暂停（松开时不再算「短按返回」）
     private float _subjPauseAt = -1f;                 // 本地已发出 subject_pause 的时刻（-1 = 没有）
     private bool _subjPauseSeenPaused;                // 发出之后见过后端 paused = true
+    // 单人模式：暂停中长按扳机 / A ≥ 1.5 秒 → 打点 subject_resume（后端按「继续」守卫继续）
+    private const float ResumeLatchSec = 5f;          // 发出后 5 秒后端仍在暂停（守卫拒绝 / 打点丢了）：收起「再開します…」，可以再按
+    private bool _resumeHeld;                         // 扳机 / A 正按着
+    private float _holdResumeAt = -1f;                // 这次按下的时刻（只认暂停中按下的；-1 = 不计时）
+    private float _resumeReqAt = -1f;                 // 本地已发出 subject_resume 的时刻（-1 = 没有）
     private RatingPanel _rating;
+    private QuitPanel _quit;                          // 受试者中途退出的确认框 + 暂停提示条旁的「実験をやめる」（2026-12-04）
     private GameObject _idleRoot;
     private Text _idleTitle, _idleBody;
     private float _idleNextRefresh;
     private GameObject _pauseRoot;       // 正式实验被暂停时的小字提示
     private Text _pauseText;
+    private int _pauseNoteKind;          // 暂停提示条当前显示的是哪句：0 没显示 / 1「一時停止中」/ 2 受试者请求的暂停
+    private int _pauseEpisode;           // 暂停提示条第几次出现（语音每次出现念一次）
     private float _breakNextRefresh;
+
+    // ── 语音提示（VoiceGuide）──
+    private VoiceGuide _voice;
+    private string _voiceId = "";        // 最近一次决定的语音场合（VoiceFor 的返回值）；变了才念 / 停
+    private string _voiceRun = "";       // _voiceOnce / _voiceRatingRun 属于哪一场
+    private string _voiceRatingRun = ""; // 已念过「第一次自评」说明的那一场（run_id）
+    private readonly HashSet<string> _voiceOnce = new HashSet<string>();   // 休息的各段提示：每次休息每段只念一次
+    private readonly List<string> _voiceKeys = new List<string>(8);
 
     private void Awake()
     {
@@ -320,6 +370,7 @@ public class StimulusPlayer : MonoBehaviour
         _cache.OnError = (id, e) => { if (id == _curId) _hsError = e; };   // 注视阶段提前准备的失败不写进 status.error
         _cache.InUse = CacheFileInUse;
         _events = new EventReporter();
+        _voice = new VoiceGuide(gameObject, voiceVolume);
         _lastUserPresent = UserPresent;
         _gray = new Texture2D(4, 2, TextureFormat.RGB24, false);
         SetGrayLevel(grayLevel);
@@ -883,6 +934,24 @@ public class StimulusPlayer : MonoBehaviour
 
     private static bool Has(StimSpec s) => StimSpec.Has(s);
 
+    // 单人模式结束后（2026-12-03）：结束画面停 SoloDoneHoldSec 秒后回到空闲卡片，下一位能直接在头显里「実験を開始」。
+    // 后端结束后一直停在 mode=idle / phase=done（下一场开始才清），所以这里自己计时：优先用服务器时刻
+    // （server_ms − run.ended_ms，App 重启也不重算），旧后端没有 ended_ms 时用本机第一次看到这一场结束的时刻。
+    // 实验员模式不放：结束文字「実験者がまいります」一直留着，等实验员来。
+    private const float SoloDoneHoldSec = 60f;
+    private string _doneRun = "";
+    private float _doneSeenAt = -1f;
+
+    private bool SoloDoneExpired(PbState st)
+    {
+        if (st.phase != "done" || !st.solo) return false;
+        string rid = st.run != null ? st.run.run_id ?? "" : "";
+        if (rid != _doneRun || _doneSeenAt < 0f) { _doneRun = rid; _doneSeenAt = Time.realtimeSinceStartup; }
+        if (st.run != null && st.run.ended_ms > 0 && st.server_ms > 0)
+            return st.server_ms - st.run.ended_ms >= (long)(SoloDoneHoldSec * 1000f);
+        return Time.realtimeSinceStartup - _doneSeenAt >= SoloDoneHoldSec;
+    }
+
     private static string RatingKey(PbState st) =>
         (Has(st.stimulus) ? st.stimulus.id : "") + "#" + (st.run != null ? st.run.index : -1);
 
@@ -891,10 +960,16 @@ public class StimulusPlayer : MonoBehaviour
         _st = st;
         _stAt = Time.realtimeSinceStartup;
         if (!string.IsNullOrEmpty(st.lang)) _lang = st.lang;
-        if (st.phase != "rating") _ratedKey = "";        // 阶段变了：不再拦同一刺激的 rating
+        // 换了试次（刺激 / 序号变了）才清：边看边评时提交后刺激阶段还会再轮询到一两次，不能清掉又把面板弹出来
+        if (RatingKey(st) != _ratedKey) _ratedKey = "";
         UpdateSubjectLatch(st);
+        if (_resumeReqAt >= 0f && (!st.paused || st.mode != "sequence"
+                                   || Time.realtimeSinceStartup - _resumeReqAt > ResumeLatchSec))
+            _resumeReqAt = -1f;
+        // 单人模式暂停中：扳机 / A 是「继续」，评分面板不接受点击
+        if (_rating != null) _rating.InputBlocked = st.solo && st.paused && st.mode == "sequence";
 
-        if (st.mode == "idle" && (st.phase == "idle" || string.IsNullOrEmpty(st.phase)))
+        if (st.mode == "idle" && (st.phase == "idle" || string.IsNullOrEmpty(st.phase) || SoloDoneExpired(st)))
         {
             Release();
             MarkApplied(st);
@@ -942,7 +1017,8 @@ public class StimulusPlayer : MonoBehaviour
                 ShowFixation(true, PosedReadyText(st.cue), null, PosedFoot(st, false));
                 break;
             case "stimulus":
-                HideRating();                   // 注视点 / 「加载中」提示由 LoadAndShow 自己管
+                // 边看边评：面板由 UpdateEarlyRating 每帧按已呈现时长亮出，这里不撤（每次轮询都会走到这里）
+                if (!EarlyRating(st)) HideRating();   // 注视点 / 「加载中」提示由 LoadAndShow 自己管
                 if (Has(st.stimulus))
                 {
                     // 下载 / 准备失败的同一刺激，5 秒后重试（外网偶发断线不该卡死整个试次）
@@ -953,23 +1029,20 @@ public class StimulusPlayer : MonoBehaviour
                 }
                 break;
             case "rating":
-                StopMedia();
-                SetGrayLevel(_lastLuma >= 0 ? _lastLuma : grayLevel);
-                SetSky(_gray);
-                ShowFixation(false, "");
+            {
+                // 边看边评（2026-12-04）：画面不撤，评分面板留在仍在播放的刺激上（到 stimulus_s 还没评才会进这个阶段）
+                bool keep = EarlyRating(st) && st.stimulus.id == _curId && !_loading;
+                if (!keep)
                 {
-                    string key = RatingKey(st);
-                    if (key == _ratedKey) { HideRating(); break; }   // 刚提交成功，迟到的旧回包：不再弹面板（C5）
-                    if (Has(st.stimulus) && st.stimulus.RatingMode != "none" && _rating != null)
-                    {
-                        _ratingKey = key;
-                        _rating.Show(st.stimulus.id, st.stimulus.RatingMode,
-                                     st.rating_opts != null && st.rating_opts.require_label7,
-                                     st.rating_opts != null && st.rating_opts.ask_intensity,
-                                     st.stimulus.trial_class == "practice");   // 规格 v3 §K5：练习试次顶部一行提示
-                    }
+                    StopMedia();
+                    SetGrayLevel(_lastLuma >= 0 ? _lastLuma : grayLevel);
+                    SetSky(_gray);
                 }
+                ShowFixation(false, "");
+                if (RatingKey(st) == _ratedKey) { HideRating(); break; }   // 刚提交成功，迟到的旧回包：不再弹面板（C5）
+                ShowRatingPanel(st);
                 break;
+            }
             case "done":                        // 规格 v3 §K4：按 end_status 显示结束 / 中止
                 StopMedia();
                 DropPrepared();
@@ -1004,9 +1077,9 @@ public class StimulusPlayer : MonoBehaviour
                 SetGrayLevel(grayLevel);
                 SetSky(_gray);
                 HideRating();
-                // 「+」与试次注视点完全相同（同一位置、同一字号），说明文字单独放在它上方，B 长押提示在下方
-                ShowFixation(true, "+", L("请放松，注视正前方的「+」", "楽にして、正面の「＋」を見ていてください",
-                                          "Relax and keep looking at the \"+\""), UnwellText);
+                // 「+」与试次注视点完全相同（同一位置、同一字号），说明文字单独放在它上方，B 长押提示在下方；
+                // 说明写明要看多久并倒数（RestHint，Update 里每 0.2 秒刷新）
+                ShowFixation(true, "+", RestHint(), UnwellText);
                 break;
             default:   // fixation / recovery / rating_done
                 StopMedia();
@@ -1050,8 +1123,25 @@ public class StimulusPlayer : MonoBehaviour
                                    "If you feel unwell, press and hold the B button");
 
     // 结束语（规格 v3 §K4）：stopped / error = 中止；done / ""（旧后端）= 正常结束
+    private bool QuitEnded(string endStatus) => endStatus == "stopped" && _st != null && _st.end_reason == "participant_request";
+
     private string EndText(string endStatus)
     {
+        if (QuitEnded(endStatus))               // 受试者自己按了「実験をやめる」（2026-12-04）
+            return _st.solo
+                ? L("实验已结束。\n感谢您的配合。\n请摘下头显。", "実験を終了しました。\nご協力ありがとうございました。\nヘッドセットを外してください。",
+                    "The experiment has ended.\nThank you for taking part.\nPlease take off the headset.")
+                : L("实验已结束。\n感谢您的配合。\n请稍候，实验员马上过来。",
+                    "実験を終了しました。\nご協力ありがとうございました。\nそのままお待ちください。\n実験者がまいります。",
+                    "The experiment has ended.\nThank you for taking part.\nPlease wait; the experimenter is coming.");
+        if (_st != null && _st.solo)            // 单人模式：没有实验员会来，请他自己摘下头显
+        {
+            if (endStatus == "stopped" || endStatus == "error")
+                return L("实验已中止。\n请摘下头显。", "実験を中止しました。\nヘッドセットを外してください。",
+                         "The experiment has been stopped.\nPlease take off the headset.");
+            return L("实验已结束。\n辛苦了，请摘下头显。", "実験は終了しました。\nお疲れさまでした。\nヘッドセットを外してください。",
+                     "The experiment is over.\nThank you! Please take off the headset.");
+        }
         if (endStatus == "stopped" || endStatus == "error")
             return L("实验已中止。\n请稍候，实验员马上过来。",
                      "実験を中止しました。\nそのままお待ちください。\n実験者がまいります。",
@@ -1068,6 +1158,37 @@ public class StimulusPlayer : MonoBehaviour
         _versionSeen = st.version;
     }
 
+    /// <summary>本场是边看边评（rating_opts.rating_after_s > 0）且这个刺激要评分。</summary>
+    private static bool EarlyRating(PbState st) =>
+        st != null && st.mode == "sequence" && st.rating_opts != null && st.rating_opts.rating_after_s > 0f
+        && Has(st.stimulus) && st.stimulus.RatingMode != "none";
+
+    private void ShowRatingPanel(PbState st)
+    {
+        if (!Has(st.stimulus) || st.stimulus.RatingMode == "none" || _rating == null) return;
+        _ratingKey = RatingKey(st);
+        var o = st.rating_opts;
+        _rating.Show(st.stimulus.id, st.stimulus.RatingMode,
+                     o != null && o.require_label7, o != null && o.ask_intensity,
+                     st.stimulus.trial_class == "practice",    // 规格 v3 §K5：练习试次顶部一行提示
+                     o != null ? o.va_points : 0, o != null ? o.intensity_points : 0,
+                     o == null || o.ask_arousal, o == null || o.allow_neutral,
+                     _frontFor == st.stimulus.id ? _frontYaw : float.NaN);   // 固定在全景正前方；不知道时按头部朝向
+    }
+
+    // 边看边评：刺激阶段已呈现（不含暂停，轮询之间本地往下数）≥ rating_after_s 后，把评分面板叠在画面上。
+    // 只在头显确实在放这个刺激时亮（还在加载 / 等确认时不亮）；提交成功后同一试次不再亮（_ratedKey）
+    private void UpdateEarlyRating()
+    {
+        var st = _st;
+        if (st == null || _rating == null || st.phase != "stimulus" || !EarlyRating(st) || st.waiting_headset) return;
+        if (RatingKey(st) == _ratedKey) { if (_rating.Visible) HideRating(); return; }
+        if (_rating.Visible || st.stimulus.id != _curId || _loading) return;
+        float since = !st.paused && _stAt >= 0f ? Time.realtimeSinceStartup - _stAt : 0f;
+        if (st.phase_elapsed_s + since < st.rating_opts.rating_after_s) return;
+        ShowRatingPanel(st);
+    }
+
     private void OnRatingSubmitted(string stimId)
     {
         if (!string.IsNullOrEmpty(_ratingKey) && _ratingKey.StartsWith(stimId + "#")) _ratedKey = _ratingKey;
@@ -1077,6 +1198,7 @@ public class StimulusPlayer : MonoBehaviour
     private void Takeover()
     {
         _conn?.Close();                                  // 连接设置只在空闲时可用（规格 v3 §P2）
+        _start?.Close();                                 // 头显内开始同上（开始成功后就是从这里关掉的）
         if (_active) return;
         _active = true;
         ShowIdleCard(false);
@@ -1095,6 +1217,7 @@ public class StimulusPlayer : MonoBehaviour
         }
         if (_skyboxMat != null) RenderSettings.skybox = _skyboxMat;
         if (_eyeCamera != null) _eyeCamera.clearFlags = CameraClearFlags.Skybox;
+        _voice?.Preload(_lang);                          // 指导语第一页就要念：先把这一语言的语音全部载入
         Debug.Log("[StimPlayer] 接管天空盒");
     }
 
@@ -1110,6 +1233,8 @@ public class StimulusPlayer : MonoBehaviour
         _instrRun = "";
         _subjPauseAt = -1f;
         _subjPauseSeenPaused = false;
+        _voice?.Stop();
+        _voiceId = "";
         if (_origSkybox != null) RenderSettings.skybox = _origSkybox;
         _curId = "";
         _hsState = "idle";
@@ -1159,6 +1284,8 @@ public class StimulusPlayer : MonoBehaviour
         if (_skyboxMat == null || !_skyboxMat.HasProperty("_Rotation") || _rig == null) return;
         float yaw = _rig.centerEyeAnchor.eulerAngles.y;
         _skyboxMat.SetFloat("_Rotation", Mathf.Repeat(-yaw, 360f));
+        _frontYaw = yaw;
+        _frontFor = _curId;
     }
 
     private void SetSky(Texture tex)
@@ -1617,10 +1744,16 @@ public class StimulusPlayer : MonoBehaviour
 
         _rating = new RatingPanel(this, _rig, _eyeCamera, panelWidth, panelDistance, () => _lang, PlaceInFront);
         _rating.OnSubmitted = OnRatingSubmitted;
+        _rating.PlaceAtYawFn = PlaceAtYaw;
+        _quit = new QuitPanel(_rig, _eyeCamera, () => _lang, () => HasRig ? EyeAnchor : null);
+        _quit.OnConfirm = OnQuitConfirmed;
+        _rating.OnQuit = () => OpenQuit("rating");
 
         _card = new InfoCard(_eyeCamera);
         _conn = new ConnectionPanel(this, _rig, _eyeCamera, () => _lang, PlaceInFront, () => HasRig ? EyeAnchor : null,
                                     ConnStatusNow, CanOpenConn);
+        _start = new StartPanel(this, _rig, _eyeCamera, () => _lang, PlaceInFront, () => HasRig ? EyeAnchor : null,
+                                CanOpenConn);
         BuildIdleCard();
         BuildPauseNote();
     }
@@ -1637,6 +1770,13 @@ public class StimulusPlayer : MonoBehaviour
 
     // 只在空闲时：没接管天空盒，且最后一次收到的状态不是正式实验（App 在实验中途重启、还没连上时也允许——正好用来恢复连接）
     private bool CanOpenConn() => !_active && (_st == null || _st.mode != "sequence");
+
+    // ── 头显内开始（2026-12-03，约定 §2.17；StartPanel.cs）──
+    private StartPanel _start;
+
+    // 空闲卡片上的「実験を開始」：连着后端、后端空闲（不在运行 / 收尾中的实验）、且电脑推来了本机令牌（中继模式没有）
+    private bool CanShowStart() => CanOpenConn() && BackendConnected && _st != null && _st.mode == "idle"
+                                   && StartPanel.HasToken && !(_start != null && _start.IsOpen);
 
     // 暂停提示：与注视点 / 自评面板同在 2.0 m 处的一行字（0.8 m × 0.1 m ≈ 22.6° × 2.9°，字 52 号 ≈ 1.5°）。
     // 只有注视点 / 刺激时摆在正前方偏上 0.21 m（≈ +6°，「+」上沿约 +2.3°）；静息基线的说明（_fixHint，
@@ -1689,7 +1829,7 @@ public class StimulusPlayer : MonoBehaviour
         var panel = _pauseSpot == 2 ? _rating.VisibleRoot : null;
         if (panel != null && Mathf.Abs(_rating.Distance - PauseDist) < 0.01f)
         {
-            // 与面板同一朝向、正好在它上方（面板是在它出现那一刻按头部朝向摆的）
+            // 与面板同一朝向、正好在它上方（面板摆在本试次全景正前方；不知道正前方时按出现那一刻的头部朝向）
             _pauseRoot.transform.rotation = panel.transform.rotation;
             _pauseRoot.transform.position = panel.transform.position + Vector3.up * (y - RatingPanel.PanelYOffset);
         }
@@ -1707,6 +1847,19 @@ public class StimulusPlayer : MonoBehaviour
 
     private string SubjectPauseText => L("已暂停，实验员马上过来。", "一時停止しました。実験者がまいります。",
                                          "Paused. The experimenter is coming.");
+
+    // 单人模式（state.solo）的暂停提示：没有实验员，告诉受试者自己怎么继续（一行放得下：≤ 约 27 个全角字）
+    private bool Solo => _st != null && _st.solo;
+    private string PauseNoteText(bool subj)
+    {
+        if (Solo)
+        {
+            if (_resumeReqAt >= 0f) return L("正在继续…", "再開します…", "Resuming…");
+            return subj ? L("已暂停　长按扳机继续", "一時停止しました　トリガー長押しで再開", "Paused · hold the trigger to resume")
+                        : L("已暂停　长按扳机继续", "一時停止中　トリガー長押しで再開", "Paused · hold the trigger to resume");
+        }
+        return subj ? SubjectPauseText : L("已暂停，请稍候", "一時停止中　お待ちください", "Paused, please wait");
+    }
 
     // 暂停提示的文字：宽度跟着文字走（800–1500 单位 ≈ 22.6°–41°），受试者暂停的那句一行放得下
     private void SetPauseText(string text)
@@ -1730,11 +1883,14 @@ public class StimulusPlayer : MonoBehaviour
         if (!show)
         {
             if (_pauseRoot.activeSelf) _pauseRoot.SetActive(false);
+            _pauseNoteKind = 0;
             return;
         }
-        SetPauseText(subj ? SubjectPauseText : L("已暂停，请稍候", "一時停止中　お待ちください", "Paused, please wait"));
+        SetPauseText(PauseNoteText(subj));
+        _pauseNoteKind = subj ? 2 : 1;
         if (!_pauseRoot.activeSelf)
         {
+            _pauseEpisode++;
             PlacePauseNote();
             _pauseRoot.SetActive(true);
             return;
@@ -1757,6 +1913,10 @@ public class StimulusPlayer : MonoBehaviour
     {
         var st = _st;
         bool subj = SubjectPauseShown(st);       // 受试者自己请求的暂停：上方暂停提示说「実験者がまいります」，这里只请他休息
+        if (st != null && st.paused && !subj && st.solo)    // 单人模式：休息结束时的在线检查没过 → 自己长按扳机继续
+            return _resumeReqAt >= 0f ? L("正在继续…", "再開します…", "Resuming…")
+                 : L("休息延长中\n准备好后，长按扳机继续", "休憩を延長しています\n準備ができたら、\nトリガーを長押しして再開してください",
+                     "The break has been extended\nWhen you are ready,\npress and hold the trigger to resume");
         if (st != null && st.paused && !subj)
             return L("休息延长中\n请保持佩戴头显，等待实验员的指示", "休憩を延長しています\nヘッドセットを着けたまま、\n実験者の合図をお待ちください",
                      "The break has been extended\nPlease keep the headset on\nand wait for the experimenter");
@@ -1774,14 +1934,33 @@ public class StimulusPlayer : MonoBehaviour
                  $"Short break · {mmss} left\nYou can close your eyes");
     }
 
-    // 带倒计时的提示每 0.2 秒刷新：休息（主文字）、表演校准 hold（下方小字）
+    // 静息的说明（2026-12-03 用户要求写明要看多久）：「正面の「＋」を N 秒間見ていてください」+ 下一行剩余秒数。
+    // N = 本段时长 phase_duration_s（开头 / 结束静息、休息或暂停之后补的静息各不相同）；拿不到时不写秒数。
+    // 暂停中不倒数（继续后后端会重新开始一段静息）。剩余 = phase_duration_s − phase_elapsed_s，两次轮询之间按本机时间往下数
+    private string RestHint()
+    {
+        var st = _st;
+        float dur = st != null ? st.phase_duration_s : 0f;
+        if (dur <= 0f)
+            return L("请放松，注视正前方的「+」", "楽にして、正面の「＋」を見ていてください", "Relax and keep looking at the \"+\"");
+        int n = Mathf.RoundToInt(dur);
+        string head = L($"请放松，注视正前方的「+」{n} 秒", $"楽にして、正面の「＋」を{n}秒間見ていてください",
+                        $"Relax and look at the \"+\" for {n} seconds");
+        if (st.paused) return head;
+        float since = _stAt >= 0f ? Time.realtimeSinceStartup - _stAt : 0f;
+        int rem = Mathf.Clamp(Mathf.CeilToInt(dur - st.phase_elapsed_s - since), 0, n);
+        return head + "\n" + L($"剩余 {rem} 秒", $"あと {rem} 秒", $"{rem} s left");
+    }
+
+    // 带倒计时的提示每 0.2 秒刷新：休息（主文字）、静息（上方说明）、表演校准 hold（下方小字）
     private void UpdateBreakText()
     {
         if (!_active || _st == null || _fixRoot == null || !_fixRoot.activeSelf) return;
-        if (_st.phase != "break" && _st.phase != "posed") return;
+        if (_st.phase != "break" && _st.phase != "posed" && _st.phase != "rest") return;
         if (Time.realtimeSinceStartup < _breakNextRefresh) return;
         _breakNextRefresh = Time.realtimeSinceStartup + 0.2f;
         if (_st.phase == "break") ShowFixation(true, BreakText(), null, UnwellText);
+        else if (_st.phase == "rest") ShowFixation(true, "+", RestHint(), UnwellText);
         else ShowFixation(true, PosedText(_st.cue), null, PosedFoot(_st, true));
     }
 
@@ -1808,7 +1987,22 @@ public class StimulusPlayer : MonoBehaviour
             posed = set == null || (set.posed_reps > 0 && (run.purpose ?? "") != "norming"),
             practice = practice,
             askIntensity = st?.rating_opts == null || st.rating_opts.ask_intensity,
+            askArousal = st?.rating_opts == null || st.rating_opts.ask_arousal,
+            allowNeutral = st?.rating_opts == null || st.rating_opts.allow_neutral,
+            ratingAfter = st?.rating_opts != null ? Mathf.RoundToInt(st.rating_opts.rating_after_s) : 0,
+            stimMax = set != null ? Mathf.RoundToInt(set.stimulus_s) : 0,
+            solo = st != null && st.solo,
         };
+    }
+
+    // 单人模式读完指导语后的佩戴核对（state.solo_gate）：卡片上给受试者看的那一项（先处理能自己解决的）；null = 没在核对
+    private static readonly string[] GateOrder = { "user_present", "ft_src", "fea_hz", "controllers", "app_focus", "online", "clock" };
+    private static string SoloGateKey(PbState st)
+    {
+        if (st == null || !st.solo || st.solo_gate == null || st.solo_gate.Length == 0) return null;
+        foreach (var k in GateOrder)
+            if (System.Array.IndexOf(st.solo_gate, k) >= 0) return k;
+        return st.solo_gate[0];
     }
 
     // 按当前阶段刷新卡片内容（翻页、倒计时、手柄提示）；第一次显示时摆到正前方，转头超过 45° 重新摆
@@ -1818,7 +2012,16 @@ public class StimulusPlayer : MonoBehaviour
         if (_card == null || st == null || (st.phase != "instructions" && st.phase != "posed_intro")) { HideCard(); return; }
         string title, page = "", body, footL = "", footR;
         var style = InfoCard.FootStyle.Action;
-        if (st.phase == "instructions")
+        string gate = st.phase == "instructions" ? SoloGateKey(st) : null;
+        if (gate != null)
+        {
+            // 单人模式的佩戴核对：后端已收到「開始」，在等戴好 / 面部追踪正常；告诉受试者现在该做什么
+            title = StimInstructionText.GateTitle(_lang);
+            body = StimInstructionText.GateBody(_lang, gate);
+            footR = StimInstructionText.Checking(_lang);
+            style = InfoCard.FootStyle.Passive;
+        }
+        else if (st.phase == "instructions")
         {
             int n = StimInstructionText.Pages;
             _instrPage = Mathf.Clamp(_instrPage, 0, n - 1);
@@ -1876,6 +2079,185 @@ public class StimulusPlayer : MonoBehaviour
         RefreshCard();
     }
 
+    // ── 语音提示（VoiceGuide；台词清单 tools/voicevox/voice_lines.json）──────────
+    private static string RunId(PbState st) => st?.run != null ? st.run.run_id ?? "" : "";
+
+    // 指导语卡片底栏是否在提示「拿起手柄」（与 RefreshCard 的条件相同）
+    private static bool CtrlMissing => !Application.isEditor && !RatingPanel.ControllerConnected;
+
+    /// <summary>指导语第 page 页念哪几条（与 StimInstructionText.Body 的分支一一对应）。</summary>
+    private void InstrVoice(int page, List<string> keys)
+    {
+        var c = InstrCtx();
+        switch (page)
+        {
+            case 0:
+                keys.Add(VoiceKeys.InstrP0Intro);
+                if (c.minutes > 0) keys.Add(VoiceKeys.InstrMinPrefix + c.minutes.ToString(Inv));   // 超过 120 分钟没有音频：跳过
+                if (c.breaks) keys.Add(VoiceKeys.InstrBreaks);
+                keys.Add(VoiceKeys.InstrP0Next);
+                break;
+            case 1:
+                keys.Add(VoiceKeys.InstrP1Look);
+                keys.Add(c.posed ? VoiceKeys.InstrP1FacePosed : VoiceKeys.InstrP1Face);
+                keys.Add(VoiceKeys.InstrP1Talk);
+                break;
+            case 2:
+                // 边看边评的开场白 / 结尾（instr_p2_during / instr_p2_next）要重新生成语音（gen_voice.py）；没生成时跳过
+                keys.Add(c.ratingAfter > 0 ? VoiceKeys.InstrP2During : VoiceKeys.InstrP2Intro);
+                keys.Add(VoiceKeys.InstrP2Valence);
+                if (c.askArousal) keys.Add(VoiceKeys.InstrP2Arousal);
+                keys.Add(c.allowNeutral ? VoiceKeys.InstrP2Label : VoiceKeys.InstrP2LabelPick);
+                if (c.askIntensity) keys.Add(VoiceKeys.InstrP2Intensity);
+                if (c.ratingAfter > 0) keys.Add(VoiceKeys.InstrP2Next);
+                break;
+            case 3:
+                keys.Add(c.solo ? VoiceKeys.InstrP3Solo : VoiceKeys.InstrP3);
+                break;
+            default:
+                keys.Add(VoiceKeys.InstrP4Start);
+                if (c.practice > 0) keys.Add(VoiceKeys.InstrPracticePrefix + c.practice.ToString(Inv));   // 6 次以上没有音频：跳过
+                break;
+        }
+    }
+
+    /// <summary>
+    /// 现在这个场合该念什么：返回场合 id（阶段 + 本阶段开始时刻 + 子状态），keys 填要念的条目（空 = 不念，并停掉正在念的）。
+    /// id 变了 UpdateVoice 才动作，所以每个场合只念一次；暂停后回到同一场合会再念一次（例如静息被暂停后重新开始，
+    /// 再提醒一次「楽にして…」），休息的各段除外（_voiceOnce）。
+    /// </summary>
+    private string VoiceFor(PbState st, List<string> keys)
+    {
+        keys.Clear();
+        string ph = st.phase ?? "";
+        string at = ph + "#" + st.phase_started_ms.ToString(Inv);
+        // 暂停提示条（UpdatePauseNote 摆出来的）优先：每次出现念一次；从「一時停止中」变成受试者请求的暂停再念一次
+        if (_pauseNoteKind != 0)
+        {
+            if (st.solo) keys.Add(_pauseNoteKind == 2 ? VoiceKeys.PauseSubjectSolo : VoiceKeys.PauseWaitSolo);
+            else keys.Add(_pauseNoteKind == 2 ? VoiceKeys.PauseSubject : VoiceKeys.PauseWait);
+            return "pause#" + _pauseEpisode.ToString(Inv) + "#" + _pauseNoteKind.ToString(Inv);
+        }
+        switch (ph)
+        {
+            case "instructions":
+            {
+                string run = "instr#" + RunId(st);
+                string gate = SoloGateKey(st);  // 单人模式的佩戴核对：每换一项念一次
+                if (gate != null)
+                {
+                    if (gate == "user_present" || gate == "ft_src" || gate == "fea_hz") keys.Add(VoiceKeys.SoloGateFit);
+                    else if (gate == "controllers") keys.Add(VoiceKeys.CtrlPickup);
+                    else keys.Add(VoiceKeys.SoloGateWait);
+                    return run + "#gate#" + gate;
+                }
+                if (_instrSentAt >= 0f) return run + "#sent";                 // 已按「开始」：停掉正在念的
+                if (CtrlMissing) { keys.Add(VoiceKeys.CtrlPickup); return run + "#ctrl"; }
+                InstrVoice(Mathf.Clamp(_instrPage, 0, StimInstructionText.Pages - 1), keys);
+                return run + "#p" + _instrPage.ToString(Inv) + "#" + _instrPageAt.ToString("0.###", Inv);   // 每翻到一页念一次（翻回来也念）
+            }
+            case "posed_intro":
+                keys.Add(VoiceKeys.PosedIntro);
+                return at;
+            case "posed_ready":
+                if (st.cue != null && !string.IsNullOrEmpty(st.cue.emotion)) keys.Add(VoiceKeys.PosedNextPrefix + st.cue.emotion);
+                return at + "#" + (st.cue != null ? st.cue.i : 0).ToString(Inv);
+            case "posed":                       // hold：只给开始信号，不念长句（不占 hold 的时间）
+                keys.Add(VoiceKeys.PosedGo);
+                return at + "#" + (st.cue != null ? st.cue.i : 0).ToString(Inv);
+            case "posed_relax":
+                keys.Add(VoiceKeys.PosedRelax);
+                return at;
+            case "rest":
+                keys.Add(VoiceKeys.Rest);
+                return at;
+            case "break":
+            {
+                // 与 BreakText 同一判断：暂停中 = 延长；最后 10 秒 = 即将继续；其余 = 开始
+                float since = _stAt >= 0f ? Time.realtimeSinceStartup - _stAt : 0f;
+                float rem = st.phase_duration_s - st.phase_elapsed_s - since;
+                string stage = st.paused ? "ext" : (st.phase_duration_s > 0f && rem <= 10f ? "soon" : "start");
+                string id = at + "#" + stage;
+                if (!_voiceOnce.Contains(id))
+                    keys.Add(stage == "ext" ? (st.solo ? VoiceKeys.BreakExtendedSolo : VoiceKeys.BreakExtended)
+                                            : (stage == "soon" ? VoiceKeys.BreakSoon : VoiceKeys.BreakStart));
+                return id;
+            }
+            case "fixation":
+            {
+                var up = st.upcoming;
+                string cap = TrialCaption(up);  // 与「+」上方的说明同一条件
+                if (cap != null) keys.Add(up.trial_class == "practice" ? VoiceKeys.FixPractice : VoiceKeys.FixClosing);
+                return at + "#" + (Has(up) ? up.id : "");
+            }
+            case "rating":
+            {
+                string key = RatingKey(st);
+                if (key == _ratedKey || !Has(st.stimulus) || st.stimulus.RatingMode == "none") return at + "#" + key + "#x";
+                bool first = _voiceRatingRun != RunId(st);
+                if (first || st.stimulus.trial_class == "practice")   // 本场第一次自评、练习的自评才念
+                {
+                    if (st.stimulus.RatingMode == "quick") keys.Add(VoiceKeys.RatingQuick);
+                    else
+                    {
+                        keys.Add(VoiceKeys.RatingPrompt);
+                        if (first) keys.Add(VoiceKeys.RatingHowto);
+                    }
+                }
+                return at + "#" + key;
+            }
+            case "done":
+            {
+                bool stopped = st.end_status == "stopped" || st.end_status == "error";
+                if (QuitEnded(st.end_status)) keys.Add(st.solo ? VoiceKeys.EndQuitSolo : VoiceKeys.EndQuit);
+                else if (st.solo) keys.Add(stopped ? VoiceKeys.EndStoppedSolo : VoiceKeys.EndDoneSolo);
+                else keys.Add(stopped ? VoiceKeys.EndStopped : VoiceKeys.EndDone);
+                return at + "#" + (st.end_status ?? "") + "#" + (st.end_reason ?? "");
+            }
+            default:                            // stimulus / recovery / rating_done …：不念，进入时停掉正在念的
+                return at;
+        }
+    }
+
+    private void UpdateVoice()
+    {
+        if (_voice == null) return;
+        _voice.Tick();
+        var st = _st;
+        // 结束（phase=done）时后端已经回到 mode=idle（同一把锁里切的，头显看不到 sequence + done）：done 也要念
+        bool live = st != null && (st.mode == "sequence" || (st.mode == "idle" && st.phase == "done"));
+        if (!_active || !live || !st.voice)
+        {
+            if (_voiceId.Length > 0) { _voice.Stop(); _voiceId = ""; }
+            return;
+        }
+        string run = RunId(st);
+        if (run != _voiceRun)
+        {
+            _voiceRun = run;
+            _voiceOnce.Clear();
+        }
+        string id = VoiceFor(st, _voiceKeys);
+        if (id == _voiceId) return;
+        // 头显没戴着（距离传感器说没人）：先不念，戴上时这个场合还在就念（单人模式开始时受试者还在电脑前，
+        // 戴上之后才该听到第 1 页）。prox off 时 UserPresent 恒为 true
+        if (_voiceKeys.Count > 0 && !Application.isEditor && !UserPresent) return;
+        _voiceId = id;
+        if (_voiceKeys.Count == 0)
+        {
+            _voice.Stop();
+            return;
+        }
+        int ms = _voice.Play(_lang, _voiceKeys);
+        if (ms <= 0) return;                    // 这一语言没有音频（zh / en）
+        if (st.phase == "break") _voiceOnce.Add(id);
+        if (st.phase == "rating") _voiceRatingRun = run;
+        string keys = string.Join("+", _voiceKeys);
+        _events?.Add(Has(st.stimulus) ? st.stimulus.id : "", "voice",
+                     $"key={keys} dur_ms={ms.ToString(Inv)} phase={st.phase}", NowMs());
+        Debug.Log($"[Voice] {keys}（{ms} ms，{st.phase}）");
+    }
+
     // ── 受试者输入：指导语翻页、长按 B / Y 请求暂停 ───────────────────
     private bool InSequence(PbState st) =>
         _active && st != null && st.mode == "sequence" && st.phase != "done" && st.phase != "idle"
@@ -1908,11 +2290,27 @@ public class StimulusPlayer : MonoBehaviour
             }
         }
 
+        // 单人模式（state.solo）：暂停中长按扳机或 A ≥ 1.5 秒 → 请求继续。只认暂停之后才按下的（暂停前就按着的不算），
+        // 一次按住只触发一次；发出后 5 秒内不再发（ResumeLatchSec）
+        bool soloPaused = InSequence(st) && st.solo && st.paused && !QuitOpen;   // 确认框开着时扳机是点按钮
+        bool hold = OVRInput.Get(OVRInput.RawButton.RIndexTrigger) || OVRInput.Get(OVRInput.RawButton.LIndexTrigger)
+                 || OVRInput.Get(OVRInput.RawButton.A);
+        if (hold && !_resumeHeld) _holdResumeAt = soloPaused ? now : -1f;
+        _resumeHeld = hold;
+        if (!hold || !soloPaused) _holdResumeAt = -1f;
+        if (_holdResumeAt >= 0f && _resumeReqAt < 0f && now - _holdResumeAt >= SubjectHoldSec)
+        {
+            RequestSubjectResume(Mathf.RoundToInt((now - _holdResumeAt) * 1000f));
+            _holdResumeAt = -1f;
+        }
+
         // 指导语翻页：扳机 / A 下一页（最后一页 = 开始），B（短按）/ X 上一页
         if (st == null || st.phase != "instructions" || _card == null || !_card.Visible) return;
-        if (st.paused || _subjPauseAt >= 0f) return;                   // 暂停中：等实验员
-        if (_instrSentAt >= 0f)
+        if (st.paused || _subjPauseAt >= 0f) return;                   // 暂停中：等实验员（单人模式：等受试者长按继续）
+        if (QuitOpen) return;                                           // 「実験をやめますか？」开着：扳机是点确认框
+        if (_instrSentAt >= 0f || SoloGateKey(st) != null)
         {
+            if (SoloGateKey(st) != null) return;                        // 单人模式的佩戴核对中：后端已收到「開始」
             if (now - _instrSentAt < InstrResendAfter) return;
             _instrSentAt = -1f;                                         // 10 秒了后端还在本阶段：允许再按一次
             RefreshCard();
@@ -1960,6 +2358,16 @@ public class StimulusPlayer : MonoBehaviour
         if (_card != null && _card.Visible) RefreshCard();
     }
 
+    // 单人模式受试者长按扳机 / A 请求继续：打点 + 本地立即显示「再開します…」（后端继续或 5 秒没反应后收起，见 Apply）
+    private void RequestSubjectResume(int holdMs)
+    {
+        _resumeReqAt = Time.realtimeSinceStartup;
+        _events?.Add(_curId ?? "", "subject_resume", $"hold_ms={holdMs}", NowMs());
+        Debug.Log($"[StimPlayer] 单人模式：受试者长按 {holdMs} ms 请求继续（subject_resume）");
+        UpdatePauseNote();
+        if (_st != null && _st.phase == "break") ShowFixation(true, BreakText(), null, UnwellText);
+    }
+
     // 本地「已请求暂停」的收起条件：后端暂停过又继续了（操作员已处理），或 10 秒内后端一直没暂停（旧后端 / 打点丢了）；
     // 实验结束 / 回到空闲也收起
     private void UpdateSubjectLatch(PbState st)
@@ -2003,6 +2411,9 @@ public class StimulusPlayer : MonoBehaviour
                                     TextAnchor.UpperLeft);
         // 「接続設定」（只在空闲时显示，ConnectionPanel 管射线 / 点击）：右下角 320 × 84（1.6 m 处 ≈ 8.6° × 2.3°）
         _conn.AttachIdleButton(r, new Vector2(1200 / 2f - 40 - 160, -273), new Vector2(320, 84));
+        // 「実験を開始」（头显内开始，2026-12-03）：左下角 520 × 84，绿色；只在 CanShowStart 时显示，点了打开 StartPanel
+        _conn.AttachIdleAction(r, new Vector2(-1200 / 2f + 40 + 260, -273), new Vector2(520, 84), CanShowStart,
+                               () => L("开始实验", "実験を開始", "Start the experiment"), () => _start?.Open());
         _idleRoot.SetActive(false);
     }
 
@@ -2016,7 +2427,8 @@ public class StimulusPlayer : MonoBehaviour
     private void UpdateIdleCard()
     {
         if (_idleRoot == null || !HasRig) return;
-        bool show = !_active && !(_conn != null && _conn.IsOpen);   // 连接设置面板打开时让位给面板
+        bool show = !_active && !(_conn != null && _conn.IsOpen)    // 连接设置 / 头显内开始面板打开时让位给面板
+                    && !(_start != null && _start.IsOpen);
         ShowIdleCard(show);
         if (!show) return;
 
@@ -2040,7 +2452,9 @@ public class StimulusPlayer : MonoBehaviour
         _conn?.UpdateIdleButton(true);
         if (BackendConnected)
         {
-            _idleTitle.text = L("请稍候，实验即将开始", "実験の開始までお待ちください", "Please wait for the experiment to start");
+            _idleTitle.text = CanShowStart()
+                ? L("准备好后请点「开始实验」", "準備ができたら「実験を開始」を押してください", "When ready, press \"Start the experiment\"")
+                : L("请稍候，实验即将开始", "実験の開始までお待ちください", "Please wait for the experiment to start");
             sb.Append(L("连接：", "接続：", "Connection: ")).Append(trName).Append("  ").Append(url)
               .Append(L("  已连接", "  接続済み", "  connected"));
         }
@@ -2110,6 +2524,15 @@ public class StimulusPlayer : MonoBehaviour
         go.transform.rotation = Quaternion.LookRotation(fwd, Vector3.up);
     }
 
+    // 按给定朝向（世界 yaw，度）摆到头部前方 dist 处：评分面板固定在全景正前方用（2026-12-04）
+    private void PlaceAtYaw(GameObject go, float dist, float yOffset, float yaw)
+    {
+        Transform eye = EyeAnchor;
+        Vector3 fwd = Quaternion.Euler(0f, yaw, 0f) * Vector3.forward;
+        go.transform.position = eye.position + fwd * dist + Vector3.up * yOffset;
+        go.transform.rotation = Quaternion.LookRotation(fwd, Vector3.up);
+    }
+
     /// <param name="hint">「+」上方的说明（静息基线、练习 / 情绪恢复试次的注视）；null / 空 = 不显示</param>
     /// <param name="foot">下方小字（B 长押提示、表演校准进度）；null / 空 = 不显示</param>
     private void ShowFixation(bool show, string text, string hint = null, string foot = null)
@@ -2140,12 +2563,55 @@ public class StimulusPlayer : MonoBehaviour
         }
         // 连接设置：射线 / 点击 / 局域网发现。先于 UpdateIdleCard：同一帧里点开面板，空闲卡片同一帧就让位
         _conn?.Tick(_idleRoot != null && _idleRoot.activeSelf);
+        _start?.Tick();                  // 同一帧里点开的面板不吃这一下扳机（StartPanel.Open 记了点击时刻）
         UpdateIdleCard();
         UpdateFocusReport();
         UpdateSubjectInput();
         UpdateBreakText();
+        UpdateEarlyRating();
         UpdateCard();
         UpdatePauseNote();
+        UpdateQuitUi();                  // 在 UpdatePauseNote 之后：「実験をやめる」贴在暂停提示条右边
+        UpdateVoice();                   // 在 UpdatePauseNote 之后：要用它定下的 _pauseNoteKind
+    }
+
+    // ── 受试者中途退出（2026-12-04，约定 §2.20）──
+    private bool QuitOpen => _quit != null && _quit.ConfirmOpen;
+
+    // 正式实验进行中：暂停提示条在、评分面板不在 → 提示条右边显示「実験をやめる」；确认框开着时评分面板不接受输入。
+    // 实验结束 / 回到空闲 → 关掉确认框（「やめる」之后后端进入 done，就是这里关的）
+    private void UpdateQuitUi()
+    {
+        if (_quit == null) return;
+        var st = _st;
+        bool live = _active && st != null && st.mode == "sequence" && st.phase != "done" && st.phase != "idle";
+        if (!live)
+        {
+            if (_quit.ConfirmOpen) _quit.Close();
+            _quit.HideOffer();
+        }
+        else if (_pauseRoot != null && _pauseRoot.activeSelf && (_rating == null || !_rating.Visible))
+            _quit.ShowOffer(_pauseRoot.transform, ((RectTransform)_pauseRoot.transform).sizeDelta.x);
+        else _quit.HideOffer();
+        if (_rating != null) _rating.Suspended = _quit.ConfirmOpen;
+        _quit.Tick();
+    }
+
+    // 评分面板上的「実験をやめる」：确认框朝向评分面板（它固定在全景正前方）
+    private void OpenQuit(string from)
+    {
+        if (_quit == null || !InSequence(_st)) return;
+        GameObject panel = _rating != null ? _rating.VisibleRoot : null;
+        Vector3 fwd = panel != null ? panel.transform.forward
+                    : (_pauseRoot != null && _pauseRoot.activeSelf ? _pauseRoot.transform.forward : Vector3.zero);
+        _quit.Open(from, fwd);
+    }
+
+    // 确认框里按了「やめる」：打点 subject_quit（后端按 participant_request 停止，数据保留）。之后等后端进入 done
+    private void OnQuitConfirmed(string from)
+    {
+        _events?.Add(_curId ?? "", "subject_quit", $"from={from} phase={_st?.phase}", NowMs());
+        Debug.Log($"[StimPlayer] 受试者确认退出（from={from}）：打点 subject_quit");
     }
 
     private void OnDestroy()

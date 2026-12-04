@@ -73,10 +73,11 @@ export const prefetch = (ids) => call('/api/stimlib/playback/prefetch', { method
 /** 开始前检查：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials,
  *  est_minutes（名义）, est_expected_minutes, est_upper_minutes}。
  *  purpose：formal（缺省）/ pilot / norming —— formal 时 consent / screening / prox / battery 等是 error 级（规格 v3 D）。
- *  旧后端不认识 purpose 参数，忽略即可。 */
-export const preflight = (subjectId = '', purpose = '', resumeSession = '') =>
+ *  旧后端不认识 purpose 参数，忽略即可。
+ *  solo：单人模式——佩戴相关的项推迟到头显里读完指导语后核对（记为通过，deferred = 'headset'）。 */
+export const preflight = (subjectId = '', purpose = '', resumeSession = '', solo = false) =>
   call(`/api/stimlib/preflight?subject_id=${enc(subjectId || '')}` + (purpose ? `&purpose=${enc(purpose)}` : '')
-    + (resumeSession ? `&resume_session=${enc(resumeSession)}` : ''))
+    + (resumeSession ? `&resume_session=${enc(resumeSession)}` : '') + (solo ? '&solo=1' : ''))
 /** body：{kind, subject_id, seed, consent_tier2, force, force_keys, purpose, pilot, cb_index?, subject_info,
  *  resume_session?, resume_override_reason?, ...}。
  *  purpose：formal / pilot / norming（pilot 字段照旧发 = purpose != formal，旧后端只认 pilot）。

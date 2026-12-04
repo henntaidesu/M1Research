@@ -13,7 +13,7 @@
           :lang="lang"
           :index="index"
           :total="total"
-          :fea="fea"
+          :fea="fea" :data="data" :deck="deck"
           :active="!overview && !pano"
           animate
           @pano="pano = $event"
@@ -65,7 +65,7 @@
         </div>
         <div class="pv-main">
           <div class="pv-current">
-            <SlideFrame :slide="slide" :lang="lang" :index="index" :total="total" :fea="fea" @pano="pano = $event" />
+            <SlideFrame :slide="slide" :lang="lang" :index="index" :total="total" :fea="fea" :data="data" :deck="deck" @pano="pano = $event" />
           </div>
           <div class="pv-side">
             <div class="pv-label">{{ ui.nextSlide }}</div>
@@ -76,7 +76,7 @@
                 :lang="lang"
                 :index="index + 1"
                 :total="total"
-                :fea="fea"
+                :fea="fea" :data="data" :deck="deck"
                 preview
                 :active="false"
               />
@@ -96,7 +96,7 @@
     <div v-if="overview" class="overview" @click.self="overview = false">
       <div class="ov-grid">
         <button v-for="(s, i) in slides" :key="s.id" class="ov-item" :class="{ cur: i === index }" @click="go(i); overview = false">
-          <SlideFrame :slide="s" :lang="lang" :index="i" :total="total" :fea="fea" preview :active="false" />
+          <SlideFrame :slide="s" :lang="lang" :index="i" :total="total" :fea="fea" :data="data" :deck="deck" preview :active="false" />
           <span class="ov-cap">{{ i + 1 }}. {{ tr(s.title, lang) }}</span>
         </button>
       </div>
@@ -121,19 +121,29 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, reactive, ref, watch, watchEffect } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import SlideFrame from './presentation/SlideFrame.vue'
-import { ASSET, DECK_META, SLIDES, UI, tr } from '../presentation/deck.js'
+import * as INTRO from '../presentation/deck.js'
+import * as DEMO2 from '../presentation/deck_demo2.js'
+import { ASSET, UI, tr } from '../presentation/deck.js'
 
 const PanoramaViewer = defineAsyncComponent(() => import('./PanoramaViewer.vue'))
 
 const props = defineProps({
   lang: { type: String, default: 'zh' },
+  // intro = 研究紹介（/cn/present，deck.js）；demo2 = 第 2 回デモ発表（/cn/demo2，deck_demo2.js，结果数据 demo2/results.json）
+  deck: { type: String, default: 'intro' },
 })
+const DECKS = {
+  intro: { mod: INTRO, data: 'fea_pilot.json', path: 'present' },
+  demo2: { mod: DEMO2, data: 'demo2/results.json', path: 'demo2' },
+}
+const D = DECKS[props.deck] || DECKS.intro
+const DECK_META = D.mod.DECK_META
 
 const route = useRoute()
 const router = useRouter()
 const isPresenter = computed(() => route.query.presenter === '1')
 const ui = computed(() => UI[props.lang] || UI.zh)
-const slides = SLIDES
+const slides = D.mod.SLIDES
 const total = slides.length
 const target = DECK_META.targetSeconds * 1000
 
@@ -148,7 +158,8 @@ const showNotes = ref(false)
 const overview = ref(false)
 const pano = ref(null)
 const notesLang = ref(props.lang)
-const fea = ref(null)
+const fea = ref(null)   // intro：表演表情段的 blendshape
+const data = ref(null)  // demo2：预备计测结果
 
 // ── 计时：elapsed = acc + (running ? now - start : 0)；两个窗口共用 Date.now()，同步 start 即可 ──
 const timer = reactive({ running: false, start: 0, acc: 0 })
@@ -217,7 +228,7 @@ function onMessage(e) {
 }
 function openPresenter() {
   const url = `${window.location.pathname}?presenter=1#${index.value + 1}`
-  window.open(url, 'm1-presenter', 'width=1400,height=860')
+  window.open(url, `m1-presenter-${props.deck}`, 'width=1400,height=860')
 }
 
 // ── 键盘 ──
@@ -254,7 +265,7 @@ function exit() {
   router.push(`${props.lang === 'ja' ? '/jp' : '/cn'}/experiment`)
 }
 function switchLang() {
-  const p = props.lang === 'ja' ? '/cn/present' : '/jp/present'
+  const p = `${props.lang === 'ja' ? '/cn' : '/jp'}/${D.path}`
   router.replace({ path: p, hash: `#${index.value + 1}` })
 }
 
@@ -276,16 +287,16 @@ onMounted(async () => {
   window.addEventListener('keydown', onKey)
   window.addEventListener('hashchange', onHash)
   if ('BroadcastChannel' in window) {
-    bc = new BroadcastChannel('m1-present')
+    bc = new BroadcastChannel(`m1-present-${props.deck}`)
     bc.onmessage = onMessage
     bc.postMessage({ type: 'hello' })
   }
   tick = setInterval(() => { now.value = Date.now() }, 250)
   poke()
   try {
-    const r = await fetch(ASSET('fea_pilot.json'))
-    if (r.ok) fea.value = await r.json()
-  } catch { /* 素材缺失时实测数据页显示占位 */ }
+    const r = await fetch(ASSET(D.data), { cache: 'no-store' })
+    if (r.ok) (props.deck === 'demo2' ? data : fea).value = await r.json()
+  } catch { /* 素材缺失时数据页显示占位 */ }
 })
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onKey)

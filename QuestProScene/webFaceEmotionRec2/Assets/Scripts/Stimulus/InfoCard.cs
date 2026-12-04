@@ -137,6 +137,11 @@ public static class StimInstructionText
         public bool posed;            // 有表演校准
         public int practice;          // 练习试次数（0 = 不提）
         public bool askIntensity;     // 自评问强度
+        public bool askArousal;       // 自评问激动程度（2026-12-04 起可关）
+        public bool allowNeutral;     // 情绪一行有「特になし」（2026-12-04 起可关）
+        public int ratingAfter;       // > 0：边看边评，画面出现这么多秒后出评分面板（2026-12-04）
+        public int stimMax;           // 每段影像最长秒数（边看边评时说「最長 N 秒」；0 = 不提）
+        public bool solo;             // 单人模式（没有实验员在场）：第 4 页换成自己暂停 / 继续 / 结束的说法
     }
 
     public static string Title(string lang, int page)
@@ -195,27 +200,33 @@ public static class StimInstructionText
             // 效价量表按自评面板的标题与方向写（左 = 不快、右 = 快）：ja「不快－快」，zh「愉快度（不愉快－愉快）」，
             // en「Pleasantness (unpleasant – pleasant)」——不写成「快－不快」，免得受试者以为左边是「快」
             case 2:
+                if (c.ratingAfter > 0) return RatingDuring(lang, c);
                 return StimText.L(lang,
                     "每段影像之后，请回答您的感受。\n"
                     + "・愉快度（不愉快－愉快）：感觉有多愉快\n"
                     + "・情绪激动程度：平静 ⇔ 激动\n"
-                    + "・最接近的情绪：选一个最接近的\n　（也可以选「中性」）"
+                    + (c.allowNeutral ? "・最接近的情绪：选一个最接近的\n　（也可以选「中性」）" : "・最接近的情绪：选一个最接近的")
                     + (c.askIntensity ? "\n・强度：这种情绪有多强" : ""),
                     "映像のあと、感じたことを答えてください。\n"
                     + "・不快－快：どのくらい心地よかったか\n"
                     + "・気持ちの高ぶり：落ち着いている ⇔ 興奮している\n"
-                    + "・最も近い感情：いちばん近いものを 1 つ\n　（「特になし」も選べます）"
+                    + (c.allowNeutral ? "・最も近い感情：いちばん近いものを 1 つ\n　（「特になし」も選べます）" : "・最も近い感情：いちばん近いものを 1 つ")
                     + (c.askIntensity ? "\n・強さ：その感情がどのくらい強かったか" : ""),
                     "After each video, tell us how you felt.\n"
                     + "• Pleasantness (unpleasant – pleasant):\n   how pleasant it felt\n"
                     + "• Arousal: calm ⇔ worked up\n"
-                    + "• Closest emotion: pick one\n   (Neutral is fine too)"
+                    + (c.allowNeutral ? "• Closest emotion: pick one\n   (Neutral is fine too)" : "• Closest emotion: pick one")
                     + (c.askIntensity ? "\n• Intensity: how strong that emotion was" : ""));
             case 3:
+                if (c.solo)
+                    return StimText.L(lang,
+                        "如果感到不适，可以随时长按右手手柄上的 B 键，\n实验会暂停。\n要继续时，长按扳机。\n\n想结束时，请在暂停画面或回答面板上\n按「结束实验」。",
+                        "気分が悪くなったら、いつでも\n右手コントローラーの B ボタンを長押しすると、\n一時停止します。\n再開するときは、トリガーを長押しします。\n\nやめるときは、一時停止の画面や回答パネルの\n「実験をやめる」を押してください。",
+                        "If you feel unwell, at any time press and hold\nthe B button on the right controller to pause.\nTo resume, press and hold the trigger.\n\nTo quit, press \"Quit\" on the pause screen\nor on the answer panel.");
                 return StimText.L(lang,
-                    "如果感到不适，可以随时\n长按右手手柄上的 B 键，或直接告诉实验员。\n\n中途停止不会给您带来任何不利。",
-                    "気分が悪くなったら、いつでも\n右手コントローラーの B ボタンを長押しするか、\n声をかけてください。\n\n途中でやめても、不利益はありません。",
-                    "If you feel unwell, at any time\npress and hold the B button on the right controller,\nor just tell the experimenter.\n\nYou can stop at any time without any penalty.");
+                    "如果感到不适，可以随时\n长按右手手柄上的 B 键，或直接告诉实验员。\n\n想结束时，请在暂停画面或回答面板上按「结束实验」。\n中途停止不会给您带来任何不利。",
+                    "気分が悪くなったら、いつでも\n右手コントローラーの B ボタンを長押しするか、\n声をかけてください。\n\nやめたいときは、一時停止の画面や回答パネルの\n「実験をやめる」を押してください。\n途中でやめても、不利益はありません。",
+                    "If you feel unwell, at any time\npress and hold the B button on the right controller,\nor just tell the experimenter.\n\nTo quit, press \"Quit\" on the pause screen or the answer panel.\nYou can stop at any time without any penalty.");
             default:
             {
                 string ja = "トリガーを引くと始まります。", zh = "扣动扳机即开始。", en = "Pull the trigger to begin.";
@@ -233,11 +244,69 @@ public static class StimInstructionText
         }
     }
 
+    // 边看边评（2026-12-04）的「回答のしかた」：面板在画面出现 N 秒后叠上来，看着画面回答，「決定」で次へ
+    private static string RatingDuring(string lang, Ctx c)
+    {
+        int n = c.ratingAfter;
+        string maxJa = c.stimMax > 0 ? (c.stimMax % 60 == 0 ? $"{c.stimMax / 60} 分" : $"{c.stimMax} 秒") : "";
+        string maxZh = c.stimMax > 0 ? (c.stimMax % 60 == 0 ? $"{c.stimMax / 60} 分钟" : $"{c.stimMax} 秒") : "";
+        string maxEn = c.stimMax > 0 ? (c.stimMax % 60 == 0 ? $"{c.stimMax / 60} min" : $"{c.stimMax} s") : "";
+        return StimText.L(lang,
+            $"影像开始 {n} 秒后，回答面板会出现在画面上。\n请一边看一边回答。\n"
+            + "・愉快度（不愉快－愉快）：感觉有多愉快\n"
+            + (c.askArousal ? "・情绪激动程度：平静 ⇔ 激动\n" : "")
+            + (c.allowNeutral ? "・最接近的情绪：选一个（也可以选「中性」）" : "・最接近的情绪：选一个最接近的")
+            + (c.askIntensity ? "\n・强度：这种情绪有多强" : "")
+            + "\n\n按「确定」进入下一段" + (maxZh.Length > 0 ? $"（每段最长 {maxZh}）" : "") + "。",
+            $"映像が始まって {n} 秒たつと、\n画面に回答パネルが出ます。\n映像を見ながら答えてください。\n"
+            + "・不快－快：どのくらい心地よかったか\n"
+            + (c.askArousal ? "・気持ちの高ぶり：落ち着いている ⇔ 興奮している\n" : "")
+            + (c.allowNeutral ? "・最も近い感情：1 つ（「特になし」も選べます）" : "・最も近い感情：いちばん近いものを 1 つ")
+            + (c.askIntensity ? "\n・強さ：その感情がどのくらい強かったか" : "")
+            + "\n\n「決定」を押すと次の映像に進みます" + (maxJa.Length > 0 ? $"\n（1 つの映像は最長 {maxJa}）" : "") + "。",
+            $"{n} s after a video starts, the answer panel appears.\nAnswer while you keep watching.\n"
+            + "• Pleasantness (unpleasant – pleasant)\n"
+            + (c.askArousal ? "• Arousal: calm ⇔ worked up\n" : "")
+            + (c.allowNeutral ? "• Closest emotion: pick one (Neutral is fine)" : "• Closest emotion: pick the closest one")
+            + (c.askIntensity ? "\n• Intensity: how strong that emotion is" : "")
+            + "\n\nPress Confirm to go to the next video" + (maxEn.Length > 0 ? $" (max {maxEn} each)" : "") + ".");
+    }
+
     public static string Back(string lang) => StimText.L(lang, "◀ B / X 键：返回", "◀ B / X ボタン：戻る", "◀ B / X: back");
     public static string Next(string lang) => StimText.L(lang, "扣扳机：下一页 ▶", "トリガー：次へ ▶", "Trigger: next ▶");
     public static string Start(string lang) => StimText.L(lang, "扣扳机：开始 ▶", "トリガー：開始 ▶", "Trigger: start ▶");
     public static string Starting(string lang) => StimText.L(lang, "即将开始…", "まもなく始まります…", "Starting soon…");
     public static string Paused(string lang) => StimText.L(lang, "已暂停", "一時停止中", "Paused");
+
+    // ── 单人模式：读完指导语后的佩戴核对（state.solo_gate，后端 _run_solo_gate）──
+    public static string GateTitle(string lang) => StimText.L(lang, "开始前确认", "開始前の確認", "Before we start");
+    public static string Checking(string lang) => StimText.L(lang, "确认中…", "確認しています…", "Checking…");
+
+    /// <summary>没通过的那一项（key 同开始前检查）该让受试者做什么。</summary>
+    public static string GateBody(string lang, string key)
+    {
+        switch (key)
+        {
+            case "user_present":
+                return StimText.L(lang, "请戴好头显。", "ヘッドセットをしっかり装着してください。",
+                                  "Please put the headset on properly.");
+            case "ft_src":
+                return StimText.L(lang,
+                    "面部追踪还没有开始工作。\n请调整头显的位置。\n\n一直这样的话，请在头显的设置里\n打开「面部追踪」。",
+                    "フェイストラッキングがまだ動いていません。\nヘッドセットの位置を調整してください。\n\n直らないときは、ヘッドセットの設定で\n「フェイストラッキング」をオンにしてください。",
+                    "Face tracking is not working yet.\nPlease adjust the headset.\n\nIf this persists, turn on Face Tracking\nin the headset settings.");
+            case "fea_hz":
+                return StimText.L(lang, "表情的测量还不稳定。\n请调整头显的位置。",
+                                  "表情の計測が安定していません。\nヘッドセットの位置を調整してください。",
+                                  "Face tracking is unstable.\nPlease adjust the headset.");
+            case "controllers":
+                return StimText.L(lang, "请拿起手柄，扣一下扳机。", "コントローラーを手に取り、\nトリガーを引いてください。",
+                                  "Pick up a controller and pull the trigger.");
+            default:                    // online / clock / app_focus：只能等
+                return StimText.L(lang, "正在确认连接…\n请稍候。", "接続を確認しています…\nそのままお待ちください。",
+                                  "Checking the connection…\nPlease wait.");
+        }
+    }
 
     // ── 表演校准说明（posed_intro）──
     public static string PosedIntroTitle(string lang) =>

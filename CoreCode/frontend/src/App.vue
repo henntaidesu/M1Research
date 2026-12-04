@@ -14,19 +14,19 @@
           {{ item.label }}
         </RouterLink>
 
-        <!-- 图像生成（含二级菜单） -->
-        <div class="nav-group">
+        <!-- 带二级菜单的一级项：发表（研究介绍 / 第2回演示）、图像生成 -->
+        <div v-for="g in navGroups" :key="g.key" class="nav-group">
           <button
             class="nav-group-header"
-            :class="{ open: comfyOpen }"
-            @click="comfyOpen = !comfyOpen"
+            :class="{ open: groupOpen[g.key] }"
+            @click="groupOpen[g.key] = !groupOpen[g.key]"
           >
-            <span>{{ comfyGroup.label }}</span>
-            <span class="caret">{{ comfyOpen ? '▾' : '▸' }}</span>
+            <span>{{ g.label }}</span>
+            <span class="caret">{{ groupOpen[g.key] ? '▾' : '▸' }}</span>
           </button>
-          <div v-show="comfyOpen" class="nav-children">
+          <div v-show="groupOpen[g.key]" class="nav-children">
             <RouterLink
-              v-for="c in comfyGroup.children"
+              v-for="c in g.children"
               :key="c.to"
               :to="c.to"
               class="nav-link nav-sublink"
@@ -53,13 +53,14 @@
 
     <!-- ── 主体内容 ── -->
     <main class="content" :class="{ bare: isBare }">
-      <RouterView />
+      <!-- 两套演示（研究紹介 / 第2回デモ）共用 PresentationPanel：换 deck 时重新挂载 -->
+      <RouterView :key="route.meta.deck || ''" />
     </main>
   </div>
 </template>
 
 <script setup>
-import { computed, onMounted, ref, watchEffect } from 'vue'
+import { computed, onMounted, reactive, ref, watchEffect } from 'vue'
 import { useRoute, useRouter, RouterLink, RouterView } from 'vue-router'
 import zh from './locales/zh.js'
 import ja from './locales/ja.js'
@@ -83,19 +84,29 @@ const navItems = computed(() => [
   { to: `${prefix.value}/experiment`, label: currentLocale.value.nav.experiment },
   { to: `${prefix.value}/train`, label: currentLocale.value.nav.train },
   { to: `${prefix.value}/eval`, label: currentLocale.value.nav.evaluate },
-  { to: `${prefix.value}/present`, label: currentLocale.value.nav.present },
 ])
 
-// 图像生成一级项及其二级菜单
-const comfyGroup = computed(() => ({
-  label: currentLocale.value.nav.comfyui,
-  children: [
-    { to: `${prefix.value}/comfyui/stimulus`, label: currentLocale.value.nav.comfyStimulus },
-    { to: `${prefix.value}/comfyui/affect`, label: currentLocale.value.nav.comfyAffect },
-  ],
-}))
+// 带二级菜单的一级项。两套演示页的地址不变（/present、/demo2），只在侧栏里归到「发表」下
+const navGroups = computed(() => [
+  {
+    key: 'talks',
+    label: currentLocale.value.nav.talks,
+    children: [
+      { to: `${prefix.value}/present`, label: currentLocale.value.nav.present },
+      { to: `${prefix.value}/demo2`, label: currentLocale.value.nav.demo2 },
+    ],
+  },
+  {
+    key: 'comfy',
+    label: currentLocale.value.nav.comfyui,
+    children: [
+      { to: `${prefix.value}/comfyui/stimulus`, label: currentLocale.value.nav.comfyStimulus },
+      { to: `${prefix.value}/comfyui/affect`, label: currentLocale.value.nav.comfyAffect },
+    ],
+  },
+])
 
-const comfyOpen = ref(true)
+const groupOpen = reactive({ talks: true, comfy: true })
 
 // 后端没配口令时（本机调试）不显示「退出登录」
 const authRequired = ref(false)

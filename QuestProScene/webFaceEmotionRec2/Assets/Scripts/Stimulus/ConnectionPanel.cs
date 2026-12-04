@@ -17,6 +17,9 @@
 //   start.bat 的服务器）才算通。中继到别的地址 = 数据会进别的后端，拒绝。头显没有 Wi-Fi，无法从头显核对「不是中继的
 //   这台电脑就是服务器」，这一项由电脑上的 quest.ps1 doctor / up（后端归属检查）负责。测试期间不接受别的点击。
 //
+// 空闲卡片上的其他按钮（AttachIdleAction：头显内开始的「実験を開始」，见 StartPanel.cs，2026-12-03）的射线 / 点击
+// 也由这里管，空闲卡片上只有一条激光。
+//
 // 尺寸：与空闲卡片同在 1.6 m（打开时空闲卡片让位），1 画布单位 = 0.85 mm；宽 1300（1.1 m ≈ 38°），高随内容。
 // 文字 34–52 号（≈ 1.0–1.6°）；选项按钮高 92（≈ 2.8°）。
 // Unity 旧版 Text 只在空格处换行：含空格的日文长句一律手动换行。
@@ -96,6 +99,15 @@ public class ConnectionPanel
     // 空闲卡片上的「接続設定」按钮
     private Btn _idleBtn;
     private BoxCollider _idleCardCol;
+
+    // 空闲卡片上的其他按钮（头显内开始的「実験を開始」，2026-12-03）：射线 / 点击也由这里管，不出现两套激光
+    private class IdleAction
+    {
+        public Btn btn; public System.Func<bool> visible; public System.Func<string> label; public System.Action click;
+    }
+    private readonly List<IdleAction> _idleActions = new List<IdleAction>();
+    private static readonly Color BtnGo = new Color(0.12f, 0.50f, 0.30f, 1f);
+    private static readonly Color BtnGoHover = new Color(0.17f, 0.62f, 0.38f, 1f);
 
     private float _nextRefresh, _lastClickAt = -10f;
     private Btn _hover;
@@ -272,9 +284,38 @@ public class ConnectionPanel
         UpdateIdleButton(true);
     }
 
+    /// <summary>
+    /// 空闲卡片上再放一个按钮（绿色，居中主标签）：visible() 为假时隐藏，label() 是文字，点了调 click()。
+    /// 必须在 AttachIdleButton 之后调用（共用卡片的碰撞体）。
+    /// </summary>
+    public void AttachIdleAction(RectTransform card, Vector2 center, Vector2 size, System.Func<bool> visible,
+                                 System.Func<string> label, System.Action click)
+    {
+        var b = MakeButton(card, "idle_action", _idleActions.Count, true, 40);
+        var r = (RectTransform)b.img.transform;
+        r.anchorMin = r.anchorMax = new Vector2(0.5f, 0.5f);
+        r.anchoredPosition = center;
+        r.sizeDelta = size;
+        b.col.size = new Vector3(size.x, size.y, 10f);
+        _idleActions.Add(new IdleAction { btn = b, visible = visible, label = label, click = click });
+        UpdateIdleButton(true);
+    }
+
+    private static bool Active(Btn b) => b != null && b.img.gameObject.activeInHierarchy;
+
     /// <summary>空闲卡片刷新时调用：按钮文字跟语言走；不允许打开（sequence 中）时隐藏。</summary>
     public void UpdateIdleButton(bool cardVisible)
     {
+        foreach (var a in _idleActions)
+        {
+            bool vis = a.visible();
+            if (a.btn.img.gameObject.activeSelf != vis) a.btn.img.gameObject.SetActive(vis);
+            a.btn.label.text = a.label();
+            if (!cardVisible || !vis) continue;
+            bool h = _hover == a.btn;
+            ModernUI.SetState(a.btn.img, h ? BtnGoHover : BtnGo, h);
+            a.btn.ring.color = h ? RingHover : RingNone;
+        }
         if (_idleBtn == null) return;
         bool show = _canOpen();
         if (_idleBtn.img.gameObject.activeSelf != show) _idleBtn.img.gameObject.SetActive(show);
@@ -325,7 +366,8 @@ public class ConnectionPanel
             }
         }
 
-        bool idleBtn = !IsOpen && idleCardVisible && _idleBtn != null && _idleBtn.img.gameObject.activeInHierarchy;
+        bool idleBtn = !IsOpen && idleCardVisible && _idleCardCol != null
+                       && (Active(_idleBtn) || _idleActions.Exists(a => Active(a.btn)));
         if (!IsOpen && !idleBtn) { if (_laser.enabled) _laser.enabled = false; _hover = null; return; }
         if (!GetRay(out Ray ray, out bool click, out bool ctrl)) { _laser.enabled = false; return; }
 
@@ -345,8 +387,13 @@ public class ConnectionPanel
             }
             else
             {
-                if (hit.collider == _idleBtn.col) b = _idleBtn;
-                else if (hit.collider != _idleCardCol) continue;
+                if (Active(_idleBtn) && hit.collider == _idleBtn.col) b = _idleBtn;
+                else
+                {
+                    foreach (var a in _idleActions)
+                        if (Active(a.btn) && hit.collider == a.btn.col) { b = a.btn; break; }
+                    if (b == null && hit.collider != _idleCardCol) continue;
+                }
             }
             hitOurs = true;
             if (hit.distance < best) { best = hit.distance; end = hit.point; }
@@ -393,6 +440,10 @@ public class ConnectionPanel
         switch (b.kind)
         {
             case "idle": Open(); return;
+            case "idle_action":
+                foreach (var a in _idleActions)
+                    if (a.btn == b) { a.click?.Invoke(); return; }
+                return;
             case "close": Close(); return;
             case "usb": if (!_testing) StartTest(BackendConfig.ModeUsb, BackendConfig.UsbUrl); return;
         }

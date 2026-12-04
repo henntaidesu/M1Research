@@ -184,6 +184,9 @@ def compare(include_manual: bool = False, include_protocol: bool = False) -> dic
         cond = r.get("condition")
         if cond not in conditions.CONDITION_KEYS or r.get("line") not in library.LINES:
             continue
+        if not str(r.get("arousal") or "").strip():
+            skipped["no_arousal"] += 1           # 不问唤醒度的会话（ask_arousal=false，2026-12-04）：算不了命中率
+            continue
         v, a = int(r["valence"]), int(r["arousal"])
         pres.append({
             "pair_id": r["pair_id"], "line": r["line"], "condition": cond, "subject": r["subject_id"],

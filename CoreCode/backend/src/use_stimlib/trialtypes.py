@@ -104,7 +104,16 @@ def rating_s(p: dict, table: dict | None = None) -> float:
     return r
 
 
+def core_s(p: dict, rating: float, st: dict) -> float:
+    """注视 + 刺激 + 评分 + 恢复。边看边评（st.rating_after_s > 0，2026-12-04）时评分在刺激段里：
+    刺激段 ≈ min(stimulus_s, rating_after_s + 评分用时)，不另算评分阶段。"""
+    during = float((st or {}).get("rating_after_s") or 0)
+    if during > 0 and p["rating"] != "none":
+        return p["fixation_s"] + min(p["stimulus_s"], during + rating) + p["recovery_s"]
+    return p["fixation_s"] + p["stimulus_s"] + rating + p["recovery_s"]
+
+
 def estimate_s(stim: dict, st: dict) -> float:
-    """单个试次的大致时长（随机注视取中值，评分按 RATING_EST_S，有超时的取较小者）。"""
+    """单个试次的大致时长（随机注视取中值，评分按 RATING_EST_S，有超时的取较小者；边看边评见 core_s）。"""
     p = estimate_plan(stim, st)
-    return p["fixation_s"] + p["stimulus_s"] + rating_s(p) + p["recovery_s"]
+    return core_s(p, rating_s(p), st)

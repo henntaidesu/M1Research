@@ -1533,22 +1533,42 @@ def estimate(P, n_main, n_side):
     return round(nominal, 1), round(expected, 1), round(expected * 1.2, 1)
 
 
-def simulate_subject(k, args, stim, safe_io):
+def pick_per_condition(main, per_cond, seen, rnd):
+    """= protocol.sample_items：每个条件随机取 per_cond 个，该受试者没看过的刺激优先。"""
+    out = []
+    for c in CONDS:
+        lst = [s for s in main if s["condition"] == c]
+        rnd.shuffle(lst)
+        lst.sort(key=lambda s: s["id"] in seen)        # 稳定排序：未看过的在前
+        out += lst[:per_cond]
+    return out
+
+
+def simulate_subject(k, args, stim, safe_io, s_idx=0, seen=None):
     proto, scenes, main, practice, closing = stim
     P = dict(proto)
     subject = f"sim{k + 1:02d}"
     rng = np.random.default_rng([args.seed, k])
-    prof = make_profile(k, rng)
-    incidents = [] if args.no_incidents else list(prof["incidents"])
+    prof = make_profile(k, rng)                        # 同一受试者的各场共用同一组参数
+    if s_idx:
+        rng = np.random.default_rng([args.seed, k, s_idx])
+    incidents = [] if (args.no_incidents or s_idx) else list(prof["incidents"])
     if k < len(START_TIMES):
         start = dt.datetime.strptime(START_TIMES[k], "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST)
     else:
         start = dt.datetime.strptime(START_TIMES[-1], "%Y-%m-%d %H:%M:%S").replace(tzinfo=JST) + dt.timedelta(
             days=k - len(START_TIMES) + 1, minutes=int(rng.integers(0, 300)))
+    if s_idx:
+        start += dt.timedelta(days=2 * s_idx, minutes=int(rng.integers(-90, 90)))
     start_ms = int(start.timestamp() * 1000)
     session = "stim_" + start.strftime("%Y%m%d_%H%M%S")
     run_seed = int(rng.integers(1, 2 ** 31 - 1))
     cb_index = k
+    if args.per_condition:
+        main = pick_per_condition(main, args.per_condition, seen if seen is not None else set(),
+                                  random.Random(run_seed + 7))
+        if seen is not None:
+            seen.update(s["id"] for s in main)
     n_blocks = math.ceil(len(main) / int(P.get("break_every") or len(main))) if P.get("break_every") else 2
     order = balanced_order(main, cb_index, n_blocks, random.Random(run_seed))
     true_off = int(rng.integers(-6000, 6000))
@@ -1641,7 +1661,8 @@ def simulate_subject(k, args, stim, safe_io):
         "simulated": True,
         "simulation": {"generator": "DataSet/MyDataSet/simulate_sessions.py", "version": SIM_VERSION,
                        "seed": args.seed, "subject_index": k, "archetype": prof["tag"], "incidents": incidents,
-                       "exemplars_per_scene": args.exemplars,
+                       "exemplars_per_scene": args.exemplars, "session_index": s_idx,
+                       "per_condition": args.per_condition or None,
                        "note": "第 2 张候选全景没有真实视频，sha 为模拟值（sha_simulated）；FEA 由模型合成，见 sim_truth.json"},
     }
     bak = dict(meta, updated_ms=int(sim.end_ms) + 20)
@@ -1684,7 +1705,7 @@ def simulate_subject(k, args, stim, safe_io):
         for name in ("meta.json", "fea.csv", "events.csv", "stimulus.csv", "selfreport.csv", "posed.csv"):
             files[name] = safe_io.file_digest(os.path.join(out, name))
         write_json(os.path.join(out, "manifest.json"), {"created_ms": int(sim.end_ms) + 60, "files": files})
-    q = questionnaires(subject, session, prof, rng, start_ms, sim.end_ms)
+    q = questionnaires(subject, session, prof, rng, start_ms, sim.end_ms) if not s_idx else None
     if q:
         write_json(os.path.join(args.out, subject, "questionnaires.json"), q)
 
@@ -1720,6 +1741,9 @@ def main():
     ap.add_argument("--stimulus-dir", default=STIM_DIR)
     ap.add_argument("--no-incidents", action="store_true", help="不加意外（失焦 / 追踪断续 / 说话 / 咳嗽 / 笑出声）")
     ap.add_argument("--overwrite", action="store_true", help="删除输出目录里已有的模拟受试者（只删 meta 标了 simulated 的）")
+    ap.add_argument("--sessions", type=int, default=1, help="每名受试者的会话数（默认 1；各场共用同一组受试者参数，间隔约 2 天）")
+    ap.add_argument("--per-condition", type=int, default=0,
+                    help="> 0：每场每个条件随机取 N 个刺激、没看过的优先（= 短流程 sample_per_condition；默认 0 = 全部）")
     args = ap.parse_args()
 
     cap = os.path.normcase(os.path.abspath(os.path.join(HERE, "Capture")))
@@ -1740,8 +1764,12 @@ def main():
     print(f"刺激：正式 {len(stim[2])}（{args.exemplars} 张 / 场景），练习 {len(stim[3])}，结尾 {len(stim[4])}")
     safe_io = load_safe_io()
     summaries = []
+    runs = []
     for k in range(args.subjects):
-        s = simulate_subject(k, args, stim, safe_io)
+        seen = set()
+        for s_idx in range(max(1, args.sessions)):
+            runs.append(simulate_subject(k, args, stim, safe_io, s_idx, seen))
+    for s in runs:
         summaries.append(s)
         print(f"{s['subject']}（{s['archetype']}）{s['duration_min']} min，FEA {s['fea_rows']} 行 {s['fea_hz']} Hz"
               f"（传感器 {s['sensor_hz']} Hz），试次 {s['n_items']}（正式 {s['n_main']}），质量 {s['quality']}，"

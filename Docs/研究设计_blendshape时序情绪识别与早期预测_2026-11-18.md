@@ -13,7 +13,7 @@
 
 **术语（2026-11-26 统一）**：本研究一律使用 Meta 官方叫法。Quest Pro 的**面部追踪（Face Tracking）**经 Meta XR Core SDK（`OVRFaceExpressions` / `OVRPlugin.FaceExpression2`）每帧返回 70 个基于 FACS 的 **blendshape**，每个取值 0–1，Meta 称为该表情的 **weight（权重）**。下文的"blendshape"都指这 70 维权重。
 
-- 引用相关工作时注意：Ortmann 等（2024，arXiv:2412.11306）把同一类数据称为 Facial Expression Activations（FEA）。他们用的是旧版接口，只有 63 维。两者是同一种信号，只是维数不同。
+- 引用相关工作时注意：Ortmann 等（IEEE AIxVR 2025，arXiv:2412.11306）把同一类数据称为 Facial Expression Activations（FEA）。他们用的是旧版接口，只有 63 维。两者是同一种信号，只是维数不同。
 - 代码和数据文件里沿用的 `fea` 前缀（`fea.csv`、`/api/stimlib/fea`、`fea_hz`）只是历史命名，含义同上。
 
 ---
@@ -129,12 +129,14 @@
 
 | 工作 | 数据 | 表情类型 | 标签来源 | 模型 | 时序 / 预测 |
 |---|---|---|---|---|---|
-| EmoHeVRDB（Ortmann 等，ACII 2024）及后续静态识别研究 | Quest Pro 63 维 blendshape，37 人 | **表演出来的**（在游戏里模仿 emoji） | 指定的目标类别 | 静态分类，blendshape 准确率最高 73.02% | 无；数据集受限访问 |
+| EmoHeVRDB（Ortmann 等，IEEE AIxVR 2025）及后续静态识别研究 | Quest Pro 63 维 blendshape，37 人 | **表演出来的**（在游戏里模仿 emoji） | 指定的目标类别 | 静态分类，blendshape 准确率最高 73.02% | 无；数据集受限访问 |
 | Domingo-Ajenjo 等，CHI 2026 SAXR workshop | Quest Pro face tracking，49 人，情绪图片和视频 | 自发 | **外部评估者**看虚拟形象渲染后打标签 | — | 未见时序建模 |
+| Tare 等，ACM VRST 2025 | VR，看情绪诱发视频；同一批被试另做表演表情 | **自发 + 表演** | 视频的目标情绪（据摘要推断，待核） | 机器学习分类：自然表情 F1 73%，表演 81% | 自然表情的 AU 不同、时间波动更大；无早期预测 |
+| Rahman 等，Sensors 2026（同一团队） | Quest Pro，自然表情与表演表情两套数据（据正文 63 维、10 Hz） | **自发 + 表演** | 目标情绪；据正文按自评强度筛选片段 | 卷积 / 域对抗 / 专家混合，据正文含 TCN；按被试划分 | 短窗口分类；**两类数据合并训练泛化更好**；无早期预测，未见刺激基线和视线控制 |
 | CEAP-360VR（Xue 等，IEEE TMM） | Vive Pro Eye，32 人，360° 视频 | 自发 | 自评，手柄连续标注 V/A | 随机森林，2 秒片段 | **没有面部追踪数据** |
 | Li 等 2017（Stanford VHIL） | 73 段 360° 视频的 V/A 常模 | — | SAM 自评 | — | 刺激库 |
 
-空白：**没有工作在 Quest Pro 自发表情上，以被试自评为真值，做时序建模和早期预测。**
+空白（2026-12-04 收窄）：Quest Pro 自发表情和时序建模已有工作（Tare 等 2025、Rahman 等 2026）。**还没有工作在 360° 场景中的自发表情上，以试次级被试自评为真值做早期预测，并把场景身份和视线的影响分开评估。** 完整的文献清单见 [先行研究清单_2026-12-04.md](先行研究清单_2026-12-04.md)。
 
 ### 2.2 本研究的贡献（按论文中的分量排序）
 
@@ -345,7 +347,9 @@ stimulus_manifest.csv  # 全局一份，见 3.2
 ## 参考文献
 
 - Ortmann 等. *EmojiHeroVR: A Study on Facial Expression Recognition under Partial Occlusion from Head-Mounted Displays*. ACII 2024. <https://arxiv.org/abs/2410.03331>
-- Ortmann 等. *Unimodal and Multimodal Static Facial Expression Recognition for Virtual Reality Users with EmoHeVRDB*. <https://arxiv.org/abs/2412.11306>
+- Ortmann 等. *Unimodal and Multimodal Static Facial Expression Recognition for Virtual Reality Users with EmoHeVRDB*. IEEE AIxVR 2025. <https://doi.org/10.1109/AIxVR63409.2025.00048>（<https://arxiv.org/abs/2412.11306>）
+- Tare 等. *Detecting Natural Emotions in Virtual Reality Through Facial Movement Analysis*. ACM VRST 2025. <https://doi.org/10.1145/3756884.3766013>
+- Rahman 等. *Toward Generalized Emotion Recognition in VR by Bridging Natural and Acted Facial Expressions*. Sensors 26(3), 845, 2026. <https://doi.org/10.3390/s26030845>
 - Domingo-Ajenjo 等. *Exploring Spontaneous Emotion Recognition from Face Tracking in Head-Mounted Displays*. SAXR Workshop @ CHI 2026. <https://ceur-ws.org/Vol-4226/paper01.pdf>
 - Xue 等. *CEAP-360VR: A Continuous Physiological and Behavioral Emotion Annotation Dataset for 360° VR Videos*. IEEE TMM. <https://github.com/cwi-dis/CEAP-360VR-Dataset>
 - Li 等. *A Public Database of Immersive VR Videos with Corresponding Ratings of Arousal, Valence, and Correlations between Head Movements and Self Report Measures*. Frontiers in Psychology, 2017. <https://www.frontiersin.org/articles/10.3389/fpsyg.2017.02116/full>

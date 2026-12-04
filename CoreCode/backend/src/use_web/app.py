@@ -604,10 +604,12 @@ async def stimlib_playback_headset():
 
 
 @app.get("/api/stimlib/preflight")
-async def stimlib_preflight(request: Request, subject_id: str = "", purpose: str = "", resume_session: str = ""):
+async def stimlib_preflight(request: Request, subject_id: str = "", purpose: str = "", resume_session: str = "",
+                            solo: bool = False):
     """开始前检查（约定 2.3）：{ok, checks:[{key, ok, level, msg}], subject_sessions, planned_trials, min_trials, est_minutes}。
 
     purpose = formal（缺省）/ pilot / norming（规格 v3 D：formal 时 consent / screening 等是 error 级）。
+    solo = 1：单人模式（佩戴相关的项推迟到头显里读完指导语后核对，约定 §2.16）。
     不登录也能调（tools/quest.ps1 status 用，见 auth._PUBLIC_EXACT），但开了登录、又没带会话 Cookie
     （或本机令牌 X-Local-Token）时不返回受试者数据：subject_sessions 为空，subject_reuse 项不检查。
     """
@@ -620,7 +622,7 @@ async def stimlib_preflight(request: Request, subject_id: str = "", purpose: str
     return await loop.run_in_executor(
         executor, lambda: _stimlib_call(_compat_call, stimlib_playback.preflight, subject_id,
                                         redact_subject=redact, purpose=purpose,
-                                        resume_session=(resume_session or "").strip()))
+                                        resume_session=(resume_session or "").strip(), solo=bool(solo)))
 
 
 def _stop_with_reason(body: dict):
@@ -678,10 +680,33 @@ def _start_sequence(body: dict):
 @app.post("/api/stimlib/sequence/start")
 async def stimlib_sequence_start(body: dict = Body(default=None)):
     """开始一场实验：{subject_id, kind?, seed?, consent_tier2?, resume_session?, resume_override_reason?, force?,
-    force_keys?, pilot?, subject_info?}。开始前检查有 error 级不通过、且没有被 force + force_keys 越过时返回 400
+    force_keys?, pilot?, subject_info?, purpose?, cb_index?, solo?}。开始前检查有 error 级不通过、且没有被 force + force_keys 越过时返回 400
     （附 failed_checks）。force_keys：操作员确认过的检查项 key，只越过这些（没带 = 旧调用方，越过全部）。"""
     loop = asyncio.get_event_loop()
     return await loop.run_in_executor(executor, lambda: _stimlib_call(_start_sequence, body or {}))
+
+
+@app.get("/api/stimlib/headset/start_options")
+async def stimlib_headset_start_options():
+    """头显里开始（2026-12-03，约定 §2.17）：开始面板的被试列表 / 新被试编号 / 流程摘要。要登录：头显带
+    X-Local-Token（quest.ps1 推到 App 数据目录的本机令牌），不在 auth._PUBLIC_EXACT 里（含受试者 ID）。"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(stimlib_playback.headset_start_options))
+
+
+def _headset_start(body: dict):
+    try:
+        return stimlib_playback.headset_start(body)
+    except stimlib_playback.PreflightFailed as e:
+        return JSONResponse(status_code=400, content={"ok": False, "error": str(e), "failed_checks": e.checks})
+
+
+@app.post("/api/stimlib/headset/start")
+async def stimlib_headset_start(body: dict = Body(default=None)):
+    """头显里开始一场单人模式的新会话：{subject_id} 或 {new: true}，instance_id 必须是正在回报的头显实例。
+    已有被试沿用上一场的用途，新被试 pilot；开始前检查不通过 → 400 + failed_checks（头显显示原因）。要登录（同上）。"""
+    loop = asyncio.get_event_loop()
+    return await loop.run_in_executor(executor, lambda: _stimlib_call(_headset_start, body or {}))
 
 
 @app.post("/api/stimlib/sequence/skip")

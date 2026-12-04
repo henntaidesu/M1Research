@@ -2,13 +2,14 @@
   <div ref="box" class="frame">
     <div class="stage" :style="stageStyle">
       <Transition :name="animate ? 'slide-fade' : ''" mode="out-in">
-        <PresentationSlide
+        <component
+          :is="deck === 'demo2' ? Demo2Slide : PresentationSlide"
           :key="index"
           :slide="slide"
           :lang="lang"
           :index="index"
           :total="total"
-          :fea="fea"
+          v-bind="deck === 'demo2' ? { data } : { fea }"
           :preview="preview"
           :active="active"
           @pano="$emit('pano', $event)"
@@ -20,8 +21,10 @@
 
 <script setup>
 // 把 1600×900 的逻辑幻灯片等比缩放进容器（类似 PPT 的固定画布），并把缩放比 provide 给 360° 画布换算像素密度。
+// deck：'intro'（研究紹介，PresentationSlide）| 'demo2'（第 2 回デモ発表，Demo2Slide）。
 import { computed, onBeforeUnmount, onMounted, provide, ref } from 'vue'
 import PresentationSlide from './PresentationSlide.vue'
+import Demo2Slide from './Demo2Slide.vue'
 
 defineProps({
   slide: { type: Object, required: true },
@@ -29,6 +32,8 @@ defineProps({
   index: { type: Number, default: 0 },
   total: { type: Number, default: 1 },
   fea: { type: Object, default: null },
+  data: { type: Object, default: null },
+  deck: { type: String, default: 'intro' },
   preview: { type: Boolean, default: false },
   active: { type: Boolean, default: true },
   animate: { type: Boolean, default: false },
